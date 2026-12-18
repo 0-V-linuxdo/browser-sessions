@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-arc2zen_cookies.py — Seamless Arc -> Zen Browser Cookie Migrator (with Visual Site Picker)
+arc2zen_cookies.py — Seamless Arc -> Zen Browser Cookie & Local Storage Migrator (v1.3.0)
 Modeled after Ardia Browser's open-source Rust migration pipeline (ardia-browser/ardia).
 
 Zero third-party dependencies (runs directly on macOS /usr/bin/python3, Linux, and Windows).
@@ -76,7 +76,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "1.2.0"
+TOOL_VERSION = "1.3.0"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -193,6 +193,43 @@ def is_likely_auth_cookie_name(name: str, is_httponly: int = 0, is_secure: int =
     return False
 
 
+EXACT_AUTH_LS_KEYS_LOWER: Set[str] = {
+    "token", "tokens", "multiaccountstore", "user_id_cache", "email_cache",
+    "user_auth", "auth_key_fingerprint", "tt-global-state",
+    "account1", "account2", "account3", "account4",
+    "access_token", "accesstoken", "refresh_token", "refreshtoken",
+    "id_token", "idtoken", "auth_token", "authtoken", "jwt",
+    "session", "session_token", "user_session", "clerk-db-jwt",
+    "supabase.auth.token", "reduxpersist:auth", "persist:auth",
+}
+
+NOISY_LS_KEY_PREFIXES_LOWER: Tuple[str, ...] = (
+    "loglevel:", "debug", "theme", "lang", "locale", "i18n", "font",
+    "amplitude", "mixpanel", "intercom", "sentry", "statsig", "growthbook",
+    "apexexperiment", "experiment", "featureflag", "flcache__", "stylebot",
+)
+
+AUTH_LS_KEY_RE = re.compile(
+    r"(?:^dc[1-9]_auth_key$|^firebase:authuser:|^@@auth0spajs@@|^msal\..*token|"
+    r"cognitoidentityserviceprovider\..*\.(?:idtoken|accesstoken|refreshtoken)$|"
+    r"(?:^|[_.:-])(auth_?token|access_?token|refresh_?token|id_?token|session_?token|jwt|sso_?token)(?:$|[_.:-]))",
+    re.IGNORECASE,
+)
+
+
+def is_likely_auth_local_storage_key(key: str) -> bool:
+    """Heuristically detect SPA / WebSocket auth tokens stored in DOM Local Storage."""
+    k = (key or "").strip()
+    if not k:
+        return False
+    low = k.lower()
+    if low in EXACT_AUTH_LS_KEYS_LOWER:
+        return True
+    if low.startswith(NOISY_LS_KEY_PREFIXES_LOWER):
+        return False
+    return bool(AUTH_LS_KEY_RE.search(low))
+
+
 class MigrationError(Exception):
     def __init__(self, message: str, code: str = "migration_error") -> None:
         super().__init__(message)
@@ -209,6 +246,8 @@ class ArcProfileInfo:
     space_names: List[str] = dataclasses.field(default_factory=list)
     total_rows: int = 0
     encrypted_rows: int = 0
+    ls_origins_count: int = 0
+    ls_keys_count: int = 0
 
 
 @dataclasses.dataclass
@@ -269,6 +308,11 @@ class SiteCatalogEntry:
     last_active_ms: int
     zen_existing_count: int
     arc_has_newer: bool
+    ls_origins: List[str] = dataclasses.field(default_factory=list)
+    ls_key_count: int = 0
+    ls_auth_keys: List[str] = dataclasses.field(default_factory=list)
+    zen_ls_key_count: int = 0
+    is_dbsc_risk: bool = False
 
 
 @dataclasses.dataclass
@@ -311,6 +355,11 @@ class ProfileImportStats:
     skipped_invalid: int = 0
     decrypt_failed: int = 0
     v20_unsupported: int = 0
+    purged_stale: int = 0
+    ls_origins_written: int = 0
+    ls_keys_added: int = 0
+    ls_keys_updated: int = 0
+    ls_keys_skipped: int = 0
     domain_counts: Dict[str, int] = dataclasses.field(default_factory=dict)
 
 
@@ -339,6 +388,11 @@ class ImportRunReport:
             "skipped_invalid",
             "decrypt_failed",
             "v20_unsupported",
+            "purged_stale",
+            "ls_origins_written",
+            "ls_keys_added",
+            "ls_keys_updated",
+            "ls_keys_skipped",
         )
         return {k: sum(getattr(s, k) for s in self.profile_stats) for k in keys}
 
@@ -563,57 +617,852 @@ class SQLiteSnapshot:
 # Keychain-Free Site Catalog Scanner (Powers Visual Site Picker & `sites` CLI)
 # ---------------------------------------------------------------------------
 
+GECKO_QUOTA_REPLACE_CHARS_RE = re.compile(r'[\x00-\x1f/:*?"<>|\\]')
+
+
+@dataclasses.dataclass
+class GeckoOriginSpec:
+    canonical_origin: str
+    full_origin: str
+    suffix: str
+    group: str
+    dir_name: str
+
+
+def _read_varint(buf: bytes, pos: int, limit: Optional[int] = None) -> Tuple[int, int]:
+    end = len(buf) if limit is None else limit
+    res = 0
+    shift = 0
+    while pos < end:
+        b = buf[pos]
+        pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return res, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("Varint overflow")
+    raise ValueError("Truncated varint")
+
+
+def snappy_decompress(src: bytes) -> bytes:
+    if not src:
+        return b""
+    uncomp_len, pos = _read_varint(src, 0)
+    if uncomp_len > 32 * 1024 * 1024:
+        raise ValueError(f"Oversized Snappy block ({uncomp_len} bytes)")
+    out = bytearray()
+    n = len(src)
+    while pos < n:
+        tag = src[pos]
+        pos += 1
+        ttype = tag & 0x03
+        if ttype == 0:
+            length_code = tag >> 2
+            if length_code < 60:
+                lit_len = length_code + 1
+            else:
+                extra = length_code - 59
+                if pos + extra > n:
+                    raise ValueError("Truncated Snappy literal length")
+                lit_len = int.from_bytes(src[pos : pos + extra], "little") + 1
+                pos += extra
+            if pos + lit_len > n:
+                raise ValueError("Truncated Snappy literal payload")
+            out.extend(src[pos : pos + lit_len])
+            pos += lit_len
+        else:
+            if ttype == 1:
+                if pos >= n:
+                    raise ValueError("Truncated Snappy copy-1")
+                length = ((tag >> 2) & 0x07) + 4
+                offset = ((tag & 0xE0) << 3) | src[pos]
+                pos += 1
+            elif ttype == 2:
+                if pos + 2 > n:
+                    raise ValueError("Truncated Snappy copy-2")
+                length = (tag >> 2) + 1
+                offset = src[pos] | (src[pos + 1] << 8)
+                pos += 2
+            else:
+                if pos + 4 > n:
+                    raise ValueError("Truncated Snappy copy-4")
+                length = (tag >> 2) + 1
+                offset = int.from_bytes(src[pos : pos + 4], "little")
+                pos += 4
+            if offset <= 0 or offset > len(out):
+                raise ValueError(f"Invalid Snappy offset {offset}")
+            start = len(out) - offset
+            if length <= offset:
+                out.extend(out[start : start + length])
+            else:
+                chunk = bytes(out[start:])
+                q, r = divmod(length, offset)
+                if q:
+                    out.extend(chunk * q)
+                if r:
+                    out.extend(chunk[:r])
+    if len(out) != uncomp_len:
+        raise ValueError(f"Snappy size mismatch: {len(out)} != {uncomp_len}")
+    return bytes(out)
+
+
+def _iter_leveldb_log_records(data: bytes) -> List[bytes]:
+    block_size = 32768
+    n = len(data)
+    out: List[bytes] = []
+    frag = bytearray()
+    in_frag = False
+    for blk_start in range(0, n, block_size):
+        blk = data[blk_start : blk_start + block_size]
+        pos = 0
+        blen = len(blk)
+        while blen - pos >= 7:
+            _, length, rtype = struct.unpack_from("<IHB", blk, pos)
+            pos += 7
+            if rtype == 0 and length == 0:
+                in_frag = False
+                frag.clear()
+                break
+            if pos + length > blen:
+                in_frag = False
+                frag.clear()
+                break
+            chunk = blk[pos : pos + length]
+            pos += length
+            if rtype == 1:
+                in_frag = False
+                frag.clear()
+                out.append(chunk)
+            elif rtype == 2:
+                frag = bytearray(chunk)
+                in_frag = True
+            elif rtype == 3 and in_frag:
+                frag.extend(chunk)
+            elif rtype == 4 and in_frag:
+                frag.extend(chunk)
+                in_frag = False
+                out.append(bytes(frag))
+                frag.clear()
+    return out
+
+
+def _resolve_leveldb_active_files(leveldb_dir: Path) -> Optional[Tuple[Set[int], Set[int]]]:
+    current_file = leveldb_dir / "CURRENT"
+    if not current_file.is_file():
+        return None
+    try:
+        manifest_name = current_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if not manifest_name:
+            return None
+        manifest_path = leveldb_dir / manifest_name
+        if not manifest_path.is_file():
+            return None
+        live_sst: Set[int] = set()
+        log_num = 0
+        prev_log_num = -1
+        saw_edit = False
+        for rec in _iter_leveldb_log_records(manifest_path.read_bytes()):
+            p = 0
+            end = len(rec)
+            while p < end:
+                try:
+                    tag, p = _read_varint(rec, p, end)
+                    if tag == 1:
+                        slen, p = _read_varint(rec, p, end)
+                        if p + slen > end:
+                            break
+                        p += slen
+                    elif tag == 2:
+                        log_num, p = _read_varint(rec, p, end)
+                        saw_edit = True
+                    elif tag in (3, 4):
+                        _, p = _read_varint(rec, p, end)
+                    elif tag == 5:
+                        _, p = _read_varint(rec, p, end)
+                        klen, p = _read_varint(rec, p, end)
+                        if p + klen > end:
+                            break
+                        p += klen
+                    elif tag == 6:
+                        _, p = _read_varint(rec, p, end)
+                        fnum, p = _read_varint(rec, p, end)
+                        live_sst.discard(fnum)
+                        saw_edit = True
+                    elif tag == 7:
+                        _, p = _read_varint(rec, p, end)
+                        fnum, p = _read_varint(rec, p, end)
+                        _, p = _read_varint(rec, p, end)
+                        s_len, p = _read_varint(rec, p, end)
+                        p += s_len
+                        l_len, p = _read_varint(rec, p, end)
+                        p += l_len
+                        if p > end:
+                            break
+                        live_sst.add(fnum)
+                        saw_edit = True
+                    elif tag == 9:
+                        prev_log_num, p = _read_varint(rec, p, end)
+                    else:
+                        break
+                except ValueError:
+                    break
+        if not saw_edit:
+            return None
+        valid_logs = {log_num}
+        if prev_log_num >= 0:
+            valid_logs.add(prev_log_num)
+        return live_sst, valid_logs
+    except Exception:
+        return None
+
+
+def _parse_sstable_block(raw_block: bytes) -> List[Tuple[bytes, bytes]]:
+    if len(raw_block) < 4:
+        return []
+    num_restarts = struct.unpack_from("<I", raw_block, len(raw_block) - 4)[0]
+    if num_restarts > (len(raw_block) - 4) // 4:
+        return []
+    limit = len(raw_block) - 4 * (1 + num_restarts)
+    pos = 0
+    prev_key = b""
+    entries: List[Tuple[bytes, bytes]] = []
+    while pos < limit:
+        try:
+            shared, pos = _read_varint(raw_block, pos, limit)
+            non_shared, pos = _read_varint(raw_block, pos, limit)
+            val_len, pos = _read_varint(raw_block, pos, limit)
+        except ValueError:
+            break
+        if shared > len(prev_key) or pos + non_shared + val_len > limit:
+            break
+        key = prev_key[:shared] + raw_block[pos : pos + non_shared]
+        pos += non_shared
+        val = raw_block[pos : pos + val_len]
+        pos += val_len
+        prev_key = key
+        entries.append((key, val))
+    return entries
+
+
+def _read_sstable_block(data: bytes, offset: int, size: int) -> bytes:
+    if offset < 0 or size < 0 or offset + size + 5 > len(data):
+        raise ValueError("Out-of-bounds SSTable block")
+    payload = data[offset : offset + size]
+    ctype = data[offset + size]
+    if ctype == 0:
+        return payload
+    if ctype == 1:
+        return snappy_decompress(payload)
+    raise ValueError(f"Unsupported SSTable block compression type {ctype}")
+
+
+def _sstable_block_overlaps_spans(
+    prev_max_ukey: Optional[bytes],
+    curr_max_ukey: bytes,
+    spans: Sequence[Tuple[bytes, bytes]],
+) -> bool:
+    for lo, hi in spans:
+        if curr_max_ukey >= lo and (prev_max_ukey is None or prev_max_ukey < hi):
+            return True
+    return False
+
+
+def _iter_sstable_records(
+    data: bytes,
+    spans: Sequence[Tuple[bytes, bytes]],
+) -> List[Tuple[int, int, bytes, bytes]]:
+    if len(data) < 48 or data[-8:] != b"\x57\xfb\x80\x8b\x24\x75\x47\xdb":
+        return []
+    footer = data[-48:]
+    try:
+        _, p = _read_varint(footer, 0, 40)
+        _, p = _read_varint(footer, p, 40)
+        idx_off, p = _read_varint(footer, p, 40)
+        idx_sz, _ = _read_varint(footer, p, 40)
+        idx_block = _read_sstable_block(data, idx_off, idx_sz)
+    except Exception:
+        return []
+    results: List[Tuple[int, int, bytes, bytes]] = []
+    prev_max_ukey: Optional[bytes] = None
+    for idx_ikey, handle_bytes in _parse_sstable_block(idx_block):
+        curr_max_ukey = idx_ikey[:-8] if len(idx_ikey) >= 8 else idx_ikey
+        should_read = _sstable_block_overlaps_spans(prev_max_ukey, curr_max_ukey, spans)
+        prev_max_ukey = curr_max_ukey
+        if not should_read:
+            continue
+        try:
+            b_off, hp = _read_varint(handle_bytes, 0)
+            b_sz, _ = _read_varint(handle_bytes, hp)
+            d_block = _read_sstable_block(data, b_off, b_sz)
+        except Exception:
+            continue
+        for ikey, val in _parse_sstable_block(d_block):
+            if len(ikey) >= 8:
+                ukey = ikey[:-8]
+                tag = struct.unpack_from("<Q", ikey, len(ikey) - 8)[0]
+                results.append(((tag >> 8), (tag & 0xFF), ukey, val))
+    return results
+
+
+def _iter_wal_records(data: bytes) -> List[Tuple[int, int, bytes, bytes]]:
+    results: List[Tuple[int, int, bytes, bytes]] = []
+    for rec in _iter_leveldb_log_records(data):
+        if len(rec) < 12:
+            continue
+        base_seq, count = struct.unpack_from("<QI", rec, 0)
+        rp = 12
+        end = len(rec)
+        for i in range(count):
+            if rp >= end:
+                break
+            vtype = rec[rp]
+            rp += 1
+            try:
+                klen, rp = _read_varint(rec, rp, end)
+                if rp + klen > end:
+                    break
+                ukey = rec[rp : rp + klen]
+                rp += klen
+                if vtype == 1:
+                    vlen, rp = _read_varint(rec, rp, end)
+                    if rp + vlen > end:
+                        break
+                    val = rec[rp : rp + vlen]
+                    rp += vlen
+                elif vtype == 0:
+                    val = b""
+                else:
+                    break
+                results.append((base_seq + i, vtype, ukey, val))
+            except ValueError:
+                break
+    return results
+
+
+def decode_chromium_domstorage_string(raw: bytes) -> Optional[str]:
+    if not raw:
+        return None
+    tag = raw[0]
+    body = raw[1:]
+    if tag == 1:
+        return body.decode("latin-1")
+    if tag == 0:
+        if len(body) % 2 != 0:
+            return None
+        return body.decode("utf-16-le", errors="surrogatepass")
+    return None
+
+
+def canonicalize_web_origin(raw_origin: str) -> Optional[str]:
+    """Validate and normalize first-party http/https web origins (rejecting partitioned `^` StorageKeys)."""
+    if not raw_origin or "^" in raw_origin or "://" not in raw_origin:
+        return None
+    parsed = urllib.parse.urlsplit(raw_origin)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    host_fmt = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+    default_port = 443 if scheme == "https" else 80
+    if port is not None and port != default_port:
+        return f"{scheme}://{host_fmt}:{port}"
+    return f"{scheme}://{host_fmt}"
+
+
+_LS_CACHE: Dict[Tuple[str, Tuple[Tuple[str, int, int], ...]], Tuple[Dict[str, Dict[str, str]], Dict[str, int]]] = {}
+
+
+def read_arc_profile_local_storage(
+    profile_dir: Path,
+    *,
+    use_cache: bool = True,
+) -> Tuple[Dict[str, Dict[str, str]], Dict[str, int]]:
+    """
+    Snapshot & parse Chromium's `Local Storage/leveldb` directory without touching LOCK or Keychain.
+    Returns `(origin_kv_map, origin_last_modified_us)`.
+    """
+    leveldb_dir = profile_dir / "Local Storage" / "leveldb"
+    if not leveldb_dir.is_dir():
+        return {}, {}
+
+    sig_items: List[Tuple[str, int, int]] = []
+    try:
+        for entry in sorted(leveldb_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_file() and entry.name != "LOCK":
+                st = entry.stat()
+                sig_items.append((entry.name, int(st.st_size), int(st.st_mtime_ns)))
+    except OSError:
+        return {}, {}
+
+    cache_key = (str(leveldb_dir), tuple(sig_items))
+    if use_cache and cache_key in _LS_CACHE:
+        return _LS_CACHE[cache_key]
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="arc2zen-ls-snap-"))
+    if os.name != "nt":
+        tmp_dir.chmod(0o700)
+    try:
+        for entry in leveldb_dir.iterdir():
+            if entry.is_file() and entry.name != "LOCK":
+                dst = tmp_dir / entry.name
+                shutil.copyfile(entry, dst)
+                if os.name != "nt":
+                    dst.chmod(0o600)
+
+        active_info = _resolve_leveldb_active_files(tmp_dir)
+        spans = ((b"META:", b"META;"), (b"_http://", b"_http:/0"), (b"_https://", b"_https:/0"))
+        best: Dict[bytes, Tuple[int, int, bytes]] = {}
+
+        for fn in sorted(os.listdir(tmp_dir)):
+            fp = tmp_dir / fn
+            if fn.endswith((".ldb", ".sst")):
+                stem = fn.rsplit(".", 1)[0]
+                if active_info is not None and stem.isdigit() and int(stem) not in active_info[0]:
+                    continue
+                records = _iter_sstable_records(fp.read_bytes(), spans)
+            elif fn.endswith(".log"):
+                stem = fn.rsplit(".", 1)[0]
+                if active_info is not None and stem.isdigit():
+                    fnum = int(stem)
+                    min_log = min(active_info[1]) if active_info[1] else 0
+                    if fnum < min_log and fnum not in active_info[1]:
+                        continue
+                records = _iter_wal_records(fp.read_bytes())
+            else:
+                continue
+
+            for seq, vtype, ukey, val in records:
+                if not (ukey.startswith(b"_http") or ukey.startswith(b"META:http")):
+                    continue
+                prev = best.get(ukey)
+                if prev is None or seq >= prev[0]:
+                    best[ukey] = (seq, vtype, val)
+
+        origin_items: Dict[str, Dict[str, str]] = {}
+        origin_ts_us: Dict[str, int] = {}
+
+        for ukey, (_, vtype, val) in best.items():
+            if vtype != 1:
+                continue
+            if ukey.startswith(b"META:"):
+                raw_orig = ukey[5:].decode("utf-8", errors="ignore").strip()
+                norm_orig = canonicalize_web_origin(raw_orig)
+                if norm_orig and val:
+                    try:
+                        p = 0
+                        while p < len(val):
+                            ftag, p = _read_varint(val, p)
+                            wtype = ftag & 0x07
+                            fno = ftag >> 3
+                            if wtype == 0:
+                                fval, p = _read_varint(val, p)
+                                if fno == 1 and fval > CHROMIUM_EPOCH_OFFSET_US:
+                                    origin_ts_us[norm_orig] = int(fval - CHROMIUM_EPOCH_OFFSET_US)
+                            elif wtype == 1:
+                                p += 8
+                            elif wtype == 2:
+                                sl, p = _read_varint(val, p)
+                                p += sl
+                            elif wtype == 5:
+                                p += 4
+                            else:
+                                break
+                    except Exception:
+                        pass
+                continue
+
+            nul = ukey.find(b"\x00", 1)
+            if nul <= 1:
+                continue
+            raw_orig = ukey[1:nul].decode("utf-8", errors="ignore").strip()
+            norm_orig = canonicalize_web_origin(raw_orig)
+            if not norm_orig:
+                continue
+            k_str = decode_chromium_domstorage_string(ukey[nul + 1 :])
+            v_str = decode_chromium_domstorage_string(val)
+            if k_str is None or v_str is None:
+                continue
+            origin_items.setdefault(norm_orig, {})[k_str] = v_str
+
+        origin_items = {orig: kv for orig, kv in origin_items.items() if kv}
+        result = (origin_items, origin_ts_us)
+        if use_cache:
+            if len(_LS_CACHE) >= 8:
+                _LS_CACHE.clear()
+            _LS_CACHE[cache_key] = result
+        return result
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def utf16_code_unit_len(text: str) -> int:
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def encode_gecko_lsng_value(val_str: str) -> Tuple[int, int, int, bytes]:
+    u16_len = utf16_code_unit_len(val_str)
+    try:
+        utf8_bytes = val_str.encode("utf-8")
+        return u16_len, 1, 0, utf8_bytes
+    except UnicodeEncodeError:
+        u16_bytes = val_str.encode("utf-16-le", errors="surrogatepass")
+        return len(u16_bytes) // 2, 0, 0, u16_bytes
+
+
+def sanitize_gecko_origin_dir(origin_no_suffix: str, suffix: str = "") -> str:
+    return GECKO_QUOTA_REPLACE_CHARS_RE.sub("+", origin_no_suffix) + suffix
+
+
+def build_gecko_origin_spec(raw_origin: str, user_context_id: int) -> Optional[GeckoOriginSpec]:
+    canon = canonicalize_web_origin(raw_origin)
+    if not canon:
+        return None
+    parsed = urllib.parse.urlsplit(canon)
+    raw_host = (parsed.hostname or "").lower()
+    if not raw_host:
+        return None
+    if ":" in raw_host and not raw_host.startswith("["):
+        base_group = f"[{raw_host}]"
+    else:
+        base_group = compute_base_domain(raw_host)
+    if not base_group:
+        return None
+    suffix = f"^userContextId={user_context_id}" if user_context_id > 0 else ""
+    group = base_group + suffix
+    full_origin = canon + suffix
+    dir_name = sanitize_gecko_origin_dir(canon, suffix)
+    return GeckoOriginSpec(
+        canonical_origin=canon,
+        full_origin=full_origin,
+        suffix=suffix,
+        group=group,
+        dir_name=dir_name,
+    )
+
+
+def build_gecko_metadata_v2(*, timestamp_us: int, suffix: str, group: str, full_origin: str) -> bytes:
+    suf_b = suffix.encode("utf-8")
+    grp_b = group.encode("utf-8")
+    ori_b = full_origin.encode("utf-8")
+    maint_days = max(0, int(timestamp_us // 1_000_000 // 86400))
+    return (
+        struct.pack(">qBII", timestamp_us, 0, 3, maint_days)
+        + struct.pack(">I", len(suf_b)) + suf_b
+        + struct.pack(">I", len(grp_b)) + grp_b
+        + struct.pack(">I", len(ori_b)) + ori_b
+        + b"\x00"
+    )
+
+
+def strip_gecko_metadata_v2_usage_trailer(raw_mv2: bytes) -> bytes:
+    if len(raw_mv2) < 30:
+        return raw_mv2
+    try:
+        pos = 17
+        slen = struct.unpack_from(">I", raw_mv2, pos)[0]; pos += 4 + slen
+        glen = struct.unpack_from(">I", raw_mv2, pos)[0]; pos += 4 + glen
+        olen = struct.unpack_from(">I", raw_mv2, pos)[0]; pos += 4 + olen
+        pos += 1
+        if pos <= len(raw_mv2):
+            return raw_mv2[:pos]
+    except Exception:
+        pass
+    return raw_mv2
+
+
+def _ensure_gecko_lsng_db_initialized(conn: sqlite3.Connection, full_origin: str, now_us: int) -> None:
+    cur = conn.cursor()
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='data'")
+    if cur.fetchone() is None:
+        conn.executescript(
+            """
+            PRAGMA page_size = 1024;
+            PRAGMA auto_vacuum = 2;
+            PRAGMA journal_mode = DELETE;
+            PRAGMA user_version = 80;
+            CREATE TABLE database(
+                origin TEXT NOT NULL,
+                usage INTEGER NOT NULL DEFAULT 0,
+                last_vacuum_time INTEGER NOT NULL DEFAULT 0,
+                last_analyze_time INTEGER NOT NULL DEFAULT 0,
+                last_vacuum_size INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE data(
+                key TEXT PRIMARY KEY,
+                utf16_length INTEGER NOT NULL,
+                conversion_type INTEGER NOT NULL,
+                compression_type INTEGER NOT NULL,
+                last_access_time INTEGER NOT NULL DEFAULT 0,
+                value BLOB NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO database (origin, usage, last_vacuum_time, last_analyze_time, last_vacuum_size) VALUES (?, 0, ?, 0, 0)",
+            (full_origin, now_us),
+        )
+        conn.commit()
+
+
+def apply_local_storage_to_zen(
+    zen_profile: ZenProfileInfo,
+    ls_batches: Sequence[Tuple[List[Tuple[GeckoOriginSpec, Dict[str, str], int]], ProfileImportStats]],
+    *,
+    conflict_policy: str = "overwrite",
+    now_us: int,
+    dry_run: bool = False,
+) -> None:
+    wrote_any_origin = False
+    default_storage_root = zen_profile.path / "storage" / "default"
+
+    for origin_entries, stats in ls_batches:
+        for spec, kv_items, arc_origin_ts_us in origin_entries:
+            if not kv_items:
+                continue
+            origin_dir = default_storage_root / spec.dir_name
+            ls_dir = origin_dir / "ls"
+            ls_db = ls_dir / "data.sqlite"
+            mv2_path = origin_dir / ".metadata-v2"
+
+            existing_keys: Set[str] = set()
+            zen_origin_ts_us = 0
+            if mv2_path.is_file():
+                try:
+                    raw_mv2 = mv2_path.read_bytes()
+                    if len(raw_mv2) >= 8:
+                        zen_origin_ts_us = int(struct.unpack_from(">q", raw_mv2, 0)[0])
+                except Exception:
+                    zen_origin_ts_us = 0
+            if ls_db.is_file():
+                try:
+                    with SQLiteSnapshot(ls_db, prefix="arc2zen-lsro-") as snap_ls:
+                        ro_conn = SQLiteSnapshot.connect_readonly(snap_ls)
+                        try:
+                            existing_keys = {str(r[0]) for r in ro_conn.execute("SELECT key FROM data").fetchall()}
+                        finally:
+                            ro_conn.close()
+                except Exception:
+                    existing_keys = set()
+
+            if conflict_policy == "newer" and existing_keys and arc_origin_ts_us > 0 and zen_origin_ts_us > arc_origin_ts_us:
+                stats.ls_keys_skipped += len(kv_items)
+                continue
+
+            atomic_replace = conflict_policy in ("overwrite", "newer")
+            added = 0
+            updated = 0
+            skipped = 0
+            rows_to_write: List[Tuple[str, int, int, int, int, bytes]] = []
+
+            for k, v in kv_items.items():
+                if len(k) > 524288 or len(v) > 8 * 1024 * 1024:
+                    continue
+                u16_len, conv, comp, blob = encode_gecko_lsng_value(v)
+                if k in existing_keys:
+                    if conflict_policy == "skip":
+                        skipped += 1
+                        continue
+                    updated += 1
+                else:
+                    added += 1
+                rows_to_write.append((k, u16_len, conv, comp, 0, blob))
+
+            stats.ls_keys_added += added
+            stats.ls_keys_updated += updated
+            stats.ls_keys_skipped += skipped
+            if added > 0 or updated > 0:
+                stats.ls_origins_written += 1
+                bd = compute_base_domain(urllib.parse.urlsplit(spec.canonical_origin).hostname or "")
+                if bd:
+                    stats.domain_counts[bd] = stats.domain_counts.get(bd, 0) + added + updated
+
+            if dry_run or not rows_to_write:
+                continue
+
+            ls_dir.mkdir(parents=True, exist_ok=True)
+            if mv2_path.is_file():
+                cleaned_mv2 = strip_gecko_metadata_v2_usage_trailer(mv2_path.read_bytes())
+                tmp_mv2 = origin_dir / ".metadata-v2.tmp"
+                tmp_mv2.write_bytes(cleaned_mv2)
+                os.replace(tmp_mv2, mv2_path)
+            else:
+                mv2_bytes = build_gecko_metadata_v2(
+                    timestamp_us=now_us,
+                    suffix=spec.suffix,
+                    group=spec.group,
+                    full_origin=spec.full_origin,
+                )
+                tmp_mv2 = origin_dir / ".metadata-v2.tmp"
+                tmp_mv2.write_bytes(mv2_bytes)
+                os.replace(tmp_mv2, mv2_path)
+
+            conn = sqlite3.connect(str(ls_db), timeout=15.0)
+            try:
+                _ensure_gecko_lsng_db_initialized(conn, spec.full_origin, now_us)
+                cur = conn.cursor()
+                if atomic_replace:
+                    cur.execute("DELETE FROM data")
+                cur.executemany(
+                    """
+                    INSERT INTO data (key, utf16_length, conversion_type, compression_type, last_access_time, value)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        utf16_length = excluded.utf16_length,
+                        conversion_type = excluded.conversion_type,
+                        compression_type = excluded.compression_type,
+                        last_access_time = excluded.last_access_time,
+                        value = excluded.value
+                    """,
+                    rows_to_write,
+                )
+                total_usage = 0
+                for r_key, r_u16_len in cur.execute("SELECT key, utf16_length FROM data").fetchall():
+                    total_usage += utf16_code_unit_len(str(r_key)) + int(r_u16_len or 0)
+                cur.execute("SELECT COUNT(*) FROM database")
+                if cur.fetchone()[0] == 0:
+                    cur.execute(
+                        "INSERT INTO database (origin, usage, last_vacuum_time, last_analyze_time, last_vacuum_size) VALUES (?, ?, ?, 0, 0)",
+                        (spec.full_origin, total_usage, now_us),
+                    )
+                else:
+                    cur.execute("UPDATE database SET origin = ?, usage = ?", (spec.full_origin, total_usage))
+                conn.commit()
+                qc = conn.execute("PRAGMA quick_check").fetchone()
+                if not qc or str(qc[0]).lower() != "ok":
+                    raise MigrationError(f"写入后 Zen Local Storage 库自检失败 ({spec.dir_name})", "verify_failed")
+            finally:
+                conn.close()
+
+            for stale_sidecar in ("-wal", "-shm"):
+                Path(str(ls_db) + stale_sidecar).unlink(missing_ok=True)
+            if os.name != "nt" and ls_db.is_file():
+                ls_db.chmod(0o600)
+            wrote_any_origin = True
+
+    if wrote_any_origin and not dry_run:
+        storage_db = zen_profile.path / "storage.sqlite"
+        if storage_db.is_file():
+            sconn = sqlite3.connect(str(storage_db), timeout=10.0)
+            try:
+                scur = sconn.cursor()
+                scur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='cache'")
+                if scur.fetchone() is not None:
+                    scur.execute("UPDATE cache SET valid = 0 WHERE valid != 0")
+                    sconn.commit()
+                try:
+                    sconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+            finally:
+                sconn.close()
+
+
 def scan_site_catalog(
     arc_profiles: Sequence[ArcProfileInfo],
     zen_profile: Optional[ZenProfileInfo] = None,
 ) -> List[SiteCatalogEntry]:
-    """
-    Scan all sites across the given Arc profiles using unencrypted SQLite columns ONLY
-    (zero Keychain prompts!) and compare against Zen's existing cookies.sqlite.
-    """
     now_us = int(time.time() * 1_000_000)
     now_ms = now_us // 1000
     now_sec = now_ms // 1000
 
-    # 1. Read existing Zen cookie counts & latest update timestamps per base_domain
-    zen_domain_stats: Dict[str, List[int]] = {}  # base_domain -> [count, max_ts_us]
-    if zen_profile is not None and zen_profile.cookies_db_path.is_file():
-        try:
-            with SQLiteSnapshot(zen_profile.cookies_db_path) as snap_zen:
-                conn = SQLiteSnapshot.connect_readonly(snap_zen)
-                try:
-                    cur = conn.cursor()
-                    cur.execute("PRAGMA user_version")
-                    vrow = cur.fetchone()
-                    z_ver = int(vrow[0]) if vrow and vrow[0] else zen_profile.schema_version
-                    use_ms = z_ver >= 16
-                    cur.execute("PRAGMA table_info(moz_cookies)")
-                    z_cols = {r[1] for r in cur.fetchall()}
-                    ts_expr = "COALESCE(updateTime, creationTime, 0)" if "updateTime" in z_cols else "COALESCE(creationTime, 0)"
-                    exp_threshold = now_ms if use_ms else now_sec
-                    cur.execute(
-                        f"SELECT host, {ts_expr} FROM moz_cookies WHERE expiry = 0 OR expiry > ?",
-                        (exp_threshold,),
-                    )
-                    for z_host, z_ts in cur.fetchall():
-                        bd = compute_base_domain(str(z_host or ""))
-                        if not bd:
-                            continue
-                        rec = zen_domain_stats.get(bd)
-                        ts_val = int(z_ts or 0)
-                        if rec is None:
-                            zen_domain_stats[bd] = [1, ts_val]
-                        else:
-                            rec[0] += 1
-                            if ts_val > rec[1]:
-                                rec[1] = ts_val
-                finally:
-                    conn.close()
-        except Exception:
-            pass
+    zen_domain_stats: Dict[str, List[int]] = {}
+    zen_ls_counts: Dict[str, int] = {}
 
-    # 2. Aggregate Arc unencrypted cookie metadata grouped by base_domain
+    if zen_profile is not None:
+        if zen_profile.cookies_db_path.is_file():
+            try:
+                with SQLiteSnapshot(zen_profile.cookies_db_path) as snap_zen:
+                    conn = SQLiteSnapshot.connect_readonly(snap_zen)
+                    try:
+                        cur = conn.cursor()
+                        cur.execute("PRAGMA user_version")
+                        vrow = cur.fetchone()
+                        z_ver = int(vrow[0]) if vrow and vrow[0] else zen_profile.schema_version
+                        use_ms = z_ver >= 16
+                        cur.execute("PRAGMA table_info(moz_cookies)")
+                        z_cols = {r[1] for r in cur.fetchall()}
+                        ts_expr = "COALESCE(updateTime, creationTime, 0)" if "updateTime" in z_cols else "COALESCE(creationTime, 0)"
+                        exp_threshold = now_ms if use_ms else now_sec
+                        cur.execute(
+                            f"SELECT host, {ts_expr} FROM moz_cookies WHERE expiry = 0 OR expiry > ?",
+                            (exp_threshold,),
+                        )
+                        for z_host, z_ts in cur.fetchall():
+                            bd = compute_base_domain(str(z_host or ""))
+                            if not bd:
+                                continue
+                            rec = zen_domain_stats.get(bd)
+                            ts_val = int(z_ts or 0)
+                            if rec is None:
+                                zen_domain_stats[bd] = [1, ts_val]
+                            else:
+                                rec[0] += 1
+                                if ts_val > rec[1]:
+                                    rec[1] = ts_val
+                    finally:
+                        conn.close()
+            except Exception:
+                pass
+
+        zen_storage_def = zen_profile.path / "storage" / "default"
+        if zen_storage_def.is_dir():
+            for entry in zen_storage_def.iterdir():
+                if not entry.is_dir() or not (entry.name.startswith("http+++") or entry.name.startswith("https+++")):
+                    continue
+                ls_db = entry / "ls" / "data.sqlite"
+                if not ls_db.is_file():
+                    continue
+                raw_part = entry.name.split("^", 1)[0]
+                parts = raw_part.split("+++", 1)
+                if len(parts) != 2:
+                    continue
+                host_part = parts[1]
+                if host_part.startswith("[") and "]" in host_part:
+                    host_clean = host_part[: host_part.index("]") + 1].replace("+", ":")
+                else:
+                    host_clean = host_part.split("+", 1)[0]
+                bd = compute_base_domain(host_clean)
+                if not bd:
+                    continue
+                try:
+                    with SQLiteSnapshot(ls_db, prefix="arc2zen-zls-") as snap_zls:
+                        zconn = SQLiteSnapshot.connect_readonly(snap_zls)
+                        try:
+                            kcnt = int(zconn.execute("SELECT COUNT(*) FROM data").fetchone()[0] or 0)
+                            zen_ls_counts[bd] = zen_ls_counts.get(bd, 0) + kcnt
+                        finally:
+                            zconn.close()
+                except Exception:
+                    pass
+
     grouped: Dict[str, Dict[str, Any]] = {}
+
+    def _ensure_bucket(bd: str) -> Dict[str, Any]:
+        b = grouped.get(bd)
+        if b is None:
+            b = {
+                "hosts": set(),
+                "profiles": set(),
+                "persistent": 0,
+                "session": 0,
+                "partitioned": 0,
+                "expired": 0,
+                "names": set(),
+                "auth_names": set(),
+                "ls_origins": set(),
+                "ls_keys_total": 0,
+                "ls_auth_keys": set(),
+                "max_active_us": 0,
+                "max_update_us": 0,
+                "has_psidts": False,
+            }
+            grouped[bd] = b
+        return b
 
     for ap in arc_profiles:
         with SQLiteSnapshot(ap.cookies_db_path) as snap_arc:
@@ -655,22 +1504,7 @@ def scan_site_catalog(
             if not bd:
                 continue
 
-            entry = grouped.get(bd)
-            if entry is None:
-                entry = {
-                    "hosts": set(),
-                    "profiles": set(),
-                    "persistent": 0,
-                    "session": 0,
-                    "partitioned": 0,
-                    "expired": 0,
-                    "names": set(),
-                    "auth_names": set(),
-                    "max_active_us": 0,
-                    "max_update_us": 0,
-                }
-                grouped[bd] = entry
-
+            entry = _ensure_bucket(bd)
             is_sess = (int(has_expires if has_expires is not None else 1) == 0) or (int(expires_utc or 0) <= 0)
             if not is_sess:
                 raw_exp_us = int(expires_utc) - CHROMIUM_EPOCH_OFFSET_US
@@ -689,6 +1523,8 @@ def scan_site_catalog(
             name_str = str(name or "").strip()
             if name_str:
                 entry["names"].add(name_str)
+                if name_str in ("__Secure-1PSIDTS", "__Secure-3PSIDTS"):
+                    entry["has_psidts"] = True
                 if is_likely_auth_cookie_name(name_str, int(is_httponly or 0), int(is_secure or 0)):
                     entry["auth_names"].add(name_str)
 
@@ -701,22 +1537,49 @@ def scan_site_catalog(
             if up_us > entry["max_update_us"]:
                 entry["max_update_us"] = up_us
 
+        ls_map, ls_ts_map = read_arc_profile_local_storage(ap.profile_dir)
+        for orig_url, kv in ls_map.items():
+            parsed = urllib.parse.urlsplit(orig_url)
+            ohost = (parsed.hostname or "").lower()
+            if not ohost:
+                continue
+            bd = compute_base_domain(ohost)
+            if not bd:
+                continue
+            entry = _ensure_bucket(bd)
+            entry["hosts"].add(ohost)
+            entry["profiles"].add(ap.dir_name)
+            entry["ls_origins"].add(orig_url)
+            entry["ls_keys_total"] += len(kv)
+            for k_name in kv:
+                if is_likely_auth_local_storage_key(k_name):
+                    entry["ls_auth_keys"].add(k_name)
+            ots = ls_ts_map.get(orig_url, 0)
+            if ots > entry["max_active_us"]:
+                entry["max_active_us"] = ots
+            if ots > entry["max_update_us"]:
+                entry["max_update_us"] = ots
+
     catalog: List[SiteCatalogEntry] = []
     for bd, info in grouped.items():
-        live_total = info["persistent"] + info["session"]
-        if live_total == 0:
+        live_cookies = info["persistent"] + info["session"]
+        ls_total = info["ls_keys_total"]
+        if live_cookies == 0 and ls_total == 0:
             continue
         z_stat = zen_domain_stats.get(bd)
         z_count = z_stat[0] if z_stat else 0
         z_max_ts = z_stat[1] if z_stat else 0
+        z_ls_cnt = zen_ls_counts.get(bd, 0)
         arc_newer = (info["max_update_us"] > z_max_ts) if z_count > 0 else True
 
-        auth_sorted = sorted(info["auth_names"])
-        # Order cookie_names with auth cookies first so previews surface the most meaningful names
+        auth_cookies_sorted = sorted(info["auth_names"])
+        ls_auth_sorted = sorted(info["ls_auth_keys"])
         other_names = sorted(info["names"] - info["auth_names"])
-        ordered_names = (auth_sorted + other_names)[:40]
+        ordered_names = (auth_cookies_sorted + other_names)[:40]
 
-        is_tracker = (bd in PURE_TRACKER_BASE_DOMAINS) and not auth_sorted
+        has_auth = bool(auth_cookies_sorted or ls_auth_sorted)
+        is_tracker = (bd in PURE_TRACKER_BASE_DOMAINS) and not has_auth and ls_total == 0
+        is_dbsc = (bd in ("google.com", "youtube.com") or bd.startswith("google.")) and bool(info["has_psidts"])
 
         catalog.append(
             SiteCatalogEntry(
@@ -728,31 +1591,35 @@ def scan_site_catalog(
                 partitioned_count=info["partitioned"],
                 expired_count=info["expired"],
                 cookie_names=ordered_names,
-                auth_cookie_names=auth_sorted[:20],
-                has_auth_signal=bool(auth_sorted),
+                auth_cookie_names=auth_cookies_sorted[:20],
+                has_auth_signal=has_auth,
                 is_tracker_domain=is_tracker,
                 last_active_ms=info["max_active_us"] // 1000,
                 zen_existing_count=z_count,
                 arc_has_newer=arc_newer,
+                ls_origins=sorted(info["ls_origins"]),
+                ls_key_count=ls_total,
+                ls_auth_keys=ls_auth_sorted[:20],
+                zen_ls_key_count=z_ls_cnt,
+                is_dbsc_risk=is_dbsc,
             )
         )
 
-    # Default sort: auth sites first, non-tracker first, then total live cookies desc, then domain asc
     catalog.sort(
-        key=lambda s: (
-            not s.has_auth_signal,
-            s.is_tracker_domain,
-            -(s.persistent_count + s.session_count),
-            s.base_domain,
+        key=lambda e: (
+            0 if e.has_auth_signal else 1,
+            1 if e.is_tracker_domain else 0,
+            -(e.persistent_count + e.session_count + e.ls_key_count),
+            -e.last_active_ms,
+            e.base_domain,
         )
     )
     return catalog
 
 
 # ---------------------------------------------------------------------------
-# Keychain / DPAPI & AES Decryption Core (CommonCrypto -> cryptography -> openssl)
+# Cryptographic Engine (macOS CommonCrypto / Cryptography / OpenSSL / DPAPI)
 # ---------------------------------------------------------------------------
-
 def remove_pkcs7_padding(data: bytes) -> Optional[bytes]:
     if not data or (len(data) % 16) != 0:
         return None
@@ -1218,6 +2085,7 @@ def discover_arc_profiles(arc_root: Path) -> List[ArcProfileInfo]:
         except Exception:
             pass
 
+        ls_origins_preview, _ = read_arc_profile_local_storage(prof_dir)
         profiles.append(
             ArcProfileInfo(
                 dir_name=dir_name,
@@ -1228,6 +2096,8 @@ def discover_arc_profiles(arc_root: Path) -> List[ArcProfileInfo]:
                 space_names=spaces_by_profile.get(dir_name, []),
                 total_rows=total_rows,
                 encrypted_rows=encrypted_rows,
+                ls_origins_count=len(ls_origins_preview),
+                ls_keys_count=sum(len(kv) for kv in ls_origins_preview.values()),
             )
         )
 
@@ -1770,17 +2640,32 @@ def quit_zen_gracefully(zen_profile_path: Optional[Path] = None, timeout_sec: fl
     raise MigrationError("等待 Zen 进程退出超时，请手动关闭 Zen 浏览器后重试。", "zen_running")
 
 
-def create_zen_backup(zen_profile: ZenProfileInfo) -> Path:
+def create_zen_backup(
+    zen_profile: ZenProfileInfo,
+    touched_ls_dir_names: Sequence[str] = (),
+) -> Path:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     backups_root = zen_profile.path / "arc2zen-cookie-backups"
     backup_dir = backups_root / f"backup-{stamp}"
+    suffix_idx = 1
+    while backup_dir.exists():
+        backup_dir = backups_root / f"backup-{stamp}-{suffix_idx}"
+        suffix_idx += 1
     backup_dir.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
         backups_root.chmod(0o700)
         backup_dir.chmod(0o700)
 
     backed_up_files: List[Dict[str, Any]] = []
-    for rel in ("cookies.sqlite", "cookies.sqlite-wal", "cookies.sqlite-shm", "containers.json"):
+    core_files = [
+        "cookies.sqlite",
+        "cookies.sqlite-wal",
+        "cookies.sqlite-shm",
+        "containers.json",
+        "storage.sqlite",
+        "storage.sqlite-wal",
+    ]
+    for rel in core_files:
         src = zen_profile.path / rel
         if src.is_file():
             dst = backup_dir / rel
@@ -1792,12 +2677,34 @@ def create_zen_backup(zen_profile: ZenProfileInfo) -> Path:
         else:
             backed_up_files.append({"name": rel, "existed": False})
 
+    ls_backup_records: List[Dict[str, Any]] = []
+    if touched_ls_dir_names:
+        ls_backup_root = backup_dir / "ls_origins"
+        default_root = zen_profile.path / "storage" / "default"
+        for dname in sorted(set(touched_ls_dir_names)):
+            src_dir = default_root / dname
+            if src_dir.is_dir():
+                dst_dir = ls_backup_root / dname
+                shutil.copytree(src_dir, dst_dir)
+                file_hashes: Dict[str, str] = {}
+                for root_p, _, fnames in os.walk(dst_dir):
+                    for fn in sorted(fnames):
+                        fp = Path(root_p) / fn
+                        if os.name != "nt":
+                            fp.chmod(0o600)
+                        rel_p = str(fp.relative_to(dst_dir))
+                        file_hashes[rel_p] = hashlib.sha256(fp.read_bytes()).hexdigest()
+                ls_backup_records.append({"dir_name": dname, "existed": True, "files": file_hashes})
+            else:
+                ls_backup_records.append({"dir_name": dname, "existed": False})
+
     manifest = {
         "tool": "arc2zen_cookies",
         "version": TOOL_VERSION,
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "zen_profile_path": str(zen_profile.path),
         "files": backed_up_files,
+        "ls_origins": ls_backup_records,
     }
     manifest_path = backup_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1823,7 +2730,7 @@ def rollback_zen_backup(zen_profile: ZenProfileInfo, backup_dir: Optional[Path] 
     candidates = list_zen_backups(zen_profile)
     if backup_dir is None:
         if not candidates:
-            raise MigrationError(f"在 {zen_profile.path} 下未找到任何可回滚的 Cookie 备份。", "backup_not_found")
+            raise MigrationError(f"在 {zen_profile.path} 下未找到任何可回滚的备份。", "backup_not_found")
         backup_dir = candidates[0]
 
     manifest_path = backup_dir / "manifest.json"
@@ -1845,13 +2752,37 @@ def rollback_zen_backup(zen_profile: ZenProfileInfo, backup_dir: Optional[Path] 
             os.replace(tmp_dst, dst)
         else:
             dst.unlink(missing_ok=True)
+
+    ls_records = manifest.get("ls_origins", [])
+    if ls_records:
+        ls_backup_root = backup_dir / "ls_origins"
+        default_root = zen_profile.path / "storage" / "default"
+        for rec in ls_records:
+            dname = str(rec["dir_name"])
+            target_dir = default_root / dname
+            if rec.get("existed"):
+                src_dir = ls_backup_root / dname
+                exp_files = rec.get("files") or {}
+                if not src_dir.is_dir() or not isinstance(exp_files, dict):
+                    raise MigrationError(f"Local Storage 备份目录缺失: {src_dir}", "backup_corrupt")
+                for rel_p, exp_sha in exp_files.items():
+                    sf = src_dir / rel_p
+                    if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != exp_sha:
+                        raise MigrationError(f"Local Storage 备份文件校验失败: {sf}", "backup_corrupt")
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
+                target_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src_dir, target_dir)
+            else:
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
+
     return backup_dir
 
 
 # ---------------------------------------------------------------------------
 # Cookie Extraction, Validation, Conversion & Staged SQLite Commit
 # ---------------------------------------------------------------------------
-
 def validate_cookie_record(host_key: str, name: str, value: str, path: str, is_secure: int) -> bool:
     if not host_key or (not name and not value):
         return False
@@ -2006,6 +2937,8 @@ def read_and_convert_arc_profile_cookies(
                 host_str, str(plain_val or ""), bytes(enc_val) if enc_val is not None else b"", db_version
             )
         except MigrationError as exc:
+            if exc.code.startswith("keychain_"):
+                raise
             if exc.code == "v20_encryption":
                 stats.v20_unsupported += 1
             elif exc.code in ("oversized_field", "ambiguous_secret"):
@@ -2161,6 +3094,18 @@ def apply_cookies_to_zen(
     return schema_ver, verified_total
 
 
+def _extract_user_context_id_from_oa(oa: str) -> int:
+    if not oa or "userContextId=" not in oa:
+        return 0
+    for part in oa.lstrip("^").split("&"):
+        if part.startswith("userContextId="):
+            try:
+                return int(part.split("=", 1)[1])
+            except ValueError:
+                return 0
+    return 0
+
+
 def _simulate_or_write_batches(
     conn: sqlite3.Connection,
     batches: Sequence[Tuple[List[ConvertedCookie], ProfileImportStats]],
@@ -2181,9 +3126,17 @@ def _simulate_or_write_batches(
     ts_col = "updateTime" if "updateTime" in col_set else "creationTime"
     cur.execute(f"SELECT id, name, host, path, originAttributes, COALESCE({ts_col}, creationTime, 0), COALESCE(creationTime, 0) FROM moz_cookies")
     existing_map: Dict[Tuple[str, str, str, str], Tuple[int, int]] = {}
+    existing_by_cohort: Dict[Tuple[int, str], Dict[Tuple[str, str, str, str], Tuple[int, int]]] = {}
     used_creation_times: Set[int] = set()
+
     for row_id, name, host, path, oa, existing_ts, c_time in cur.fetchall():
-        existing_map[(str(name), str(host), str(path), str(oa))] = (int(row_id), int(existing_ts or 0))
+        k = (str(name), str(host), str(path), str(oa))
+        r_tup = (int(row_id), int(existing_ts or 0))
+        existing_map[k] = r_tup
+        bd = compute_base_domain(str(host or ""))
+        if bd:
+            cid = _extract_user_context_id_from_oa(str(oa or ""))
+            existing_by_cohort.setdefault((cid, bd), {})[k] = r_tup
         if c_time:
             used_creation_times.add(int(c_time))
 
@@ -2236,17 +3189,58 @@ def _simulate_or_write_batches(
     update_sql = f"UPDATE moz_cookies SET {set_clause} WHERE id = ?"
     col_index = {c: idx for idx, c in enumerate(insert_cols)}
 
+    incoming_cohort_max_ts: Dict[Tuple[int, str], int] = {}
+    incoming_cohort_keys: Dict[Tuple[int, str], Set[Tuple[str, str, str, str]]] = {}
+    for cookies, stats in batches:
+        for c in cookies:
+            ck = (stats.user_context_id, c.base_domain)
+            inc_ts = c.update_time_us if "updateTime" in col_set else c.creation_time_us
+            if inc_ts > incoming_cohort_max_ts.get(ck, 0):
+                incoming_cohort_max_ts[ck] = inc_ts
+            incoming_cohort_keys.setdefault(ck, set()).add((c.name, c.host, c.path, c.origin_attributes))
+
+    cohort_decision: Dict[Tuple[int, str], bool] = {}
+    for ck, arc_max_ts in incoming_cohort_max_ts.items():
+        if conflict_policy == "overwrite":
+            cohort_decision[ck] = True
+        elif conflict_policy == "newer":
+            z_cohort = existing_by_cohort.get(ck)
+            if not z_cohort:
+                cohort_decision[ck] = True
+            else:
+                z_max_ts = max(v[1] for v in z_cohort.values())
+                cohort_decision[ck] = arc_max_ts >= z_max_ts
+        else:
+            cohort_decision[ck] = False
+
     if write:
         conn.execute("BEGIN IMMEDIATE")
 
     try:
+        purged_cohorts: Set[Tuple[int, str]] = set()
         for cookies, stats in batches:
             for c in cookies:
+                ck = (stats.user_context_id, c.base_domain)
                 key = (c.name, c.host, c.path, c.origin_attributes)
                 incoming_ts = c.update_time_us if "updateTime" in col_set else c.creation_time_us
-                existing = existing_map.get(key)
 
+                if conflict_policy in ("overwrite", "newer") and cohort_decision.get(ck, False) and ck not in purged_cohorts:
+                    purged_cohorts.add(ck)
+                    z_cohort = existing_by_cohort.get(ck, {})
+                    keep_keys = incoming_cohort_keys.get(ck, set())
+                    for zk, (z_rowid, _) in list(z_cohort.items()):
+                        if zk not in keep_keys:
+                            if write and z_rowid > 0:
+                                cur.execute("DELETE FROM moz_cookies WHERE id = ?", (z_rowid,))
+                            existing_map.pop(zk, None)
+                            z_cohort.pop(zk, None)
+                            stats.purged_stale += 1
+
+                existing = existing_map.get(key)
                 if existing is None:
+                    if conflict_policy == "newer" and not cohort_decision.get(ck, True):
+                        stats.skipped_existing += 1
+                        continue
                     uniq_c_us = _allocate_unique_creation_time(c.creation_time_us)
                     if write:
                         cur.execute(insert_sql, _values_for_cookie(c, uniq_c_us))
@@ -2257,9 +3251,8 @@ def _simulate_or_write_batches(
                     stats.added += 1
                     stats.domain_counts[c.base_domain] = stats.domain_counts.get(c.base_domain, 0) + 1
                 else:
-                    row_id, existing_ts = existing
-                    should_update = conflict_policy == "overwrite" or (conflict_policy == "newer" and incoming_ts > existing_ts)
-                    if not should_update:
+                    row_id, _ = existing
+                    if conflict_policy == "skip" or (conflict_policy == "newer" and not cohort_decision.get(ck, False)):
                         stats.skipped_existing += 1
                         continue
                     if write and row_id > 0:
@@ -2281,7 +3274,6 @@ def _simulate_or_write_batches(
 # ---------------------------------------------------------------------------
 # High-Level Orchestrator (Used by both CLI and Local Web GUI)
 # ---------------------------------------------------------------------------
-
 def parse_container_map_arg(raw_arg: Optional[str]) -> Dict[str, int]:
     if not raw_arg:
         return {}
@@ -2331,8 +3323,10 @@ def run_cookie_migration(
     container_map: Optional[Dict[str, int]] = None,
     single_container: Optional[int] = None,
     auto_create_containers: bool = True,
-    conflict_policy: str = "newer",
+    conflict_policy: str = "overwrite",
+    include_cookies: bool = True,
     include_session: bool = False,
+    include_local_storage: bool = True,
     session_ttl_hours: float = 24.0,
     partitioned_mode: str = "convert",
     dry_run: bool = False,
@@ -2380,7 +3374,7 @@ def run_cookie_migration(
             quit_zen_gracefully(zen_prof.path)
         else:
             raise MigrationError(
-                "检测到 Zen 浏览器正在运行！Zen 退出时会覆盖内存中的 Cookie 库。请先退出 Zen，或添加 `--quit-zen` 参数自动优雅退出后再导入。",
+                "检测到 Zen 浏览器正在运行！Zen 退出时会覆盖内存中的存储库。请先退出 Zen，或添加 `--quit-zen` 参数自动优雅退出后再导入。",
                 "zen_running",
             )
 
@@ -2388,30 +3382,75 @@ def run_cookie_migration(
     now_us = int(time.time() * 1_000_000)
 
     batches: List[Tuple[List[ConvertedCookie], ProfileImportStats]] = []
+    ls_batches: List[Tuple[List[Tuple[GeckoOriginSpec, Dict[str, str], int]], ProfileImportStats]] = []
+    touched_ls_dirs: List[str] = []
+
+    if not include_cookies and not include_local_storage:
+        raise MigrationError("不能同时关闭 Cookie 与 Local Storage 迁移。", "bad_args")
+
     with EphemeralArcKeyVault(user_data_dir, explicit_passphrase=explicit_passphrase) as vault:
         for arc_prof in arc_profiles:
             m = mapping_by_dir[arc_prof.dir_name]
-            cookies, st = read_and_convert_arc_profile_cookies(
-                arc_prof,
-                m,
-                vault,
-                now_us=now_us,
-                domain_filters=domain_filters,
-                exclude_domain_filters=exclude_domain_filters,
-                allowed_base_domains=allowed_bds,
-                include_session=include_session,
-                session_ttl_hours=session_ttl_hours,
-                partitioned_mode=partitioned_mode,
-            )
+            if include_cookies:
+                cookies, st = read_and_convert_arc_profile_cookies(
+                    arc_prof,
+                    m,
+                    vault,
+                    now_us=now_us,
+                    domain_filters=domain_filters,
+                    exclude_domain_filters=exclude_domain_filters,
+                    allowed_base_domains=allowed_bds,
+                    include_session=include_session,
+                    session_ttl_hours=session_ttl_hours,
+                    partitioned_mode=partitioned_mode,
+                )
+            else:
+                cookies = []
+                st = ProfileImportStats(
+                    arc_profile=arc_prof.dir_name,
+                    arc_display_name=arc_prof.display_name,
+                    user_context_id=m.user_context_id,
+                    container_name=m.container_name,
+                )
             batches.append((cookies, st))
+
+            if include_local_storage:
+                ls_map, ls_ts_map = read_arc_profile_local_storage(arc_prof.profile_dir, use_cache=False)
+                prof_ls_entries: List[Tuple[GeckoOriginSpec, Dict[str, str], int]] = []
+                for orig_url, kv in sorted(ls_map.items()):
+                    ohost = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
+                    if not ohost:
+                        continue
+                    bd = compute_base_domain(ohost)
+                    if allowed_bds is not None and bd not in allowed_bds:
+                        continue
+                    if not domain_matches_filter(ohost, domain_filters, exclude_domain_filters):
+                        continue
+                    spec = build_gecko_origin_spec(orig_url, m.user_context_id)
+                    if spec is None:
+                        continue
+                    prof_ls_entries.append((spec, kv, int(ls_ts_map.get(orig_url, 0))))
+                    touched_ls_dirs.append(spec.dir_name)
+                ls_batches.append((prof_ls_entries, st))
 
     backup_dir: Optional[Path] = None
     created_containers: List[ZenContainerInfo] = []
     if not dry_run:
-        backup_dir = create_zen_backup(zen_prof)
+        backup_dir = create_zen_backup(zen_prof, touched_ls_dir_names=touched_ls_dirs)
         created_containers = ensure_zen_containers_written(zen_prof.containers_path, mappings)
 
-    schema_ver, verified_total = apply_cookies_to_zen(zen_prof, batches, conflict_policy=conflict_policy, dry_run=dry_run)
+    if include_cookies:
+        schema_ver, verified_total = apply_cookies_to_zen(zen_prof, batches, conflict_policy=conflict_policy, dry_run=dry_run)
+    else:
+        schema_ver, verified_total = zen_prof.schema_version, None
+    if include_local_storage and ls_batches:
+        apply_local_storage_to_zen(
+            zen_prof,
+            ls_batches,
+            conflict_policy=conflict_policy,
+            now_us=now_us,
+            dry_run=dry_run,
+        )
 
     return ImportRunReport(
         dry_run=dry_run,
@@ -2426,10 +3465,6 @@ def run_cookie_migration(
     )
 
 
-# ---------------------------------------------------------------------------
-# Terminal Formatting
-# ---------------------------------------------------------------------------
-
 def print_scan_overview(
     arc_root: Path,
     arc_profiles: Sequence[ArcProfileInfo],
@@ -2437,14 +3472,15 @@ def print_scan_overview(
     selected_zen: ZenProfileInfo,
     mappings: Sequence[ProfileMapping],
 ) -> None:
-    print("=" * 76)
-    print("  Arc -> Zen Cookie 无缝迁移工具 (参照 Ardia Browser Rust 架构实现)")
-    print("=" * 76)
+    print("=" * 78)
+    print(f"  arc2zen v{TOOL_VERSION} — Arc -> Zen 跨内核 Cookie & Local Storage 迁移工作台")
+    print("=" * 78)
     print(f"\n[1] Arc 数据源目录: {arc_root}")
     for p in arc_profiles:
         spaces_str = f" | Spaces: {', '.join(p.space_names)}" if p.space_names else ""
         email_str = f" <{p.account_email}>" if p.account_email else ""
-        print(f"    - {p.dir_name} ({p.display_name}{email_str}): 共 {p.total_rows} 条记录 (其中加密 {p.encrypted_rows} 条){spaces_str}")
+        ls_str = f" | Local Storage: {p.ls_origins_count} 源 ({p.ls_keys_count} 键)" if p.ls_origins_count else ""
+        print(f"    - {p.dir_name} ({p.display_name}{email_str}): Cookie {p.total_rows} 条 (加密 {p.encrypted_rows}){ls_str}{spaces_str}")
 
     print(f"\n[2] Zen 目标配置 ({len(zen_profiles)} 个已发现，当前选中 `*`):")
     for zp in zen_profiles:
@@ -2457,53 +3493,53 @@ def print_scan_overview(
     print("\n[3] Arc Profile -> Zen 容器 (userContextId) 自动对齐映射:")
     for m in mappings:
         cid_tag = "userContextId=0 (无前缀)" if m.user_context_id == 0 else f"^userContextId={m.user_context_id}"
-        new_tag = " [导入时自动创建容器]" if m.needs_container_creation else ""
-        print(f"    - Arc [{m.arc_dir_name} / {m.arc_display_name}]  ==>  Zen 容器 [{m.container_name}] ({cid_tag}){new_tag}")
-        print(f"        依据: {m.match_reason}")
-    print()
+        new_tag = " [导入时自动新建]" if m.needs_container_creation else ""
+        print(f"    - Arc '{m.arc_dir_name}' ({m.arc_display_name})  ==>  Zen 容器 '{m.container_name}' ({cid_tag}){new_tag}")
+        print(f"      依据: {m.match_reason}")
+    print("=" * 78 + "\n")
 
 
 def print_sites_table(catalog: Sequence[SiteCatalogEntry], limit: int = 60) -> None:
-    auth_cnt = sum(1 for s in catalog if s.has_auth_signal)
-    missing_cnt = sum(1 for s in catalog if s.zen_existing_count == 0 and not s.is_tracker_domain)
-    tracker_cnt = sum(1 for s in catalog if s.is_tracker_domain)
-    print("=" * 88)
+    auth_total = sum(1 for s in catalog if s.has_auth_signal)
+    missing_total = sum(1 for s in catalog if s.zen_existing_count == 0 and s.zen_ls_key_count == 0)
+    ls_sites = sum(1 for s in catalog if s.ls_key_count > 0)
+    print("=" * 96)
     print(
-        f"  Arc 站点目录预览 (共 {len(catalog)} 个有效主域名 | "
-        f"疑似登录态: {auth_cnt} 个 | Zen 尚未拥有: {missing_cnt} 个 | 纯追踪域名: {tracker_cnt} 个)"
+        f"  Arc 站点目录 (共 {len(catalog)} 个独立站点 | 含登录凭证: {auth_total} 个 | 含 Local Storage: {ls_sites} 个 | Zen 未收录: {missing_total} 个)"
     )
-    print("=" * 88)
-    print(f"  {'站点主域名':<28} {'持久/会话':<12} {'状态标签':<22} {'关键登录态 Cookie 名称'}")
-    print("-" * 88)
+    print("=" * 96)
+    print(f"  {'站点主域名 (baseDomain)':<28} {'Cookies':<11} {'LocalStorage':<14} {'状态标记':<18} {'代表凭证键'}")
+    print("-" * 96)
     shown = catalog[:limit] if limit > 0 else catalog
     for s in shown:
-        cnt_str = f"{s.persistent_count} / {s.session_count}"
+        cnt_str = f"{s.persistent_count}P" + (f"+{s.session_count}S" if s.session_count else "")
+        ls_str = f"{s.ls_key_count} 键" if s.ls_key_count else "-"
         tags = []
         if s.has_auth_signal:
-            tags.append("[登录态]")
+            tags.append("[登录凭证]")
         elif s.is_tracker_domain:
-            tags.append("[追踪器]")
-        if s.zen_existing_count == 0:
-            tags.append("Zen缺失")
+            tags.append("[追踪域]")
+        if s.zen_existing_count == 0 and s.zen_ls_key_count == 0:
+            tags.append("[Zen缺失]")
         elif s.arc_has_newer:
-            tags.append(f"Arc较新(Zen:{s.zen_existing_count})")
+            tags.append("[Arc较新]")
         else:
-            tags.append(f"Zen已有({s.zen_existing_count})")
-        tag_str = " ".join(tags)
-        sample_names = ", ".join((s.auth_cookie_names or s.cookie_names)[:4])
-        if len(sample_names) > 26:
-            sample_names = sample_names[:23] + "..."
-        print(f"  {s.base_domain:<28} {cnt_str:<12} {tag_str:<22} {sample_names}")
+            tags.append(f"[Zen:{s.zen_existing_count}]")
+        tag_str = "".join(tags)
+        sample_keys = ", ".join((s.auth_cookie_names + s.ls_auth_keys)[:3] or s.cookie_names[:3])
+        if len(sample_keys) > 24:
+            sample_keys = sample_keys[:21] + "..."
+        print(f"  {s.base_domain:<28} {cnt_str:<11} {ls_str:<14} {tag_str:<18} {sample_keys}")
     if limit > 0 and len(catalog) > limit:
-        print(f"  ... 其余 {len(catalog) - limit} 个站点已省略（加 --limit 0 查看全部，或运行 --gui 打开可视化筛选面板）")
-    print("=" * 88 + "\n")
+        print(f"  ... 其余 {len(catalog) - limit} 个站点已省略（加 --limit 0 查看全部，或运行 --gui 打开工作台）")
+    print("=" * 96 + "\n")
 
 
 def print_import_report(report: ImportRunReport) -> None:
     mode_banner = "【DRY-RUN 预演报告（未修改任何 Zen 文件）】" if report.dry_run else "【正式导入完成报告】"
-    print("\n" + "=" * 76)
+    print("\n" + "=" * 78)
     print(f"  {mode_banner}")
-    print("=" * 76)
+    print("=" * 78)
     print(f"  Zen Profile       : {report.zen_profile}")
     print(f"  cookies.sqlite 版本: Schema v{report.zen_schema_version} | expiry 单位: {report.expiry_unit}")
     if report.backup_dir:
@@ -2512,688 +3548,1110 @@ def print_import_report(report: ImportRunReport) -> None:
         c_list = ", ".join(f"{c.name} (#{c.user_context_id})" for c in report.created_containers)
         print(f"  新建 Zen 容器     : {c_list}")
 
-    print("-" * 76)
+    print("-" * 78)
     for st in report.profile_stats:
         cid_str = "Default(0)" if st.user_context_id == 0 else f"#{st.user_context_id}"
         print(f"  * Arc [{st.arc_profile} / {st.arc_display_name}] -> Zen 容器 [{st.container_name} {cid_str}]")
-        print(f"      读取总数: {st.read_total} | 新增写入: {st.added} | 更新旧值: {st.updated} | 保留较新/已存在: {st.skipped_existing}")
-        skipped_parts = []
-        if st.skipped_expired:
-            skipped_parts.append(f"已过期={st.skipped_expired}")
-        if st.skipped_session:
-            skipped_parts.append(f"临时会话Cookie={st.skipped_session} (加 --include-session 可一并迁移)")
-        if st.skipped_partitioned:
-            skipped_parts.append(f"分区跳过={st.skipped_partitioned}")
-        if st.skipped_domain_filter:
-            skipped_parts.append(f"站点未选中/过滤={st.skipped_domain_filter}")
-        if st.skipped_invalid:
-            skipped_parts.append(f"格式不合规={st.skipped_invalid}")
-        if st.decrypt_failed:
-            skipped_parts.append(f"解密失败={st.decrypt_failed}")
-        if st.v20_unsupported:
-            skipped_parts.append(f"Windows-v20保护={st.v20_unsupported}")
-        if skipped_parts:
-            print("      跳过明细: " + ", ".join(skipped_parts))
-
+        print(
+            f"      Cookies       : 读取 {st.read_total} | 新增 {st.added} | 覆盖更新 {st.updated} | 清理旧残余 {st.purged_stale} | 跳过 {st.skipped_existing}"
+        )
+        print(
+            f"      Local Storage : 写入源 {st.ls_origins_written} 个 | 新增键 {st.ls_keys_added} | 覆盖键 {st.ls_keys_updated} | 跳过键 {st.ls_keys_skipped}"
+        )
         if st.domain_counts:
             top_domains = sorted(st.domain_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
             top_str = ", ".join(f"{d} ({cnt})" for d, cnt in top_domains)
-            print(f"      命中站点: {top_str}")
+            print(f"      命中站点      : {top_str}")
 
     totals = report.summary_totals()
-    print("-" * 76)
+    print("-" * 78)
     print(
-        f"  合计 => 新增: {totals['added']} | 更新: {totals['updated']} | "
-        f"跳过已存在: {totals['skipped_existing']} | 站点过滤: {totals['skipped_domain_filter']} | "
-        f"过期/会话跳过: {totals['skipped_expired'] + totals['skipped_session']} | "
-        f"解密失败: {totals['decrypt_failed'] + totals['v20_unsupported']}"
+        f"  合计 => Cookie 新增: {totals['added']} | 更新: {totals['updated']} | 清理旧残余: {totals['purged_stale']} | "
+        f"Local Storage 写入源: {totals['ls_origins_written']} (键 +{totals['ls_keys_added']}/~{totals['ls_keys_updated']})"
     )
     if report.verified_target_total is not None:
-        print(f"  目标库校验 => Zen cookies.sqlite 完整性 OK，当前库内有效 Cookie 总数: {report.verified_target_total}")
+        print(f"  目标库校验 => Zen cookies.sqlite & LSNG 完整性 OK，当前有效 Cookie 总数: {report.verified_target_total}")
         print("  回滚指令   => 如需恢复导入前状态，运行: python3 arc2zen_cookies.py rollback")
-    print("=" * 76 + "\n")
+    print("=" * 78 + "\n")
 
-
-# ---------------------------------------------------------------------------
-# Local Loopback Web GUI (--gui) with Full Interactive Visual Site Picker
-# ---------------------------------------------------------------------------
 
 GUI_TEMPLATE = """<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Arc → Zen 站点 Cookie 可视化迁移助手</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>arc2zen v1.3 — 可视化站点筛选与跨内核存储迁移工作台</title>
+<script>
+(function() {
+  try {
+    var saved = localStorage.getItem("arc2zen_theme");
+    if (saved === "light" || saved === "dark") {
+      document.documentElement.setAttribute("data-theme", saved);
+    } else {
+      var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    }
+  } catch (e) {
+    document.documentElement.setAttribute("data-theme", "light");
+  }
+})();
+</script>
 <style>
-  :root {
-    --bg: #f4f6fa; --surface: #ffffff; --surface-alt: #f8fafd; --border: #e3e8f0;
-    --text: #141824; --muted: #5a6478; --accent: #2956e8; --accent-hover: #1d44c7;
-    --accent-soft: #eef2ff; --ok-bg: #ecfdf3; --ok-fg: #067647; --ok-bd: #abefc6;
-    --warn-bg: #fffaeb; --warn-fg: #93370d; --warn-bd: #fedf89;
-    --err-bg: #fef3f2; --err-fg: #b42318; --err-bd: #fecdca;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; padding: 28px 18px 110px; background: var(--bg); color: var(--text);
-    font: 13.5px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
-  }
-  .wrap { max-width: 1040px; margin: 0 auto; }
-  header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 18px; }
-  h1 { margin: 0 0 5px; font-size: 21px; font-weight: 720; letter-spacing: -0.015em; }
-  .sub { color: var(--muted); margin: 0; font-size: 13px; }
-  .badge-top {
-    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
-    background: var(--accent-soft); color: var(--accent); white-space: nowrap;
-  }
-  .card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-    padding: 18px 20px; margin-bottom: 14px; box-shadow: 0 1px 2px rgba(16,24,40,0.03);
-  }
-  .card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
-  .card h2 { margin: 0; font-size: 15px; font-weight: 680; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
-  label.fld { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
-  select, input[type="text"] {
-    width: 100%; padding: 8px 11px; border: 1px solid var(--border); border-radius: 9px;
-    font-size: 13.5px; color: var(--text); background: #fff; outline: none;
-  }
-  select:focus, input[type="text"]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(41,86,232,0.12); }
-  .checks { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 12px; }
-  .checks label { display: inline-flex; align-items: center; gap: 6px; color: var(--text); font-weight: 500; cursor: pointer; user-select: none; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; font-size: 12px; background: var(--surface-alt); position: sticky; top: 0; z-index: 2; }
-  tr:last-child td { border-bottom: none; }
+:root, [data-theme="light"] {
+  --bg: #F6F5F2;
+  --surface: #FFFFFF;
+  --surface-subtle: #EFECE6;
+  --surface-hover: #F3F1EC;
+  --surface-selected: #EBE8E0;
+  --border: #E2DFD7;
+  --border-strong: #C5C1B5;
+  --ink: #161615;
+  --ink-secondary: #575653;
+  --ink-muted: #86847E;
+  --dot-ok: #1F7A4C;
+  --dot-warn: #AD6800;
+  --dot-danger: #C4322B;
+  --tag-auth-bg: #EAE7DF;
+  --tag-auth-border: #C4C0B4;
+  --danger-bg: #FCECE9;
+  --danger-border: #E4B4AE;
+  --danger-ink: #9E221B;
+  --warn-bg: #FAF1E0;
+  --warn-border: #E0C795;
+  --warn-ink: #875100;
+  --ok-bg: #E8F3EC;
+  --ok-border: #B4D5C1;
+  --ok-ink: #185D3A;
+  color-scheme: light;
+}
+[data-theme="dark"] {
+  --bg: #111110;
+  --surface: #181817;
+  --surface-subtle: #21211F;
+  --surface-hover: #1D1D1B;
+  --surface-selected: #252522;
+  --border: #2C2C29;
+  --border-strong: #42413C;
+  --ink: #EDEDEA;
+  --ink-secondary: #A3A29C;
+  --ink-muted: #6E6D68;
+  --dot-ok: #3FB950;
+  --dot-warn: #D29922;
+  --dot-danger: #F85149;
+  --tag-auth-bg: #272724;
+  --tag-auth-border: #4A4943;
+  --danger-bg: #2B1717;
+  --danger-border: #5E2828;
+  --danger-ink: #FF948E;
+  --warn-bg: #292113;
+  --warn-border: #59441D;
+  --warn-ink: #E3B341;
+  --ok-bg: #14261B;
+  --ok-border: #264D34;
+  --ok-ink: #63C777;
+  color-scheme: dark;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; min-height: 100vh;
+  background: var(--bg); color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  font-size: 12.5px; line-height: 1.45; -webkit-font-smoothing: antialiased;
+}
+.mono { font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+.app-shell { min-height: 100vh; display: flex; flex-direction: column; }
 
-  /* Visual Site Picker Styles */
-  .toolbar { display: grid; grid-template-columns: 1fr 220px; gap: 10px; margin-bottom: 11px; }
-  @media (max-width: 680px) { .toolbar { grid-template-columns: 1fr; } }
-  .search-wrap { position: relative; }
-  .search-clear {
-    position: absolute; right: 9px; top: 50%; transform: translateY(-50%);
-    border: none; background: transparent; color: var(--muted); cursor: pointer; padding: 2px 6px; font-size: 14px;
-  }
-  .filter-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
-  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
-  .tab {
-    padding: 5px 11px; border-radius: 999px; border: 1px solid var(--border); background: #fff;
-    color: var(--muted); font-size: 12.5px; font-weight: 600; cursor: pointer; transition: all .12s;
-  }
-  .tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .quick-btns { display: flex; gap: 7px; flex-wrap: wrap; margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px dashed var(--border); }
-  button {
-    padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border);
-    background: #fff; color: var(--text); font-weight: 600; font-size: 12.8px; cursor: pointer;
-  }
-  button:hover:not(:disabled) { background: #f5f7fb; }
-  button.sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  button.primary:hover:not(:disabled) { background: var(--accent-hover); }
-  button.soft { background: var(--accent-soft); border-color: #d6e0ff; color: var(--accent); }
-  button:disabled { opacity: 0.52; cursor: not-allowed; }
+.topbar { position: sticky; top: 0; z-index: 40; background: var(--surface); border-bottom: 1px solid var(--border); }
+.topbar-inner {
+  max-width: 1320px; margin: 0 auto; padding: 8px 18px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.brand-group { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.brand-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink); }
+.version-tag {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 5px;
+  font-size: 11px; color: var(--ink-secondary); background: var(--surface-subtle);
+  border: 1px solid var(--border); border-radius: 4px;
+}
+.v-sep { width: 1px; height: 14px; background: var(--border); flex-shrink: 0; }
+.brand-caption { color: var(--ink-secondary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.field-inline { display: inline-flex; align-items: center; gap: 6px; }
+.field-label { color: var(--ink-muted); font-size: 11.5px; white-space: nowrap; }
 
-  .site-list-box {
-    max-height: 470px; overflow-y: auto; border: 1px solid var(--border); border-radius: 11px; background: #fff;
-  }
-  tr.site-row { cursor: pointer; transition: background .08s; }
-  tr.site-row:hover { background: #f8faff; }
-  tr.site-row.checked { background: #f3f6ff; }
-  .dom-cell { display: flex; align-items: flex-start; gap: 9px; }
-  .avatar {
-    width: 24px; height: 24px; border-radius: 6px; background: #eaeff8; color: #2c3e66;
-    font-weight: 700; font-size: 12px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; margin-top: 1px;
-  }
-  .avatar.auth { background: #e0ebff; color: #1d44c7; }
-  .dom-title { font-weight: 650; font-size: 13.5px; color: var(--text); }
-  .dom-meta { font-size: 11.8px; color: var(--muted); margin-top: 2px; }
-  details.sub-details { margin-top: 4px; font-size: 11.8px; color: var(--muted); }
-  details.sub-details summary { cursor: pointer; color: var(--accent); font-weight: 500; outline: none; display: inline-block; }
-  .tag { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 600; margin: 1px 4px 1px 0; white-space: nowrap; }
-  .tag.auth { background: #ecfdf3; color: #067647; border: 1px solid #abefc6; }
-  .tag.new { background: #eef2ff; color: #2956e8; border: 1px solid #d6e0ff; }
-  .tag.newer { background: #fffaeb; color: #b54708; border: 1px solid #fedf89; }
-  .tag.exist { background: #f2f4f7; color: #475467; }
-  .tag.tracker { background: #fef3f2; color: #b42318; }
-  .pill { display: inline-block; padding: 1px 7px; border-radius: 6px; font-size: 11.5px; background: #f2f4f7; color: #344054; margin: 2px 4px 2px 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .pill.auth-cookie { background: #e6f4ea; color: #0d652d; font-weight: 600; }
-  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: #f2f4f7; padding: 2px 5px; border-radius: 5px; }
+select, input[type="text"] {
+  height: 28px; padding: 0 8px; font-family: inherit; font-size: 12px;
+  color: var(--ink); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 4px; outline: none; transition: border-color 0.12s ease;
+}
+select { padding-right: 22px; cursor: pointer; }
+select:hover, input[type="text"]:hover { border-color: var(--border-strong); }
+select:focus, input[type="text"]:focus { border-color: var(--ink); }
+#zenProfile { min-width: 190px; max-width: 300px; font-size: 11.5px; }
 
-  .banner { padding: 11px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 13px; display: none; }
-  .banner.ok { display: block; background: var(--ok-bg); color: var(--ok-fg); border: 1px solid var(--ok-bd); }
-  .banner.warn { display: block; background: var(--warn-bg); color: var(--warn-fg); border: 1px solid var(--warn-bd); }
-  .banner.err { display: block; background: var(--err-bg); color: var(--err-fg); border: 1px solid var(--err-bd); }
+.status-badge {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px;
+  background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 4px;
+  font-size: 11.5px; color: var(--ink-secondary); white-space: nowrap;
+}
+.status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-muted); flex-shrink: 0; display: inline-block; }
+.status-dot.is-ok { background: var(--dot-ok); }
+.status-dot.is-warn { background: var(--dot-warn); }
+.status-dot.is-danger { background: var(--dot-danger); }
 
-  .sticky-bar {
-    position: fixed; left: 0; right: 0; bottom: 0; z-index: 20;
-    background: rgba(255,255,255,0.94); backdrop-filter: blur(10px);
-    border-top: 1px solid var(--border); padding: 12px 20px;
-    box-shadow: 0 -4px 16px rgba(16,24,40,0.06);
-  }
-  .sticky-inner {
-    max-width: 1040px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap;
-  }
-  .sel-stats { font-size: 13.5px; color: var(--text); }
-  .sel-stats strong { color: var(--accent); font-size: 15px; }
-  .sticky-actions { display: flex; gap: 9px; flex-wrap: wrap; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 28px; padding: 0 11px; font-family: inherit; font-size: 12px; font-weight: 500;
+  color: var(--ink); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 4px; cursor: pointer; white-space: nowrap; user-select: none;
+  transition: background-color 0.1s ease, border-color 0.1s ease;
+}
+.btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--border-strong); }
+.btn:disabled { opacity: 0.42; cursor: not-allowed; }
+.btn-icon { width: 28px; padding: 0; }
+.btn-primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.btn-primary:hover:not(:disabled) { background: var(--ink); color: var(--bg); opacity: 0.88; border-color: var(--ink); }
+.btn-danger-armed { background: var(--danger-bg); color: var(--danger-ink); border-color: var(--danger-border); }
+.btn-subtle { height: 24px; padding: 0 8px; font-size: 11.5px; color: var(--ink-secondary); background: transparent; border-color: transparent; }
+.btn-subtle:hover:not(:disabled) { color: var(--ink); background: var(--surface-subtle); border-color: var(--border); }
+
+.svg-icon {
+  width: 13.5px; height: 13.5px; stroke: currentColor; stroke-width: 1.5;
+  fill: none; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0;
+}
+.svg-xs { width: 11.5px; height: 11.5px; }
+[data-theme="dark"] .icon-sun { display: inline-block; }
+[data-theme="dark"] .icon-moon { display: none; }
+[data-theme="light"] .icon-sun { display: none; }
+[data-theme="light"] .icon-moon { display: inline-block; }
+
+.workspace {
+  flex: 1; width: 100%; max-width: 1320px; margin: 0 auto;
+  padding: 12px 18px 20px; display: flex; flex-direction: column; gap: 10px;
+}
+
+.notice-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 7px 12px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--surface); font-size: 12px;
+}
+.notice-bar[hidden] { display: none; }
+.notice-bar.is-error { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger-ink); }
+.notice-bar.is-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-ink); }
+.notice-bar.is-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-ink); }
+.notice-content { display: flex; align-items: center; gap: 8px; min-width: 0; }
+
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+.workbench-row {
+  padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.workbench-row + .workbench-row { border-top: 1px solid var(--border); }
+.strip-lead { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; flex-wrap: wrap; }
+.strip-title { color: var(--ink-muted); font-size: 11.5px; font-weight: 500; white-space: nowrap; min-width: 58px; }
+.profiles-list { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1; }
+
+.prof-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 4px;
+  cursor: pointer; user-select: none;
+}
+.prof-chip.is-checked { background: var(--surface-subtle); border-color: var(--border-strong); }
+.prof-chip input[type="checkbox"] { margin: 0; width: 13px; height: 13px; accent-color: var(--ink); cursor: pointer; }
+.prof-name { font-weight: 500; color: var(--ink); }
+.prof-container {
+  font-size: 11px; padding: 1px 5px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 4px; color: var(--ink-secondary);
+}
+.prof-metrics { font-size: 11px; color: var(--ink-muted); }
+
+.mapping-drawer { border-top: 1px solid var(--border); background: var(--surface-subtle); padding: 8px 12px 10px; }
+.mapping-drawer[hidden] { display: none; }
+.mapping-table { width: 100%; border-collapse: collapse; font-size: 11.5px; background: var(--surface); border: 1px solid var(--border); }
+.mapping-table th, .mapping-table td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--border); }
+.mapping-table th { font-weight: 500; color: var(--ink-muted); background: var(--surface-subtle); }
+.mapping-table tr:last-child td { border-bottom: none; }
+
+.options-wrap { display: flex; align-items: center; gap: 15px; flex-wrap: wrap; }
+.check-label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-secondary); cursor: pointer; user-select: none; }
+.check-label:hover { color: var(--ink); }
+.check-label input[type="checkbox"] { margin: 0; width: 13.5px; height: 13.5px; accent-color: var(--ink); cursor: pointer; }
+
+.inspector-panel { display: flex; flex-direction: column; flex: 1; min-height: 400px; }
+.inspector-bar {
+  padding: 8px 12px; display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap; border-bottom: 1px solid var(--border);
+}
+.segmented {
+  display: inline-flex; align-items: center; padding: 2px; gap: 2px;
+  background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 4px; flex-wrap: wrap;
+}
+.seg-btn {
+  display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px;
+  font-family: inherit; font-size: 11.5px; color: var(--ink-secondary);
+  background: transparent; border: 1px solid transparent; border-radius: 3px; cursor: pointer;
+}
+.seg-btn:hover { color: var(--ink); }
+.seg-btn.is-active { color: var(--ink); font-weight: 500; background: var(--surface); border-color: var(--border); }
+.seg-count { font-size: 11px; color: var(--ink-muted); }
+
+.search-box { position: relative; display: flex; align-items: center; flex: 1; min-width: 230px; max-width: 430px; }
+.search-box .search-icon { position: absolute; left: 8px; color: var(--ink-muted); pointer-events: none; }
+#siteSearch { width: 100%; padding-left: 27px; padding-right: 46px; }
+.search-clear {
+  position: absolute; right: 26px; width: 18px; height: 18px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border: none; color: var(--ink-muted); cursor: pointer; border-radius: 3px;
+}
+.search-clear:hover { color: var(--ink); background: var(--surface-subtle); }
+.search-clear[hidden] { display: none; }
+.kbd-badge {
+  position: absolute; right: 6px; height: 18px; padding: 0 5px;
+  display: inline-flex; align-items: center; font-size: 10.5px; color: var(--ink-muted);
+  background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 3px; pointer-events: none;
+}
+.toolbar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.quick-actions { display: inline-flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+.quick-btn {
+  padding: 2px 6px; height: 22px; font-family: inherit; font-size: 11.5px;
+  color: var(--ink-secondary); background: transparent; border: 1px solid transparent; border-radius: 3px; cursor: pointer;
+}
+.quick-btn:hover { color: var(--ink); background: var(--surface-subtle); border-color: var(--border); }
+.quick-sep { color: var(--border-strong); font-size: 11px; user-select: none; }
+
+.table-scroll { width: 100%; max-height: 520px; overflow-y: auto; overflow-x: auto; flex: 1; }
+.site-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.site-table th {
+  position: sticky; top: 0; z-index: 5; height: 30px; padding: 0 10px;
+  background: var(--surface-subtle); border-bottom: 1px solid var(--border);
+  font-size: 11px; font-weight: 500; color: var(--ink-muted); text-align: left; white-space: nowrap; user-select: none;
+}
+.site-table td { padding: 6px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; font-size: 12px; }
+.col-check { width: 36px; text-align: center !important; padding-left: 8px !important; padding-right: 4px !important; }
+.col-domain { width: 28%; min-width: 210px; }
+.col-signal { width: 24%; min-width: 185px; }
+.col-cookies { width: 15%; min-width: 120px; text-align: right !important; }
+.col-ls { width: 14%; min-width: 110px; text-align: right !important; }
+.col-zen { width: 19%; min-width: 155px; }
+
+.site-row { cursor: pointer; transition: background-color 0.08s ease; }
+.site-row:hover { background: var(--surface-hover); }
+.site-row.is-selected { background: var(--surface-selected); }
+.site-row input[type="checkbox"], #masterCheck {
+  margin: 0; width: 13.5px; height: 13.5px; accent-color: var(--ink); cursor: pointer; vertical-align: middle;
+}
+
+.domain-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.disclose-btn {
+  width: 19px; height: 19px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border: 1px solid transparent; border-radius: 3px; color: var(--ink-muted); cursor: pointer; flex-shrink: 0;
+}
+.disclose-btn:hover { color: var(--ink); background: var(--surface-subtle); border-color: var(--border); }
+.disclose-btn .svg-xs { transition: transform 0.12s ease; }
+.disclose-btn.is-open .svg-xs { transform: rotate(90deg); }
+.domain-name { font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.micro-tag {
+  display: inline-flex; align-items: center; gap: 5px; height: 18px; padding: 0 6px;
+  font-size: 10.5px; border-radius: 3px; border: 1px solid var(--border);
+  background: var(--surface-subtle); color: var(--ink-secondary); white-space: nowrap;
+}
+.micro-tag.is-auth { background: var(--tag-auth-bg); border-color: var(--tag-auth-border); color: var(--ink); font-weight: 500; }
+.micro-tag.is-muted { color: var(--ink-muted); }
+.signal-keys { color: var(--ink-muted); font-size: 11px; margin-left: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.cell-primary { color: var(--ink); font-weight: 500; }
+.cell-sub { color: var(--ink-muted); font-size: 11px; margin-left: 4px; }
+.zen-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.time-text { color: var(--ink-muted); font-size: 11px; white-space: nowrap; }
+
+.detail-row td { padding: 0; background: var(--surface-subtle); border-bottom: 1px solid var(--border); }
+.detail-grid { padding: 10px 16px 12px 42px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 900px) { .detail-grid { grid-template-columns: 1fr; padding-left: 14px; } }
+.detail-block { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 8px 10px; min-width: 0; }
+.detail-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 11px; font-weight: 500; color: var(--ink-muted); }
+.chip-list { display: flex; flex-wrap: wrap; gap: 4px; max-height: 110px; overflow-y: auto; }
+.key-chip {
+  display: inline-flex; align-items: center; padding: 1px 6px; font-size: 11px;
+  color: var(--ink-secondary); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 3px; word-break: break-all;
+}
+.key-chip.is-auth { color: var(--ink); font-weight: 500; background: var(--tag-auth-bg); border-color: var(--tag-auth-border); }
+.detail-note { margin-top: 6px; font-size: 11px; color: var(--warn-ink); }
+.empty-state { padding: 38px 16px; text-align: center; color: var(--ink-muted); font-size: 12px; }
+
+.report-panel { background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px; overflow: hidden; }
+.report-panel[hidden] { display: none; }
+.report-header {
+  padding: 8px 12px; background: var(--surface-subtle); border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.report-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
+.metrics-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+.metric-box { padding: 6px 9px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-subtle); }
+.metric-label { font-size: 11px; color: var(--ink-muted); }
+.metric-val { margin-top: 2px; font-size: 13px; font-weight: 600; color: var(--ink); }
+
+.command-bar { position: sticky; bottom: 0; z-index: 35; background: var(--surface); border-top: 1px solid var(--border); }
+.command-inner {
+  max-width: 1320px; margin: 0 auto; padding: 9px 18px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.summary-cluster { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.summary-text { font-size: 12.5px; color: var(--ink); }
+.summary-hint { font-size: 11px; color: var(--ink-muted); }
+.action-cluster { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+@keyframes spin { to { transform: rotate(360deg); } }
+.spinner {
+  width: 11.5px; height: 11.5px; border: 1.5px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; display: inline-block; animation: spin 0.65s linear infinite;
+}
+.spinner[hidden] { display: none; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div>
-      <h1>Arc → Zen 站点 Cookie 可视化迁移面板</h1>
-      <p class="sub">免钥匙串实时扫描全部站点 · 智能识别登录态 Cookie · 与 Zen 现有库对比 · 支持按站点精确勾选导入（Shift+点击可连选）</p>
-    </div>
-    <div style="display:flex;gap:8px;align-items:center;">
-      <span class="badge-top">v1.2 · Local 127.0.0.1</span>
-      <button class="sm" onclick="refreshAll()">重新扫描</button>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <span class="brand-title mono">arc2zen</span>
+        <span class="version-tag mono">v1.3.0</span>
+        <span class="v-sep" aria-hidden="true"></span>
+        <span class="brand-caption">可视化站点筛选 · Cookie 与 Local Storage 跨内核迁移工作台</span>
+      </div>
+      <div class="topbar-controls">
+        <label class="field-inline" for="zenProfile">
+          <span class="field-label">目标配置</span>
+          <select id="zenProfile" class="mono" aria-label="目标 Zen 配置文件"></select>
+        </label>
+        <div class="status-badge" id="zenStatusBadge">
+          <span class="status-dot" id="zenStatusDot"></span>
+          <span id="zenStatusText">检测中</span>
+        </div>
+        <button type="button" class="btn" id="refreshBtn">
+          <svg class="svg-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72"/><path d="M13.5 2.5v2.75h-2.75"/>
+          </svg>
+          <span>刷新</span>
+        </button>
+        <button type="button" class="btn btn-icon" id="themeToggleBtn" title="切换明暗外观" aria-label="切换明暗外观">
+          <svg class="svg-icon icon-sun" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.8"/>
+            <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M12.42 3.58l-1.06 1.06M4.64 11.36l-1.06 1.06"/>
+          </svg>
+          <svg class="svg-icon icon-moon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M13.2 10.1A5.5 5.5 0 0 1 5.9 2.8a5.5 5.5 0 1 0 7.3 7.3Z"/>
+          </svg>
+        </button>
+      </div>
     </div>
   </header>
 
-  <div id="alertBox" class="banner"></div>
-
-  <div class="card">
-    <div class="card-head"><h2>1. 目标 Zen Profile 与全局导入策略</h2></div>
-    <div class="grid">
-      <div>
-        <label class="fld" for="zenProfile">目标 Zen Profile</label>
-        <select id="zenProfile"></select>
+  <main class="workspace">
+    <div class="notice-bar" id="noticeBar" role="status" hidden>
+      <div class="notice-content">
+        <span class="status-dot" id="noticeDot"></span>
+        <span id="noticeText"></span>
       </div>
-      <div>
-        <label class="fld" for="conflictPolicy">同键 Cookie 冲突策略</label>
-        <select id="conflictPolicy">
-          <option value="newer" selected>仅当 Arc 时间戳较新时更新 (推荐)</option>
-          <option value="skip">保留 Zen 已有 Cookie (不覆盖)</option>
-          <option value="overwrite">始终以 Arc Cookie 覆盖</option>
-        </select>
+      <button type="button" class="btn btn-subtle" id="noticeCloseBtn">关闭</button>
+    </div>
+
+    <section class="panel" aria-label="来源配置与策略">
+      <div class="workbench-row">
+        <div class="strip-lead">
+          <span class="strip-title">Arc 来源</span>
+          <div class="profiles-list" id="profilesStrip"></div>
+        </div>
+        <button type="button" class="btn btn-subtle" id="toggleMappingBtn">容器映射详情</button>
+      </div>
+
+      <div class="mapping-drawer" id="mappingDrawer" hidden>
+        <table class="mapping-table">
+          <thead>
+            <tr><th>Arc 配置</th><th>关联 Spaces</th><th>Cookie 记录</th><th>Local Storage</th><th>目标 Zen 容器</th><th>映射依据</th></tr>
+          </thead>
+          <tbody id="mappingTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="workbench-row">
+        <div class="options-wrap">
+          <label class="field-inline" for="conflictPolicy">
+            <span class="field-label">写入策略</span>
+            <select id="conflictPolicy">
+              <option value="overwrite" selected>整站原子覆盖 (推荐 · 防新旧凭证混杂)</option>
+              <option value="newer">按站点整组活跃时间较新时替换</option>
+              <option value="skip">仅补充缺失键 (保留 Zen 已有项)</option>
+            </select>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="includeLocalStorage" checked>
+            <span>同步 Local Storage (Telegram / Discord / SPA 必需)</span>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="includeSession" checked>
+            <span>包含会话 Cookie (24h 缓冲)</span>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="convertPartitioned" checked>
+            <span>CHIPS 分区转换</span>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="autoQuitZen" checked>
+            <span>导入前自动退出 Zen</span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel inspector-panel" aria-label="站点筛选列表">
+      <div class="inspector-bar">
+        <div class="segmented" id="filterTabs" role="tablist">
+          <button type="button" class="seg-btn is-active" data-tab="all"><span>全部</span><span class="seg-count mono" id="cnt-all">0</span></button>
+          <button type="button" class="seg-btn" data-tab="auth"><span>登录凭证</span><span class="seg-count mono" id="cnt-auth">0</span></button>
+          <button type="button" class="seg-btn" data-tab="ls"><span>Local Storage</span><span class="seg-count mono" id="cnt-ls">0</span></button>
+          <button type="button" class="seg-btn" data-tab="missing"><span>Zen 未收录</span><span class="seg-count mono" id="cnt-missing">0</span></button>
+          <button type="button" class="seg-btn" data-tab="selected"><span>已选</span><span class="seg-count mono" id="cnt-selected">0</span></button>
+        </div>
+        <label class="check-label">
+          <input type="checkbox" id="hideTrackers" checked>
+          <span>隐藏纯追踪域 (<span class="mono" id="trackerCountLabel">0</span>)</span>
+        </label>
+      </div>
+
+      <div class="inspector-bar">
+        <div class="search-box">
+          <svg class="svg-icon search-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.6"/><path d="M10.4 10.4L14 14"/>
+          </svg>
+          <input type="text" id="siteSearch" placeholder="搜索域名、子域、Cookie 或 Local Storage 键名…" autocomplete="off">
+          <button type="button" class="search-clear" id="searchClearBtn" title="清空" hidden>
+            <svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+          <span class="kbd-badge mono">/</span>
+        </div>
+
+        <div class="toolbar-right">
+          <div class="quick-actions">
+            <button type="button" class="quick-btn" data-preset="auth">仅选登录凭证</button>
+            <span class="quick-sep">·</span>
+            <button type="button" class="quick-btn" data-preset="ls">仅选含 LS</button>
+            <span class="quick-sep">·</span>
+            <button type="button" class="quick-btn" data-preset="missing">仅选缺失站点</button>
+            <span class="quick-sep">·</span>
+            <button type="button" class="quick-btn" id="btnSelectVis">全选当前</button>
+            <span class="quick-sep">·</span>
+            <button type="button" class="quick-btn" id="btnInvertVis">反选</button>
+            <span class="quick-sep">·</span>
+            <button type="button" class="quick-btn" data-preset="none">清空</button>
+          </div>
+          <select id="siteSort" aria-label="排序方式">
+            <option value="recommended" selected>排序: 登录凭证优先</option>
+            <option value="recent">排序: 最近活跃</option>
+            <option value="count">排序: Cookie 数量</option>
+            <option value="ls">排序: Local Storage 键数</option>
+            <option value="alpha">排序: 域名 A → Z</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="table-scroll">
+        <table class="site-table">
+          <thead>
+            <tr>
+              <th class="col-check"><input type="checkbox" id="masterCheck" title="全选或取消当前列表"></th>
+              <th class="col-domain">站点主域名</th>
+              <th class="col-signal">凭证特征</th>
+              <th class="col-cookies">Cookies</th>
+              <th class="col-ls">Local Storage</th>
+              <th class="col-zen">Zen 状态 / 活跃</th>
+            </tr>
+          </thead>
+          <tbody id="sitesBody">
+            <tr><td colspan="6" class="empty-state">正在读取本地存储目录…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="report-panel" id="reportPanel" hidden>
+      <div class="report-header">
+        <strong id="reportTitle">执行报告</strong>
+        <button type="button" class="btn btn-subtle" id="closeReportBtn">收起</button>
+      </div>
+      <div class="report-body" id="reportBody"></div>
+    </section>
+  </main>
+
+  <footer class="command-bar">
+    <div class="command-inner">
+      <div class="summary-cluster">
+        <span class="summary-text mono" id="selectionSummary">已选 0 / 0 站点</span>
+        <span class="summary-hint">按住 Shift 点击行可区间连选</span>
+      </div>
+      <div class="action-cluster">
+        <button type="button" class="btn" id="btnRollback">回滚上次备份</button>
+        <button type="button" class="btn" id="btnDryRun">
+          <span class="spinner" id="spinDry" hidden></span>
+          <span>模拟预演</span>
+        </button>
+        <button type="button" class="btn btn-primary" id="btnImport">
+          <span class="spinner" id="spinImp" hidden></span>
+          <span>备份并导入所选站点</span>
+        </button>
       </div>
     </div>
-    <div class="checks">
-      <label><input type="checkbox" id="includeSession" checked onchange="updateSummaryBar();renderSitesTable();"> 同时迁移会话级 Cookie（赋予 24h 有效期以防活跃登录态丢失）</label>
-      <label><input type="checkbox" id="convertPartitioned" checked> 转换 CHIPS 分区 Cookie (<code>partitionKey</code>)</label>
-      <label><input type="checkbox" id="autoQuitZen" checked> 导入前自动优雅退出运行中的 Zen 浏览器</label>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-head"><h2>2. Arc Profile → Zen 容器 (userContextId) 映射</h2></div>
-    <table>
-      <thead>
-        <tr><th style="width:48px">启用</th><th>Arc Profile / 关联 Spaces</th><th>Cookie 总记录</th><th>目标 Zen 容器</th><th>匹配依据</th></tr>
-      </thead>
-      <tbody id="mappingBody"><tr><td colspan="5">正在读取本地浏览器配置…</td></tr></tbody>
-    </table>
-  </div>
-
-  <div class="card">
-    <div class="card-head">
-      <h2>3. 可视化站点筛选（按需勾选要导入的站点）</h2>
-      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);cursor:pointer;user-select:none;">
-        <input type="checkbox" id="hideTrackers" checked onchange="renderSitesTable()">
-        自动隐藏纯广告/统计追踪域名 (<span id="trackerCountLabel">0</span> 个)
-      </label>
-    </div>
-
-    <div class="toolbar">
-      <div class="search-wrap">
-        <input id="siteSearch" type="text" placeholder="🔍 搜索站点域名、子域名或 Cookie 名称（例如 github、linux.do、google、SESSDATA、user_session）…" oninput="renderSitesTable()">
-        <button class="search-clear" title="清空搜索" onclick="document.getElementById('siteSearch').value='';renderSitesTable();">✕</button>
-      </div>
-      <div>
-        <select id="siteSort" onchange="renderSitesTable()">
-          <option value="recommended" selected>排序：登录态优先 + 数量</option>
-          <option value="recent">排序：最近访问/活跃时间</option>
-          <option value="count">排序：Cookie 数量最多</option>
-          <option value="alpha">排序：域名 A → Z</option>
-        </select>
-      </div>
-    </div>
-
-    <div class="filter-bar">
-      <div class="tabs" id="filterTabs">
-        <button class="tab active" data-tab="all" onclick="setFilterTab('all')">全部站点 (0)</button>
-        <button class="tab" data-tab="auth" onclick="setFilterTab('auth')">🔑 疑似含登录态 (0)</button>
-        <button class="tab" data-tab="missing" onclick="setFilterTab('missing')">🆕 Zen 尚未拥有 (0)</button>
-        <button class="tab" data-tab="newer" onclick="setFilterTab('newer')">🔄 Arc 较新 (0)</button>
-        <button class="tab" data-tab="selected" onclick="setFilterTab('selected')">✓ 已勾选 (0)</button>
-      </div>
-    </div>
-
-    <div class="quick-btns">
-      <button class="sm soft" onclick="selectPreset('auth')">⚡ 一键仅选疑似登录态站点</button>
-      <button class="sm soft" onclick="selectPreset('missing')">🆕 仅选 Zen 缺失站点</button>
-      <button class="sm" onclick="selectVisible(true)">全选当前列表</button>
-      <button class="sm" onclick="invertVisible()">反选当前列表</button>
-      <button class="sm" onclick="selectPreset('none')">清空全部已选</button>
-    </div>
-
-    <div class="site-list-box">
-      <table>
-        <thead>
-          <tr>
-            <th style="width:42px;text-align:center;"><input type="checkbox" id="masterVisibleCheck" title="全选/取消当前可见列表" onchange="selectVisible(this.checked)"></th>
-            <th>站点主域名 (展开可看子域与 Cookie 名)</th>
-            <th style="width:240px;">登录态与 Zen 对比状态</th>
-            <th style="width:155px;">有效 Cookie 明细</th>
-            <th style="width:110px;">最近活跃</th>
-          </tr>
-        </thead>
-        <tbody id="sitesBody"><tr><td colspan="5" style="padding:24px;text-align:center;color:var(--muted);">正在扫描 Arc 站点列表…</td></tr></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card" id="resultCard" style="display:none;">
-    <div class="card-head"><h2 id="resultTitle">执行结果</h2></div>
-    <div id="resultSummary"></div>
-  </div>
-</div>
-
-<div class="sticky-bar">
-  <div class="sticky-inner">
-    <div class="sel-stats" id="selectionSummary">已勾选 <strong>0</strong> 个站点</div>
-    <div class="sticky-actions">
-      <button onclick="runRollback()">回滚最近备份</button>
-      <button id="btnDryRun" onclick="runAction(true)">预演所选站点 (Dry-Run)</button>
-      <button id="btnImport" class="primary" onclick="runAction(false)">一键备份并导入所选站点</button>
-    </div>
-  </div>
+  </footer>
 </div>
 
 <script>
 const TOKEN = __CSRF_TOKEN__;
+const PRELOADED = window.__ARC2ZEN_PREVIEW_DATA__ || null;
+
 let allSites = [];
 let selectedDomains = new Set();
-let activeTab = 'all';
+let expandedDomains = new Set();
+let activeTab = "all";
 let visibleList = [];
 let lastClickedIdx = -1;
 let initializedSelection = false;
+let busy = false;
+let rollbackArmed = false;
+let rollbackTimer = null;
 
-function setAlert(kind, msg) {
-  const box = document.getElementById('alertBox');
-  if (!msg) { box.className = 'banner'; box.textContent = ''; return; }
-  box.className = 'banner ' + kind;
-  box.textContent = msg;
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function(c) {
+    return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
+  });
 }
 
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function showNotice(kind, text) {
+  const bar = document.getElementById("noticeBar");
+  const dot = document.getElementById("noticeDot");
+  const msg = document.getElementById("noticeText");
+  if (!text) { bar.hidden = true; return; }
+  bar.hidden = false;
+  bar.className = "notice-bar" + (kind ? " is-" + kind : "");
+  dot.className = "status-dot" + (kind === "ok" ? " is-ok" : kind === "warn" ? " is-warn" : kind === "error" ? " is-danger" : "");
+  msg.textContent = text;
 }
 
-function formatRelativeTime(ms) {
-  if (!ms || ms <= 0) return '-';
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 120) return '刚刚';
-  if (diffSec < 3600) return Math.floor(diffSec / 60) + ' 分钟前';
-  if (diffSec < 86400) return Math.floor(diffSec / 3600) + ' 小时前';
-  if (diffSec < 86400 * 30) return Math.floor(diffSec / 86400) + ' 天前';
+function formatRelTime(ms) {
+  if (!ms || ms <= 0) return "—";
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 90) return "刚刚";
+  if (sec < 3600) return Math.floor(sec / 60) + "m 前";
+  if (sec < 86400) return Math.floor(sec / 3600) + "h 前";
+  if (sec < 86400 * 30) return Math.floor(sec / 86400) + "d 前";
   const d = new Date(ms);
-  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
 }
 
-async function api(path, body) {
+async function api(path, payload) {
+  if (PRELOADED) {
+    if (path === "/api/scan") return PRELOADED.scan;
+    if (path === "/api/sites") return PRELOADED.sites;
+    if (path === "/api/import") return PRELOADED.report;
+    if (path === "/api/rollback") return { restored_from: "backup-20261218-preview" };
+  }
   const res = await fetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Arc2Zen-Token': TOKEN },
-    body: JSON.stringify(body || {})
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Arc2Zen-Token": TOKEN },
+    body: JSON.stringify(payload || {})
   });
   const data = await res.json();
-  if (!res.ok || data.error) throw new Error(data.error || ('HTTP ' + res.status));
+  if (!res.ok || data.error) throw new Error(data.error || ("HTTP " + res.status));
   return data;
 }
 
-function getCheckedArcProfiles() {
-  return [...document.querySelectorAll('.profCheck:checked')].map(el => el.value);
+function getCheckedProfiles() {
+  return Array.from(document.querySelectorAll(".profCheck:checked")).map(function(el) { return el.value; });
 }
 
-async function refreshAll(selectedZen) {
-  setAlert('', '');
-  try {
-    const scanData = await api('/api/scan', { zen_profile: selectedZen || null });
-    const sel = document.getElementById('zenProfile');
-    sel.innerHTML = '';
-    for (const zp of scanData.zen_profiles) {
-      const opt = document.createElement('option');
-      opt.value = zp.path;
-      opt.textContent = `${zp.name} (Schema v${zp.schema_version}${zp.running ? ' · 运行中' : ''})`;
-      if (zp.path === scanData.selected_zen_path) opt.selected = true;
-      sel.appendChild(opt);
-    }
-    sel.onchange = () => refreshAll(sel.value);
+function usableCountsForSite(s) {
+  const incSess = document.getElementById("includeSession").checked;
+  const incLS = document.getElementById("includeLocalStorage").checked;
+  const cookies = (s.persistent_count || 0) + (incSess ? (s.session_count || 0) : 0);
+  const ls = incLS ? (s.ls_key_count || 0) : 0;
+  return { cookies: cookies, ls: ls, total: cookies + ls };
+}
 
-    const tbody = document.getElementById('mappingBody');
-    tbody.innerHTML = '';
-    for (const row of scanData.rows) {
-      const tr = document.createElement('tr');
-      const spaces = (row.spaces || []).map(s => `<span class="tag exist">${escapeHtml(s)}</span>`).join('') || '<span style="color:#888">无关联 Space</span>';
-      const cidText = row.user_context_id === 0 ? 'Default (0)' : `#${row.user_context_id}`;
-      tr.innerHTML = `
-        <td><input type="checkbox" class="profCheck" value="${escapeHtml(row.dir_name)}" checked onchange="loadSitesCatalog()"></td>
-        <td><strong>${escapeHtml(row.display_name)}</strong> <code>${escapeHtml(row.dir_name)}</code><br>${spaces}</td>
-        <td>${row.total_rows} 条 <span style="color:#667085">(加密 ${row.encrypted_rows})</span></td>
-        <td><strong>${escapeHtml(row.container_name)}</strong> <code>${cidText}</code>${row.needs_creation ? '<br><span class="tag new">自动新建</span>' : ''}</td>
-        <td>${escapeHtml(row.match_reason)}</td>
-      `;
-      tbody.appendChild(tr);
+async function refreshAll(selectedZenPath) {
+  showNotice("", "");
+  try {
+    const scan = await api("/api/scan", { zen_profile: selectedZenPath || null });
+    const sel = document.getElementById("zenProfile");
+    sel.innerHTML = "";
+    (scan.zen_profiles || []).forEach(function(zp) {
+      const opt = document.createElement("option");
+      opt.value = zp.path;
+      opt.textContent = zp.name + " · Schema v" + zp.schema_version;
+      if (zp.path === scan.selected_zen_path) opt.selected = true;
+      sel.appendChild(opt);
+    });
+
+    const dot = document.getElementById("zenStatusDot");
+    const stxt = document.getElementById("zenStatusText");
+    if (scan.zen_running) {
+      dot.className = "status-dot is-warn";
+      stxt.textContent = "Zen 运行中";
+    } else {
+      dot.className = "status-dot is-ok";
+      stxt.textContent = "Zen 已关闭";
     }
-    if (scanData.zen_running) {
-      setAlert('warn', '检测到 Zen 正在运行。已默认勾选“导入前自动优雅退出运行中的 Zen 浏览器”，点击正式导入时将安全关闭 Zen 后再写入。');
-    }
+
+    const strip = document.getElementById("profilesStrip");
+    const mbody = document.getElementById("mappingTableBody");
+    strip.innerHTML = "";
+    mbody.innerHTML = "";
+
+    (scan.rows || []).forEach(function(r) {
+      const cidLabel = r.user_context_id === 0 ? "Default #0" : (r.container_name + " #" + r.user_context_id);
+      const lsCnt = r.ls_keys_count || 0;
+      const lbl = document.createElement("label");
+      lbl.className = "prof-chip is-checked";
+      lbl.innerHTML =
+        '<input type="checkbox" class="profCheck" value="' + esc(r.dir_name) + '" checked>' +
+        '<span class="prof-name">' + esc(r.display_name) + '</span>' +
+        '<span class="prof-container mono">' + esc(cidLabel) + '</span>' +
+        '<span class="prof-metrics mono">' + r.total_rows + ' C / ' + lsCnt + ' LS</span>';
+      const cb = lbl.querySelector("input");
+      cb.addEventListener("change", function() {
+        lbl.classList.toggle("is-checked", cb.checked);
+        loadSitesCatalog();
+      });
+      strip.appendChild(lbl);
+
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        '<td class="mono">' + esc(r.display_name) + " (" + esc(r.dir_name) + ")</td>" +
+        "<td>" + esc((r.spaces || []).join(", ") || "—") + "</td>" +
+        '<td class="mono">' + r.total_rows + " (加密 " + r.encrypted_rows + ")</td>" +
+        '<td class="mono">' + (r.ls_origins_count || 0) + " 源 / " + lsCnt + " 键</td>" +
+        '<td class="mono">' + esc(cidLabel) + (r.needs_creation ? " (新建)" : "") + "</td>" +
+        "<td>" + esc(r.match_reason) + "</td>";
+      mbody.appendChild(tr);
+    });
+
     await loadSitesCatalog();
-  } catch (e) {
-    setAlert('err', e.message);
+  } catch (err) {
+    showNotice("error", err.message);
   }
 }
 
 async function loadSitesCatalog() {
-  const checkedProfs = getCheckedArcProfiles();
-  if (!checkedProfs.length) {
+  const profs = getCheckedProfiles();
+  if (!profs.length) {
     allSites = [];
     renderSitesTable();
     return;
   }
-  const zenProf = document.getElementById('zenProfile').value;
-  const res = await api('/api/sites', { zen_profile: zenProf, arc_profiles: checkedProfs });
+  const res = await api("/api/sites", {
+    zen_profile: document.getElementById("zenProfile").value,
+    arc_profiles: profs
+  });
   allSites = res.sites || [];
-  const trackerTotal = allSites.filter(s => s.is_tracker_domain).length;
-  document.getElementById('trackerCountLabel').textContent = String(trackerTotal);
+  const trackerCnt = allSites.filter(function(s) { return s.is_tracker_domain; }).length;
+  document.getElementById("trackerCountLabel").textContent = String(trackerCnt);
 
   if (!initializedSelection) {
-    // Default: pre-select all non-tracker sites so ad junk is excluded out of the box
-    selectedDomains = new Set(allSites.filter(s => !s.is_tracker_domain).map(s => s.base_domain));
+    selectedDomains = new Set(allSites.filter(function(s) { return !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
     initializedSelection = true;
   } else {
-    const validSet = new Set(allSites.map(s => s.base_domain));
-    selectedDomains = new Set([...selectedDomains].filter(d => validSet.has(d)));
-  }
-  renderSitesTable();
-}
-
-function setFilterTab(tab) {
-  activeTab = tab;
-  for (const btn of document.querySelectorAll('#filterTabs .tab')) {
-    btn.classList.toggle('active', btn.dataset.tab === tab);
+    const valid = new Set(allSites.map(function(s) { return s.base_domain; }));
+    selectedDomains = new Set(Array.from(selectedDomains).filter(function(d) { return valid.has(d); }));
   }
   renderSitesTable();
 }
 
 function renderSitesTable() {
-  const hideTrackers = document.getElementById('hideTrackers').checked;
-  const includeSess = document.getElementById('includeSession').checked;
-  const q = document.getElementById('siteSearch').value.trim().toLowerCase();
-  const sortMode = document.getElementById('siteSort').value;
+  const hideTrackers = document.getElementById("hideTrackers").checked;
+  const q = document.getElementById("siteSearch").value.trim().toLowerCase();
+  document.getElementById("searchClearBtn").hidden = !q;
+  const sortMode = document.getElementById("siteSort").value;
 
-  const basePool = allSites.filter(s => {
+  const basePool = allSites.filter(function(s) {
     if (hideTrackers && s.is_tracker_domain) return false;
-    const usableCount = s.persistent_count + (includeSess ? s.session_count : 0);
-    if (usableCount <= 0) return false;
-    return true;
+    return usableCountsForSite(s).total > 0;
   });
 
-  // Update tab counters
-  const counts = {
-    all: basePool.length,
-    auth: basePool.filter(s => s.has_auth_signal).length,
-    missing: basePool.filter(s => s.zen_existing_count === 0).length,
-    newer: basePool.filter(s => s.zen_existing_count > 0 && s.arc_has_newer).length,
-    selected: basePool.filter(s => selectedDomains.has(s.base_domain)).length
-  };
-  const labels = {
-    all: `全部站点 (${counts.all})`,
-    auth: `🔑 疑似含登录态 (${counts.auth})`,
-    missing: `🆕 Zen 尚未拥有 (${counts.missing})`,
-    newer: `🔄 Arc 较新 (${counts.newer})`,
-    selected: `✓ 已勾选 (${counts.selected})`
-  };
-  for (const btn of document.querySelectorAll('#filterTabs .tab')) {
-    const k = btn.dataset.tab;
-    if (labels[k]) btn.textContent = labels[k];
-  }
+  document.getElementById("cnt-all").textContent = String(basePool.length);
+  document.getElementById("cnt-auth").textContent = String(basePool.filter(function(s) { return s.has_auth_signal; }).length);
+  document.getElementById("cnt-ls").textContent = String(basePool.filter(function(s) { return (s.ls_key_count || 0) > 0; }).length);
+  document.getElementById("cnt-missing").textContent = String(basePool.filter(function(s) { return (s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0; }).length);
+  document.getElementById("cnt-selected").textContent = String(basePool.filter(function(s) { return selectedDomains.has(s.base_domain); }).length);
 
-  let filtered = basePool.filter(s => {
-    if (activeTab === 'auth' && !s.has_auth_signal) return false;
-    if (activeTab === 'missing' && s.zen_existing_count > 0) return false;
-    if (activeTab === 'newer' && !(s.zen_existing_count > 0 && s.arc_has_newer)) return false;
-    if (activeTab === 'selected' && !selectedDomains.has(s.base_domain)) return false;
+  const filtered = basePool.filter(function(s) {
+    if (activeTab === "auth" && !s.has_auth_signal) return false;
+    if (activeTab === "ls" && !(s.ls_key_count > 0)) return false;
+    if (activeTab === "missing" && !((s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0)) return false;
+    if (activeTab === "selected" && !selectedDomains.has(s.base_domain)) return false;
     if (q) {
-      const inDomain = s.base_domain.toLowerCase().includes(q);
-      const inHosts = (s.hosts || []).some(h => h.toLowerCase().includes(q));
-      const inNames = (s.cookie_names || []).some(n => n.toLowerCase().includes(q));
-      if (!inDomain && !inHosts && !inNames) return false;
+      const hitDom = s.base_domain.toLowerCase().includes(q);
+      const hitHost = (s.hosts || []).some(function(h) { return h.toLowerCase().includes(q); });
+      const hitCk = (s.cookie_names || []).some(function(n) { return n.toLowerCase().includes(q); });
+      const hitLs = (s.ls_auth_keys || []).some(function(k) { return k.toLowerCase().includes(q); }) ||
+                    (s.ls_origins || []).some(function(o) { return o.toLowerCase().includes(q); });
+      if (!hitDom && !hitHost && !hitCk && !hitLs) return false;
     }
     return true;
   });
 
-  filtered.sort((a, b) => {
-    const cntA = a.persistent_count + (includeSess ? a.session_count : 0);
-    const cntB = b.persistent_count + (includeSess ? b.session_count : 0);
-    if (sortMode === 'recent') return (b.last_active_ms - a.last_active_ms) || a.base_domain.localeCompare(b.base_domain);
-    if (sortMode === 'count') return (cntB - cntA) || a.base_domain.localeCompare(b.base_domain);
-    if (sortMode === 'alpha') return a.base_domain.localeCompare(b.base_domain);
-    // recommended
+  filtered.sort(function(a, b) {
+    const ua = usableCountsForSite(a), ub = usableCountsForSite(b);
+    if (sortMode === "recent") return ((b.last_active_ms || 0) - (a.last_active_ms || 0)) || a.base_domain.localeCompare(b.base_domain);
+    if (sortMode === "count") return (ub.cookies - ua.cookies) || (ub.ls - ua.ls) || a.base_domain.localeCompare(b.base_domain);
+    if (sortMode === "ls") return (ub.ls - ua.ls) || (ub.cookies - ua.cookies) || a.base_domain.localeCompare(b.base_domain);
+    if (sortMode === "alpha") return a.base_domain.localeCompare(b.base_domain);
     if (a.has_auth_signal !== b.has_auth_signal) return a.has_auth_signal ? -1 : 1;
     if (a.is_tracker_domain !== b.is_tracker_domain) return a.is_tracker_domain ? 1 : -1;
-    return (cntB - cntA) || a.base_domain.localeCompare(b.base_domain);
+    return (ub.total - ua.total) || a.base_domain.localeCompare(b.base_domain);
   });
 
   visibleList = filtered;
   lastClickedIdx = -1;
 
-  const tbody = document.getElementById('sitesBody');
+  const tbody = document.getElementById("sitesBody");
+  const master = document.getElementById("masterCheck");
   if (!filtered.length) {
-    tbody.innerHTML = '<tr><td colspan="5" style="padding:28px;text-align:center;color:var(--muted);">没有符合当前筛选条件的站点。</td></tr>';
-    document.getElementById('masterVisibleCheck').checked = false;
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">当前筛选条件下无匹配站点</td></tr>';
+    master.checked = false;
     updateSummaryBar();
     return;
   }
 
-  const allVisChecked = filtered.every(s => selectedDomains.has(s.base_domain));
-  document.getElementById('masterVisibleCheck').checked = allVisChecked;
+  master.checked = filtered.every(function(s) { return selectedDomains.has(s.base_domain); });
+  const incSess = document.getElementById("includeSession").checked;
+  const incLS = document.getElementById("includeLocalStorage").checked;
 
-  const rowsHtml = filtered.map((s, idx) => {
-    const isChecked = selectedDomains.has(s.base_domain);
-    const letter = (s.base_domain.replace(/^[^a-z0-9]/i, '')[0] || '?').toUpperCase();
-    const authSet = new Set(s.auth_cookie_names || []);
-    const cookiePills = (s.cookie_names || []).map(n =>
-      `<span class="pill${authSet.has(n) ? ' auth-cookie' : ''}">${escapeHtml(n)}</span>`
-    ).join('');
-    const hostPills = (s.hosts || []).map(h => `<code>${escapeHtml(h)}</code>`).join(' ');
+  const htmlParts = [];
+  filtered.forEach(function(s, idx) {
+    const isSel = selectedDomains.has(s.base_domain);
+    const isExp = expandedDomains.has(s.base_domain);
+    const hasCkAuth = (s.auth_cookie_names || []).length > 0;
+    const hasLsAuth = (s.ls_auth_keys || []).length > 0;
 
-    let badges = '';
+    let sigHtml = "";
     if (s.has_auth_signal) {
-      const previewAuth = (s.auth_cookie_names || []).slice(0, 2).join(', ');
-      badges += `<span class="tag auth" title="${escapeHtml((s.auth_cookie_names||[]).join(', '))}">🔑 登录态 (${escapeHtml(previewAuth)})</span>`;
+      const modeLabel = (hasCkAuth && hasLsAuth) ? "Cookie + LS 凭证" : (hasLsAuth ? "LS 令牌" : "Cookie 凭证");
+      const sampleKeys = [].concat(s.ls_auth_keys || [], s.auth_cookie_names || []).slice(0, 2).join(", ");
+      sigHtml = '<span class="micro-tag is-auth"><span class="status-dot is-ok"></span>' + modeLabel + '</span>' +
+                (sampleKeys ? '<span class="signal-keys mono">' + esc(sampleKeys) + '</span>' : '');
     } else if (s.is_tracker_domain) {
-      badges += `<span class="tag tracker">🚫 广告/统计追踪</span>`;
-    }
-    if (s.zen_existing_count === 0) {
-      badges += `<span class="tag new">🆕 Zen 无记录</span>`;
-    } else if (s.arc_has_newer) {
-      badges += `<span class="tag newer">🔄 Arc 较新 (Zen:${s.zen_existing_count})</span>`;
+      sigHtml = '<span class="micro-tag is-muted">追踪域</span>';
     } else {
-      badges += `<span class="tag exist">✓ Zen 已有 ${s.zen_existing_count} 条</span>`;
+      sigHtml = '<span class="micro-tag is-muted">常规站点</span>';
     }
 
-    let cntHtml = `<strong>${s.persistent_count}</strong> 持久`;
+    let ckCell = '<span class="mono cell-primary">' + (s.persistent_count || 0) + '</span>';
     if (s.session_count > 0) {
-      cntHtml += includeSess
-        ? ` + <strong>${s.session_count}</strong> 会话`
-        : ` <span style="color:#98a2b3">(+${s.session_count} 会话跳过)</span>`;
-    }
-    if (s.partitioned_count > 0) {
-      cntHtml += `<div style="font-size:11.5px;color:var(--muted);">含 CHIPS 分区 ${s.partitioned_count} 条</div>`;
+      ckCell += '<span class="mono cell-sub">' + (incSess ? ("+" + s.session_count + " 会话") : ("(" + s.session_count + " 略)")) + '</span>';
     }
 
-    return `
-      <tr class="site-row${isChecked ? ' checked' : ''}" onclick="onRowClick(event, ${idx})">
-        <td style="text-align:center;"><input type="checkbox" class="siteCb" data-idx="${idx}" ${isChecked ? 'checked' : ''} onclick="onCbClick(event, ${idx})"></td>
-        <td>
-          <div class="dom-cell">
-            <span class="avatar${s.has_auth_signal ? ' auth' : ''}">${escapeHtml(letter)}</span>
-            <div>
-              <div class="dom-title">${escapeHtml(s.base_domain)}</div>
-              <details class="sub-details" onclick="event.stopPropagation()">
-                <summary>${s.hosts.length} 个子域 · ${(s.cookie_names || []).length} 个 Cookie 名</summary>
-                <div style="margin-top:5px;"><strong>子域：</strong>${hostPills}</div>
-                <div style="margin-top:4px;"><strong>Cookie 名：</strong>${cookiePills || '-'}</div>
-              </details>
-            </div>
-          </div>
-        </td>
-        <td>${badges}</td>
-        <td>${cntHtml}</td>
-        <td style="color:var(--muted);font-size:12.2px;">${escapeHtml(formatRelativeTime(s.last_active_ms))}</td>
-      </tr>
-    `;
-  }).join('');
+    let lsCell = '<span class="mono cell-sub">—</span>';
+    if ((s.ls_key_count || 0) > 0) {
+      lsCell = incLS
+        ? ('<span class="mono cell-primary">' + s.ls_key_count + '</span><span class="cell-sub">键</span>')
+        : ('<span class="mono cell-sub">' + s.ls_key_count + ' 略</span>');
+    }
 
-  tbody.innerHTML = rowsHtml;
+    let zenBadge = "";
+    const zCk = s.zen_existing_count || 0;
+    const zLs = s.zen_ls_key_count || 0;
+    if (zCk === 0 && zLs === 0) {
+      zenBadge = '<span class="micro-tag">未收录</span>';
+    } else if (s.arc_has_newer) {
+      zenBadge = '<span class="micro-tag"><span class="status-dot is-warn"></span>Arc 较新</span>';
+    } else {
+      zenBadge = '<span class="micro-tag is-muted">Zen 已有 (' + (zCk + zLs) + ')</span>';
+    }
+
+    htmlParts.push(
+      '<tr class="site-row' + (isSel ? ' is-selected' : '') + '" data-idx="' + idx + '">' +
+        '<td class="col-check"><input type="checkbox" class="row-cb" data-idx="' + idx + '"' + (isSel ? ' checked' : '') + '></td>' +
+        '<td class="col-domain"><div class="domain-cell">' +
+          '<button type="button" class="disclose-btn' + (isExp ? ' is-open' : '') + '" data-disclose="' + esc(s.base_domain) + '" title="展开存储明细">' +
+            '<svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></svg>' +
+          '</button>' +
+          '<span class="domain-name mono">' + esc(s.base_domain) + '</span>' +
+        '</div></td>' +
+        '<td class="col-signal">' + sigHtml + '</td>' +
+        '<td class="col-cookies">' + ckCell + '</td>' +
+        '<td class="col-ls">' + lsCell + '</td>' +
+        '<td class="col-zen"><div class="zen-meta">' + zenBadge + '<span class="time-text mono">' + esc(formatRelTime(s.last_active_ms)) + '</span></div></td>' +
+      '</tr>'
+    );
+
+    if (isExp) {
+      const authCkSet = new Set(s.auth_cookie_names || []);
+      const hostsHtml = (s.hosts || []).map(function(h) { return '<span class="key-chip mono">' + esc(h) + '</span>'; }).join("") || '<span class="cell-sub">—</span>';
+      const ckNamesHtml = (s.cookie_names || []).map(function(n) {
+        return '<span class="key-chip mono' + (authCkSet.has(n) ? ' is-auth' : '') + '">' + esc(n) + '</span>';
+      }).join("") || '<span class="cell-sub">无 HTTP Cookie</span>';
+      const lsItemsHtml = [].concat(
+        (s.ls_origins || []).map(function(o) { return '<span class="key-chip mono">' + esc(o) + '</span>'; }),
+        (s.ls_auth_keys || []).map(function(k) { return '<span class="key-chip mono is-auth">' + esc(k) + '</span>'; })
+      ).join("") || '<span class="cell-sub">无 Local Storage 数据</span>';
+      const dbscNote = s.is_dbsc_risk
+        ? '<div class="detail-note">提示: Google 账号在 Chromium 147+ 可能启用硬件绑定会话 (DBSC)；整站覆盖可修复凭证撕裂，若 15-30 分钟后仍被要求验证，在 Zen 内登录一次即可生成持久非硬件绑定会话。</div>'
+        : '';
+
+      htmlParts.push(
+        '<tr class="detail-row"><td colspan="6">' +
+          '<div class="detail-grid">' +
+            '<div class="detail-block"><div class="detail-head"><span>关联子域与主机</span><span class="mono">' + (s.hosts || []).length + '</span></div><div class="chip-list">' + hostsHtml + '</div></div>' +
+            '<div class="detail-block"><div class="detail-head"><span>Cookie 键名</span><span class="mono">' + (s.cookie_names || []).length + '</span></div><div class="chip-list">' + ckNamesHtml + '</div></div>' +
+            '<div class="detail-block"><div class="detail-head"><span>Local Storage 源与凭证键</span><span class="mono">' + (s.ls_key_count || 0) + ' 键</span></div><div class="chip-list">' + lsItemsHtml + '</div>' + dbscNote + '</div>' +
+          '</div>' +
+        '</td></tr>'
+      );
+    }
+  });
+
+  tbody.innerHTML = htmlParts.join("");
   updateSummaryBar();
 }
 
-function toggleRange(idx, targetState, shiftKey) {
+function applyRangeSelection(idx, nextChecked, shiftKey) {
   if (shiftKey && lastClickedIdx >= 0 && lastClickedIdx < visibleList.length) {
     const lo = Math.min(lastClickedIdx, idx);
     const hi = Math.max(lastClickedIdx, idx);
     for (let i = lo; i <= hi; i++) {
       const bd = visibleList[i].base_domain;
-      if (targetState) selectedDomains.add(bd); else selectedDomains.delete(bd);
+      if (nextChecked) selectedDomains.add(bd); else selectedDomains.delete(bd);
     }
-  } else {
+  } else if (idx >= 0 && idx < visibleList.length) {
     const bd = visibleList[idx].base_domain;
-    if (targetState) selectedDomains.add(bd); else selectedDomains.delete(bd);
+    if (nextChecked) selectedDomains.add(bd); else selectedDomains.delete(bd);
   }
   lastClickedIdx = idx;
   renderSitesTable();
 }
 
-function onCbClick(ev, idx) {
-  ev.stopPropagation();
-  toggleRange(idx, ev.target.checked, ev.shiftKey);
+function updateSummaryBar() {
+  let siteCnt = 0, ckTotal = 0, lsTotal = 0;
+  const usablePoolCount = allSites.filter(function(s) { return usableCountsForSite(s).total > 0; }).length;
+  allSites.forEach(function(s) {
+    if (!selectedDomains.has(s.base_domain)) return;
+    const u = usableCountsForSite(s);
+    if (u.total <= 0) return;
+    siteCnt++;
+    ckTotal += u.cookies;
+    lsTotal += u.ls;
+  });
+  document.getElementById("selectionSummary").textContent =
+    "已选 " + siteCnt + " / " + usablePoolCount + " 站点 — " + ckTotal + " 条 Cookie · " + lsTotal + " 项 Local Storage";
+  document.getElementById("btnDryRun").disabled = busy || siteCnt === 0;
+  document.getElementById("btnImport").disabled = busy || siteCnt === 0;
+  document.getElementById("btnRollback").disabled = busy;
 }
 
-function onRowClick(ev, idx) {
-  if (ev.target.closest('details') || ev.target.tagName === 'INPUT') return;
-  const bd = visibleList[idx].base_domain;
-  const nextState = !selectedDomains.has(bd);
-  toggleRange(idx, nextState, ev.shiftKey);
+function setBusy(state, isDry) {
+  busy = state;
+  document.getElementById("spinDry").hidden = !(state && isDry);
+  document.getElementById("spinImp").hidden = !(state && !isDry);
+  updateSummaryBar();
 }
 
-function selectVisible(checked) {
-  for (const s of visibleList) {
-    if (checked) selectedDomains.add(s.base_domain); else selectedDomains.delete(s.base_domain);
+async function executeMigration(dryRun) {
+  if (busy) return;
+  const profs = getCheckedProfiles();
+  if (!profs.length) { showNotice("warn", "请至少勾选一个 Arc 来源配置。"); return; }
+  const chosen = allSites.filter(function(s) {
+    return selectedDomains.has(s.base_domain) && usableCountsForSite(s).total > 0;
+  }).map(function(s) { return s.base_domain; });
+  if (!chosen.length) { showNotice("warn", "请至少勾选一个含有效数据的站点。"); return; }
+
+  setBusy(true, dryRun);
+  showNotice("warn", dryRun
+    ? ("正在预演所选 " + chosen.length + " 个站点的解密与存储映射（如弹出钥匙串授权请点击允许）…")
+    : ("正在创建 SHA-256 快照备份并迁移所选 " + chosen.length + " 个站点的 Cookie 与 Local Storage…"));
+
+  try {
+    const rep = await api("/api/import", {
+      dry_run: dryRun,
+      zen_profile: document.getElementById("zenProfile").value,
+      arc_profiles: profs,
+      selected_base_domains: chosen,
+      conflict_policy: document.getElementById("conflictPolicy").value,
+      include_session: document.getElementById("includeSession").checked,
+      include_local_storage: document.getElementById("includeLocalStorage").checked,
+      quit_zen: document.getElementById("autoQuitZen").checked,
+      partitioned_mode: document.getElementById("convertPartitioned").checked ? "convert" : "skip"
+    });
+    showNotice("ok", dryRun
+      ? ("模拟预演完成：共校验 " + chosen.length + " 个站点，未改动任何 Zen 本地文件。")
+      : ("迁移完成：所选 " + chosen.length + " 个站点的 Cookie 与 Local Storage 已写入并通过完整性自检。"));
+    renderReportPanel(rep, chosen.length);
+    if (!dryRun) await refreshAll(document.getElementById("zenProfile").value);
+  } catch (err) {
+    showNotice("error", err.message);
+  } finally {
+    setBusy(false, dryRun);
   }
-  renderSitesTable();
 }
 
-function invertVisible() {
-  for (const s of visibleList) {
+function resetRollbackButton() {
+  rollbackArmed = false;
+  if (rollbackTimer) { clearTimeout(rollbackTimer); rollbackTimer = null; }
+  const btn = document.getElementById("btnRollback");
+  btn.textContent = "回滚上次备份";
+  btn.classList.remove("btn-danger-armed");
+}
+
+async function handleRollbackClick() {
+  if (busy) return;
+  if (!rollbackArmed) {
+    rollbackArmed = true;
+    const btn = document.getElementById("btnRollback");
+    btn.textContent = "再次点击确认回滚";
+    btn.classList.add("btn-danger-armed");
+    rollbackTimer = setTimeout(resetRollbackButton, 4000);
+    return;
+  }
+  resetRollbackButton();
+  setBusy(true, true);
+  try {
+    const res = await api("/api/rollback", {
+      zen_profile: document.getElementById("zenProfile").value,
+      quit_zen: document.getElementById("autoQuitZen").checked
+    });
+    showNotice("ok", "已无损恢复至最近备份: " + res.restored_from);
+    await refreshAll(document.getElementById("zenProfile").value);
+  } catch (err) {
+    showNotice("error", err.message);
+  } finally {
+    setBusy(false, true);
+  }
+}
+
+function renderReportPanel(rep, siteCount) {
+  const panel = document.getElementById("reportPanel");
+  const title = document.getElementById("reportTitle");
+  const body = document.getElementById("reportBody");
+  panel.hidden = false;
+  title.textContent = (rep.dry_run ? "模拟预演报告" : "导入执行报告") + " · " + siteCount + " 个站点";
+  const t = rep.totals || {};
+  body.innerHTML =
+    '<div class="metrics-strip">' +
+      '<div class="metric-box"><div class="metric-label">Cookie 新增 / 覆盖</div><div class="metric-val mono">+' + (t.added || 0) + ' / ~' + (t.updated || 0) + '</div></div>' +
+      '<div class="metric-box"><div class="metric-label">清理冲突旧残余 Cookie</div><div class="metric-val mono">' + (t.purged_stale || 0) + '</div></div>' +
+      '<div class="metric-box"><div class="metric-label">Local Storage 写入源</div><div class="metric-val mono">' + (t.ls_origins_written || 0) + ' 个源</div></div>' +
+      '<div class="metric-box"><div class="metric-label">Local Storage 新增 / 覆盖键</div><div class="metric-val mono">+' + (t.ls_keys_added || 0) + ' / ~' + (t.ls_keys_updated || 0) + '</div></div>' +
+      '<div class="metric-box"><div class="metric-label">Zen 库当前有效 Cookie</div><div class="metric-val mono">' + (rep.verified_target_total != null ? rep.verified_target_total : "预演未落盘") + '</div></div>' +
+    '</div>' +
+    (rep.backup_dir ? ('<div class="cell-sub mono" style="margin-left:0;">备份位置: ' + esc(rep.backup_dir) + '</div>') : '');
+  panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+document.getElementById("refreshBtn").addEventListener("click", function() {
+  refreshAll(document.getElementById("zenProfile").value);
+});
+document.getElementById("zenProfile").addEventListener("change", function(e) {
+  refreshAll(e.target.value);
+});
+document.getElementById("themeToggleBtn").addEventListener("click", function() {
+  const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+  const next = cur === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  try { localStorage.setItem("arc2zen_theme", next); } catch (e) {}
+});
+document.getElementById("noticeCloseBtn").addEventListener("click", function() { showNotice("", ""); });
+document.getElementById("toggleMappingBtn").addEventListener("click", function() {
+  const dr = document.getElementById("mappingDrawer");
+  dr.hidden = !dr.hidden;
+});
+document.getElementById("closeReportBtn").addEventListener("click", function() {
+  document.getElementById("reportPanel").hidden = true;
+});
+
+["includeLocalStorage", "includeSession", "hideTrackers"].forEach(function(id) {
+  document.getElementById(id).addEventListener("change", renderSitesTable);
+});
+document.getElementById("siteSearch").addEventListener("input", renderSitesTable);
+document.getElementById("searchClearBtn").addEventListener("click", function() {
+  document.getElementById("siteSearch").value = "";
+  renderSitesTable();
+});
+document.getElementById("siteSort").addEventListener("change", renderSitesTable);
+
+document.getElementById("filterTabs").addEventListener("click", function(e) {
+  const btn = e.target.closest(".seg-btn");
+  if (!btn) return;
+  activeTab = btn.dataset.tab;
+  document.querySelectorAll("#filterTabs .seg-btn").forEach(function(b) {
+    b.classList.toggle("is-active", b === btn);
+  });
+  renderSitesTable();
+});
+
+document.querySelectorAll("[data-preset]").forEach(function(btn) {
+  btn.addEventListener("click", function() {
+    const mode = btn.dataset.preset;
+    if (mode === "none") selectedDomains.clear();
+    else if (mode === "auth") selectedDomains = new Set(allSites.filter(function(s) { return s.has_auth_signal && !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
+    else if (mode === "ls") selectedDomains = new Set(allSites.filter(function(s) { return (s.ls_key_count || 0) > 0 && !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
+    else if (mode === "missing") selectedDomains = new Set(allSites.filter(function(s) { return (s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0 && !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
+    renderSitesTable();
+  });
+});
+
+document.getElementById("btnSelectVis").addEventListener("click", function() {
+  visibleList.forEach(function(s) { selectedDomains.add(s.base_domain); });
+  renderSitesTable();
+});
+document.getElementById("btnInvertVis").addEventListener("click", function() {
+  visibleList.forEach(function(s) {
     if (selectedDomains.has(s.base_domain)) selectedDomains.delete(s.base_domain);
     else selectedDomains.add(s.base_domain);
-  }
+  });
   renderSitesTable();
-}
-
-function selectPreset(mode) {
-  if (mode === 'none') {
-    selectedDomains.clear();
-  } else if (mode === 'auth') {
-    selectedDomains = new Set(allSites.filter(s => s.has_auth_signal && !s.is_tracker_domain).map(s => s.base_domain));
-  } else if (mode === 'missing') {
-    selectedDomains = new Set(allSites.filter(s => s.zen_existing_count === 0 && !s.is_tracker_domain).map(s => s.base_domain));
-  }
+});
+document.getElementById("masterCheck").addEventListener("change", function(e) {
+  visibleList.forEach(function(s) {
+    if (e.target.checked) selectedDomains.add(s.base_domain);
+    else selectedDomains.delete(s.base_domain);
+  });
   renderSitesTable();
-}
+});
 
-function updateSummaryBar() {
-  const includeSess = document.getElementById('includeSession').checked;
-  let siteCnt = 0, pCnt = 0, sCnt = 0;
-  for (const s of allSites) {
-    if (!selectedDomains.has(s.base_domain)) continue;
-    const usable = s.persistent_count + (includeSess ? s.session_count : 0);
-    if (usable <= 0) continue;
-    siteCnt++;
-    pCnt += s.persistent_count;
-    if (includeSess) sCnt += s.session_count;
+document.getElementById("sitesBody").addEventListener("click", function(e) {
+  const disc = e.target.closest("[data-disclose]");
+  if (disc) {
+    e.stopPropagation();
+    const bd = disc.getAttribute("data-disclose");
+    if (expandedDomains.has(bd)) expandedDomains.delete(bd); else expandedDomains.add(bd);
+    renderSitesTable();
+    return;
   }
-  const totalCookies = pCnt + sCnt;
-  const sessNote = includeSess && sCnt > 0 ? `（含 ${pCnt} 条持久 + ${sCnt} 条会话）` : '';
-  document.getElementById('selectionSummary').innerHTML =
-    `已勾选 <strong>${siteCnt}</strong> / ${allSites.length} 个站点 · 预计处理 <strong>${totalCookies}</strong> 条 Cookie ${sessNote}`;
-  document.getElementById('btnDryRun').disabled = (siteCnt === 0);
-  document.getElementById('btnImport').disabled = (siteCnt === 0);
-}
-
-async function runAction(dryRun) {
-  const checkedProfs = getCheckedArcProfiles();
-  if (!checkedProfs.length) { setAlert('warn', '请至少勾选一个 Arc Profile。'); return; }
-  const includeSess = document.getElementById('includeSession').checked;
-  const chosenSites = allSites
-    .filter(s => selectedDomains.has(s.base_domain) && (s.persistent_count + (includeSess ? s.session_count : 0)) > 0)
-    .map(s => s.base_domain);
-  if (!chosenSites.length) { setAlert('warn', '请至少勾选 1 个含有有效 Cookie 的站点。'); return; }
-
-  setAlert('warn', dryRun
-    ? `正在请求钥匙串解密并预演所选的 ${chosenSites.length} 个站点，请留意 macOS 钥匙串授权弹窗…`
-    : `正在自动备份 Zen 并将所选 ${chosenSites.length} 个站点的 Cookie 写入 Zen，请稍候…`);
-
-  try {
-    const rep = await api('/api/import', {
-      dry_run: dryRun,
-      zen_profile: document.getElementById('zenProfile').value,
-      arc_profiles: checkedProfs,
-      selected_base_domains: chosenSites,
-      conflict_policy: document.getElementById('conflictPolicy').value,
-      include_session: includeSess,
-      quit_zen: document.getElementById('autoQuitZen').checked,
-      partitioned_mode: document.getElementById('convertPartitioned').checked ? 'convert' : 'skip'
-    });
-    setAlert('ok', dryRun
-      ? `预演完成（共校验 ${chosenSites.length} 个所选站点，未修改任何 Zen 文件）！`
-      : `成功导入所选 ${chosenSites.length} 个站点的 Cookie 并通过数据库完整性读回校验！现在可直接打开 Zen 验证登录态。`);
-    renderReport(rep, chosenSites.length);
-    if (!dryRun) {
-      await refreshAll(document.getElementById('zenProfile').value);
-    }
-    document.getElementById('resultCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  } catch (e) {
-    setAlert('err', e.message);
+  const cb = e.target.closest(".row-cb");
+  if (cb) {
+    e.stopPropagation();
+    applyRangeSelection(Number(cb.dataset.idx), cb.checked, e.shiftKey);
+    return;
   }
-}
-
-async function runRollback() {
-  if (!confirm('确定将目标 Zen Profile 的 cookies.sqlite 与 containers.json 回滚到最近一次导入前备份吗？')) return;
-  try {
-    const res = await api('/api/rollback', {
-      zen_profile: document.getElementById('zenProfile').value,
-      quit_zen: document.getElementById('autoQuitZen').checked
-    });
-    setAlert('ok', '已无损回滚至备份: ' + res.restored_from);
-    await refreshAll(document.getElementById('zenProfile').value);
-  } catch (e) {
-    setAlert('err', e.message);
+  const row = e.target.closest(".site-row");
+  if (row) {
+    const idx = Number(row.dataset.idx);
+    const bd = visibleList[idx].base_domain;
+    applyRangeSelection(idx, !selectedDomains.has(bd), e.shiftKey);
   }
-}
+});
 
-function renderReport(rep, siteCount) {
-  const card = document.getElementById('resultCard');
-  card.style.display = 'block';
-  document.getElementById('resultTitle').textContent = rep.dry_run
-    ? `预演统计结果 (Dry-Run · 所选 ${siteCount} 个站点)`
-    : `正式导入完成报告 (所选 ${siteCount} 个站点)`;
-  const t = rep.totals;
-  let html = `<p><strong>Schema 版本:</strong> v${rep.zen_schema_version} (${escapeHtml(rep.expiry_unit)})`;
-  if (rep.backup_dir) html += ` · <strong>自动备份路径:</strong> <code>${escapeHtml(rep.backup_dir)}</code>`;
-  if (rep.verified_target_total != null) html += ` · <strong>写入后 Zen 库内总条数:</strong> <strong>${rep.verified_target_total}</strong>`;
-  html += `</p><p><strong>处理汇总:</strong> 新增 <strong>${t.added}</strong> 条 · 更新 <strong>${t.updated}</strong> 条 · 保留较新/已有 ${t.skipped_existing} 条 · 未勾选站点跳过 ${t.skipped_domain_filter} 条 · 解密失败 ${t.decrypt_failed + t.v20_unsupported} 条</p>`;
-  html += `<table><thead><tr><th>Arc Profile</th><th>目标 Zen 容器</th><th>新增</th><th>更新</th><th>保留已有</th><th>命中站点明细 (Top 12)</th></tr></thead><tbody>`;
-  for (const st of rep.profile_stats) {
-    const top = Object.entries(st.domain_counts || {}).sort((a,b) => b[1]-a[1]).slice(0,12).map(([d,c]) => `<span class="pill auth-cookie">${escapeHtml(d)} (${c})</span>`).join('');
-    html += `<tr><td>${escapeHtml(st.arc_display_name)}</td><td>${escapeHtml(st.container_name)} (#${st.user_context_id})</td><td><strong>${st.added}</strong></td><td><strong>${st.updated}</strong></td><td>${st.skipped_existing}</td><td>${top || '-'}</td></tr>`;
+document.addEventListener("keydown", function(e) {
+  const tag = (document.activeElement && document.activeElement.tagName) || "";
+  if (e.key === "/" && tag !== "INPUT" && tag !== "SELECT" && tag !== "TEXTAREA") {
+    e.preventDefault();
+    document.getElementById("siteSearch").focus();
+  } else if (e.key === "Escape" && document.activeElement === document.getElementById("siteSearch")) {
+    document.getElementById("siteSearch").value = "";
+    document.getElementById("siteSearch").blur();
+    renderSitesTable();
   }
-  html += `</tbody></table>`;
-  document.getElementById('resultSummary').innerHTML = html;
-}
+});
+
+document.getElementById("btnDryRun").addEventListener("click", function() { executeMigration(true); });
+document.getElementById("btnImport").addEventListener("click", function() { executeMigration(false); });
+document.getElementById("btnRollback").addEventListener("click", handleRollbackClick);
 
 refreshAll();
 </script>
@@ -3259,6 +4717,8 @@ def create_gui_http_server(
                                 "spaces": ap.space_names,
                                 "total_rows": ap.total_rows,
                                 "encrypted_rows": ap.encrypted_rows,
+                                "ls_origins_count": ap.ls_origins_count,
+                                "ls_keys_count": ap.ls_keys_count,
                                 "user_context_id": m.user_context_id,
                                 "container_name": m.container_name,
                                 "match_reason": m.match_reason,
@@ -3294,6 +4754,8 @@ def create_gui_http_server(
                     )
                 elif self.path == "/api/import":
                     sel_bds = req.get("selected_base_domains")
+                    inc_ck = req.get("include_cookies")
+                    inc_ls = req.get("include_local_storage")
                     rep = run_cookie_migration(
                         arc_path=arc_path,
                         zen_path=zen_path,
@@ -3301,8 +4763,10 @@ def create_gui_http_server(
                         arc_profile_filters=req.get("arc_profiles") or (),
                         domain_filters=req.get("domains") or (),
                         selected_base_domains=sel_bds if sel_bds is not None else None,
-                        conflict_policy=req.get("conflict_policy") or "newer",
+                        conflict_policy=req.get("conflict_policy") or "overwrite",
+                        include_cookies=True if inc_ck is None else bool(inc_ck),
                         include_session=bool(req.get("include_session")),
+                        include_local_storage=True if inc_ls is None else bool(inc_ls),
                         partitioned_mode=req.get("partitioned_mode") or "convert",
                         dry_run=bool(req.get("dry_run")),
                         quit_zen=bool(req.get("quit_zen")),
@@ -3344,7 +4808,7 @@ def launch_local_gui(
     server, _ = create_gui_http_server(arc_path=arc_path, zen_path=zen_path, port=port)
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
-    print(f"已启动本地可视化站点筛选迁移面板: {url}", flush=True)
+    print(f"已启动本地可视化站点筛选迁移工作台: {url}", flush=True)
     print("按 Ctrl+C 可随时停止服务。", flush=True)
     if open_browser:
         try:
@@ -3354,25 +4818,21 @@ def launch_local_gui(
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n已关闭本地迁移面板。")
+        print("\n已关闭本地迁移工作台。")
     finally:
         server.server_close()
     return 0
 
 
-# ---------------------------------------------------------------------------
-# CLI Entrypoint
-# ---------------------------------------------------------------------------
-
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arc2zen_cookies.py",
-        description="对照 Ardia 浏览器开源架构，支持可视化筛选站点并将 Arc 各 Profile 的 Cookie 无缝导入 Zen 浏览器对应容器。",
+        description="对照 Ardia 浏览器开源架构，支持可视化筛选站点并将 Arc 各 Profile 的 Cookie 与 Local Storage 无缝迁移至 Zen 浏览器对应容器。",
     )
     parser.add_argument("--arc", help="自定义 Arc 数据根目录 (默认自动检测 ~/Library/Application Support/Arc)")
     parser.add_argument("--zen", help="自定义 Zen 配置根目录或具体 Profile 目录")
     parser.add_argument("--zen-profile", help="当存在多个 Zen Profile 时指定目标名称或目录名")
-    parser.add_argument("--gui", action="store_true", help="启动本地浏览器可视化站点筛选与迁移面板 (127.0.0.1)")
+    parser.add_argument("--gui", action="store_true", help="启动本地浏览器可视化站点筛选与迁移工作台 (127.0.0.1)")
     parser.add_argument("--port", type=int, default=0, help="配合 --gui 指定本地监听端口 (默认随机空闲端口)")
     parser.add_argument("--no-open", action="store_true", help="配合 --gui 启动时不自动弹出浏览器窗口")
     parser.add_argument("--version", action="version", version=f"%(prog)s {TOOL_VERSION}")
@@ -3382,33 +4842,41 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan", help="扫描本地 Arc 与 Zen 配置及容器对齐映射（不触发钥匙串弹窗）")
     p_scan.add_argument("--json", action="store_true", help="以 JSON 输出扫描结果")
 
-    p_sites = sub.add_parser("sites", help="免钥匙串列出 Arc 内所有有效站点、疑似登录态标记及与 Zen 的对比状态")
-    p_sites.add_argument("--only-auth", action="store_true", help="仅显示疑似含有登录态 Cookie 的站点")
-    p_sites.add_argument("--missing-in-zen", action="store_true", help="仅显示 Zen 当前尚未拥有 Cookie 的站点")
+    p_sites = sub.add_parser("sites", help="免钥匙串列出 Arc 内所有有效站点 (Cookie + Local Storage)、登录凭证标记及与 Zen 的对比状态")
+    p_sites.add_argument("--only-auth", action="store_true", help="仅显示疑似含有登录凭证 (Cookie 或 Local Storage) 的站点")
+    p_sites.add_argument("--only-ls", action="store_true", help="仅显示含有 Local Storage 数据的站点")
+    p_sites.add_argument("--missing-in-zen", action="store_true", help="仅显示 Zen 当前尚未收录的站点")
     p_sites.add_argument("--hide-trackers", action="store_true", help="隐藏纯广告/统计追踪域名")
-    p_sites.add_argument("--search", help="按域名或 Cookie 名关键字过滤")
+    p_sites.add_argument("--search", help="按域名、Cookie 名或 Local Storage 键名关键字过滤")
     p_sites.add_argument("--limit", type=int, default=60, help="终端表格最多显示行数 (0 表示不限制，默认 60)")
-    p_sites.add_argument("--json", action="store_true", help="以 JSON 输出站点目录（不含任何 Cookie 值）")
+    p_sites.add_argument("--json", action="store_true", help="以 JSON 输出站点目录（不含任何敏感值）")
 
-    p_imp = sub.add_parser("import", help="解密 Arc Cookie 并按条件导入到 Zen 浏览器")
+    p_imp = sub.add_parser("import", help="解密 Arc Cookie 并连同站点 Local Storage 按条件导入到 Zen 浏览器")
     p_imp.add_argument("--dry-run", action="store_true", help="仅在内存中预演解密与冲突统计，不写入 Zen")
     p_imp.add_argument("--yes", "-y", action="store_true", help="跳过交互确认直接执行")
     p_imp.add_argument("--quit-zen", action="store_true", help="若 Zen 正在运行，先自动优雅退出 Zen")
     p_imp.add_argument("--arc-profile", action="append", default=[], help="仅导入指定的 Arc Profile")
     p_imp.add_argument("--domain", action="append", default=[], help="仅导入匹配的站点域名及其子域名 (可重复或逗号分隔)")
     p_imp.add_argument("--exclude-domain", action="append", default=[], help="排除匹配的站点域名及其子域名")
-    p_imp.add_argument("--only-auth-sites", action="store_true", help="仅导入包含登录态特征 Cookie 的站点")
+    p_imp.add_argument("--only-auth-sites", action="store_true", help="仅导入包含登录凭证特征 (Cookie 或 Local Storage) 的站点")
     p_imp.add_argument("--skip-trackers", action="store_true", help="自动跳过纯广告/统计追踪域名")
-    p_imp.add_argument("--conflict", choices=("newer", "overwrite", "skip"), default="newer", help="同键 Cookie 冲突策略")
+    p_imp.add_argument(
+        "--conflict",
+        choices=("overwrite", "newer", "skip"),
+        default="overwrite",
+        help="写入冲突策略: overwrite=整站原子覆盖并清理旧残余(默认，防登录态撕裂), newer=整站活跃时间较新时替换, skip=仅补缺失",
+    )
     p_imp.add_argument("--container-map", help="手动指定 Arc Profile 到 Zen userContextId 的映射")
     p_imp.add_argument("--single-container", type=int, help="将所有选中的 Arc Profile 统一导入同一个 Zen userContextId")
     p_imp.add_argument("--no-auto-containers", action="store_true", help="禁止为额外的 Arc Profile 自动创建新的 Zen 容器")
     p_imp.add_argument("--include-session", action="store_true", help="同时迁移无固定过期时间的会话级 Cookie")
+    p_imp.add_argument("--no-cookies", action="store_true", help="跳过 Cookie 解密与迁移（仅迁移 Local Storage，无需触发钥匙串弹窗）")
+    p_imp.add_argument("--no-local-storage", action="store_true", help="跳过 Local Storage 迁移（仅迁移 HTTP Cookie）")
     p_imp.add_argument("--session-ttl-hours", type=float, default=24.0, help="会话 Cookie 的缓冲有效期小时数")
     p_imp.add_argument("--partitioned", choices=("convert", "skip"), default="convert", help="CHIPS 分区 Cookie 处理方式")
     p_imp.add_argument("--json", action="store_true", help="以 JSON 输出导入统计报告（不含任何敏感值）")
 
-    p_rb = sub.add_parser("rollback", help="一键回滚 Zen 的 cookies.sqlite 与 containers.json 到导入前备份")
+    p_rb = sub.add_parser("rollback", help="一键回滚 Zen 的 cookies.sqlite、Local Storage 与 containers.json 到导入前备份")
     p_rb.add_argument("--backup-dir", help="指定具体备份目录（默认恢复最新一次备份）")
     p_rb.add_argument("--list", action="store_true", help="仅列出所有历史备份")
     p_rb.add_argument("--quit-zen", action="store_true", help="回滚前自动优雅退出运行中的 Zen")
@@ -3438,10 +4906,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print_scan_overview(arc_root, arc_profs, zen_profs, sel_zen, mappings)
 
             if not sys.stdin.isatty():
-                print("提示: 可使用 `--gui` 打开可视化站点筛选面板，或使用 `sites`、`scan`、`import` 子命令。")
+                print("提示: 可使用 `--gui` 打开可视化工作台，或使用 `sites`、`scan`、`import`、`rollback` 子命令。")
                 return 0
 
-            mode = input("请选择操作: [1] 启动可视化站点筛选面板 (--gui, 推荐)  [2] 终端全量预演并导入  [q] 退出 (默认 1): ").strip().lower()
+            mode = input("请选择操作: [1] 启动可视化工作台 (--gui, 推荐)  [2] 终端全量预演并导入  [q] 退出 (默认 1): ").strip().lower()
             if mode in ("", "1", "g", "gui"):
                 return launch_local_gui(arc_path=args.arc, zen_path=args.zen)
             if mode == "q":
@@ -3449,7 +4917,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             dry_rep = run_cookie_migration(arc_path=args.arc, zen_path=args.zen, zen_profile_selector=args.zen_profile, dry_run=True)
             print_import_report(dry_rep)
-            go = input("确认立即备份 Zen 并正式导入以上 Cookie 吗? [y/N]: ").strip().lower()
+            go = input("确认立即备份 Zen 并正式导入以上 Cookie 与 Local Storage 吗? [y/N]: ").strip().lower()
             if go not in ("y", "yes"):
                 print("已取消写入。")
                 return 0
@@ -3474,6 +4942,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             "spaces": p.space_names,
                             "total_rows": p.total_rows,
                             "encrypted_rows": p.encrypted_rows,
+                            "ls_origins_count": p.ls_origins_count,
+                            "ls_keys_count": p.ls_keys_count,
                         }
                         for p in arc_profs
                     ],
@@ -3495,8 +4965,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             catalog = scan_site_catalog(arc_profs, sel_zen)
             if args.only_auth:
                 catalog = [s for s in catalog if s.has_auth_signal]
+            if args.only_ls:
+                catalog = [s for s in catalog if s.ls_key_count > 0]
             if args.missing_in_zen:
-                catalog = [s for s in catalog if s.zen_existing_count == 0]
+                catalog = [s for s in catalog if s.zen_existing_count == 0 and s.zen_ls_key_count == 0]
             if args.hide_trackers:
                 catalog = [s for s in catalog if not s.is_tracker_domain]
             if args.search:
@@ -3506,6 +4978,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if kw in s.base_domain.lower()
                     or any(kw in h.lower() for h in s.hosts)
                     or any(kw in n.lower() for n in s.cookie_names)
+                    or any(kw in k.lower() for k in s.ls_auth_keys)
                 ]
             if args.json:
                 print(json.dumps([dataclasses.asdict(s) for s in catalog], indent=2, ensure_ascii=False))
@@ -3549,7 +5022,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 single_container=args.single_container,
                 auto_create_containers=not args.no_auto_containers,
                 conflict_policy=args.conflict,
+                include_cookies=not args.no_cookies,
                 include_session=args.include_session,
+                include_local_storage=not args.no_local_storage,
                 session_ttl_hours=args.session_ttl_hours,
                 partitioned_mode=args.partitioned,
                 dry_run=args.dry_run,
@@ -3591,7 +5066,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 0
             target_bk = Path(args.backup_dir).expanduser().resolve() if args.backup_dir else None
             restored = rollback_zen_backup(sel_zen, backup_dir=target_bk, quit_zen=args.quit_zen)
-            print(f"已成功从备份恢复 Zen Cookie 与容器配置: {restored}")
+            print(f"已成功从备份恢复 Zen 存储与容器配置: {restored}")
             return 0
 
         parser.print_help()

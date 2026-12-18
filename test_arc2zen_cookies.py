@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency unit & integration test suite for arc2zen_cookies.py v1.2.0 (including Visual Site Picker & HTTP API)."""
+"""Zero-dependency unit & integration test suite for arc2zen_cookies.py v1.3.0 (Cookies Cohort Atomic Replace + Local Storage LevelDB->LSNG + Anti-Slop Workbench UI)."""
 
 from __future__ import annotations
 
@@ -345,6 +345,155 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_03_v130_local_storage_leveldb_lsng_and_google_cohort_atomic_replace(self) -> None:
+        def _enc_varint(n: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                if n:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+
+        def _enc_dom_str(s: str) -> bytes:
+            try:
+                return b"\x01" + s.encode("latin-1")
+            except UnicodeEncodeError:
+                return b"\x00" + s.encode("utf-16-le", errors="surrogatepass")
+
+        # 1. Seed Arc Default Local Storage/leveldb WAL (.log) with Telegram Web (0 HTTP cookies!) & Discord
+        ls_dir = self.arc_root / "User Data" / "Default" / "Local Storage" / "leveldb"
+        ls_dir.mkdir(parents=True, exist_ok=True)
+        wal_ops = [
+            (b"_https://web.telegram.org\x00" + _enc_dom_str("user_auth"), _enc_dom_str('{"dcID":2,"id":"777"}')),
+            (b"_https://web.telegram.org\x00" + _enc_dom_str("dc2_auth_key"), _enc_dom_str('"' + "cd" * 64 + '"')),
+            (b"_https://web.telegram.org\x00" + _enc_dom_str("account1"), _enc_dom_str('{"userId":"777","note":"中文"}')),
+            (b"_https://discord.com\x00" + _enc_dom_str("token"), _enc_dom_str('"discord_live_token"')),
+            (b"_https://discord.com\x00" + _enc_dom_str("MultiAccountStore"), _enc_dom_str('{"_state":{"users":[1]}}')),
+            (b"_https://discord.com\x00" + _enc_dom_str("lone_surrogate"), _enc_dom_str("lz_\ud83d_raw")),
+            (b"_https://frame.discord.com/^0https://blog.example\x00\x01skip_part", b"\x01ignored"),
+        ]
+        batch = bytearray(struct.pack("<QI", 100, len(wal_ops)))
+        for uk, vl in wal_ops:
+            batch.append(1)
+            batch.extend(_enc_varint(len(uk)) + uk + _enc_varint(len(vl)) + vl)
+        (ls_dir / "000004.log").write_bytes(struct.pack("<IHB", 0, len(batch), 1) + bytes(batch))
+
+        # 2. Seed Arc Default Cookies with Google cohort: old master SID/LSID/OSID (Monday) + fresh 1PSIDTS/SIDCC (Friday)
+        now = time.time()
+        t_mon = self._chromium_ts(now - 5 * 86400)
+        t_wed_us = int((now - 2 * 86400) * 1_000_000)
+        t_fri = self._chromium_ts(now - 300)
+        t_exp = self._chromium_ts(now + 90 * 86400)
+        arc_def_db = self.arc_root / "User Data" / "Default" / "Network" / "Cookies"
+        ac = sqlite3.connect(str(arc_def_db))
+        for idx, (hk, nm, val, sec, httpo, upd) in enumerate([
+            (".google.com", "SID", "arc_SID_ok", 0, 0, t_mon),
+            ("accounts.google.com", "LSID", "arc_LSID_ok", 1, 1, t_mon),
+            ("gemini.google.com", "OSID", "arc_GEMINI_OSID_ok", 1, 1, t_mon),
+            (".google.com", "__Secure-1PSIDTS", "arc_1PSIDTS_fresh", 1, 1, t_fri),
+        ], 50):
+            ac.execute(
+                "INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,?,?,?,1,1,1,-1,2,443,?)",
+                (t_mon + idx, hk, "", nm, "", encrypt_chromium_v10(self.passphrase, hk, val), "/", t_exp, sec, httpo, upd, upd),
+            )
+        ac.commit()
+        ac.close()
+
+        # 3. Pre-populate Zen with Wednesday's signed-out Google cookies + stale Discord LSNG + storage.sqlite
+        zc = sqlite3.connect(str(self.zen_prof_dir / "cookies.sqlite"))
+        mod._ensure_moz_cookies_initialized(zc)
+        for idx, (nm, val, hk) in enumerate([
+            ("SID", "zen_signed_out_SID", ".google.com"),
+            ("LSID", "zen_signed_out_LSID", "accounts.google.com"),
+            ("OSID", "zen_signed_out_OSID", "gemini.google.com"),
+            ("STALE_POISON", "remove_me", "accounts.google.com"),
+        ], 1):
+            zc.execute(
+                """INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, sameSite, schemeMap, isPartitionedAttributeSet, updateTime)
+                   VALUES ('', ?, ?, ?, '/', ?, ?, ?, 1, 1, 256, 2, 0, ?)""",
+                (nm, val, hk, int((now + 86400) * 1000), t_wed_us, t_wed_us + idx, t_wed_us),
+            )
+        zc.commit()
+        zc.close()
+
+        stc = sqlite3.connect(str(self.zen_prof_dir / "storage.sqlite"))
+        stc.execute("CREATE TABLE cache(valid INTEGER NOT NULL DEFAULT 0, build_id TEXT NOT NULL DEFAULT '')")
+        stc.execute("INSERT INTO cache VALUES (1, '20261218')")
+        stc.commit()
+        stc.close()
+
+        dc_dir = self.zen_prof_dir / "storage" / "default" / "https+++discord.com"
+        (dc_dir / "ls").mkdir(parents=True, exist_ok=True)
+        (dc_dir / ".metadata-v2").write_bytes(
+            mod.build_gecko_metadata_v2(timestamp_us=t_wed_us, suffix="", group="discord.com", full_origin="https://discord.com")
+        )
+        dcls = sqlite3.connect(str(dc_dir / "ls" / "data.sqlite"))
+        mod._ensure_gecko_lsng_db_initialized(dcls, "https://discord.com", t_wed_us)
+        dcls.execute("INSERT INTO data VALUES ('StaleGuestKey', 5, 1, 0, 0, ?)", (b"guest",))
+        dcls.commit()
+        dcls.close()
+
+        # 4. Verify Anti-Slop HTML (no emojis) & site catalog detects pure-LS telegram.org
+        srv, tok = mod.create_gui_http_server(arc_path=str(self.arc_root), zen_path=str(self.zen_root), port=0)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            port = srv.server_address[1]
+            html_doc = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3).read().decode("utf-8")
+            for emoji_ch in ("🔑", "⚡", "🆕", "🔄", "🚫", "🔍"):
+                self.assertNotIn(emoji_ch, html_doc)
+            s_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/sites",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "X-Arc2Zen-Token": tok},
+                method="POST",
+            )
+            by_bd = {s["base_domain"]: s for s in json.loads(urllib.request.urlopen(s_req, timeout=3).read().decode("utf-8"))["sites"]}
+            self.assertIn("telegram.org", by_bd)
+            self.assertEqual(by_bd["telegram.org"]["ls_key_count"], 3)
+            self.assertTrue(by_bd["telegram.org"]["has_auth_signal"])
+            self.assertNotIn("blog.example", by_bd)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 5. Run migration with Site-Cohort Newer & Local Storage enabled!
+        rep = mod.run_cookie_migration(
+            arc_path=str(self.arc_root),
+            zen_path=str(self.zen_root),
+            selected_base_domains=["google.com", "telegram.org", "discord.com"],
+            conflict_policy="newer",
+            include_local_storage=True,
+            dry_run=False,
+            explicit_passphrase=self.passphrase,
+        )
+        tots = rep.summary_totals()
+        self.assertEqual(tots["purged_stale"], 1)
+        self.assertEqual(tots["ls_origins_written"], 2)
+
+        zc2 = sqlite3.connect(str(self.zen_prof_dir / "cookies.sqlite"))
+        g_map = {(r[0], r[1]): r[2] for r in zc2.execute("SELECT host, name, value FROM moz_cookies").fetchall()}
+        zc2.close()
+        self.assertEqual(g_map[(".google.com", "SID")], "arc_SID_ok")
+        self.assertEqual(g_map[("accounts.google.com", "LSID")], "arc_LSID_ok")
+        self.assertEqual(g_map[("gemini.google.com", "OSID")], "arc_GEMINI_OSID_ok")
+        self.assertNotIn(("accounts.google.com", "STALE_POISON"), g_map)
+
+        dcls2 = sqlite3.connect(str(dc_dir / "ls" / "data.sqlite"))
+        dc_map = {r[0]: (r[1], bytes(r[2])) for r in dcls2.execute("SELECT key, conversion_type, value FROM data").fetchall()}
+        dcls2.close()
+        self.assertNotIn("StaleGuestKey", dc_map)
+        self.assertEqual(dc_map["token"][1].decode("utf-8"), '"discord_live_token"')
+        self.assertEqual(dc_map["lone_surrogate"][0], 0)
+
+        # 6. Verify rollback restores Discord LS & removes newly created Telegram LS
+        zp_info = mod.discover_zen_profiles(str(self.zen_root))[0]
+        mod.rollback_zen_backup(zp_info)
+        self.assertFalse((self.zen_prof_dir / "storage" / "default" / "https+++web.telegram.org").exists())
 
 
 if __name__ == "__main__":
