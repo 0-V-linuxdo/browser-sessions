@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency unit & integration test suite for arc2zen_cookies.py v1.3.0 (Cookies Cohort Atomic Replace + Local Storage LevelDB->LSNG + Anti-Slop Workbench UI)."""
+"""Zero-dependency unit & integration test suite for arc2zen_cookies.py v1.4.0 (WAF Strip + Firebase IDB + Telegram Dual-Client Backfill + SSO Cohorts + LevelDB->LSNG)."""
 
 from __future__ import annotations
 
@@ -494,6 +494,167 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         zp_info = mod.discover_zen_profiles(str(self.zen_root))[0]
         mod.rollback_zen_backup(zp_info)
         self.assertFalse((self.zen_prof_dir / "storage" / "default" / "https+++web.telegram.org").exists())
+
+    def test_04_v140_waf_strip_firebase_idb_telegram_backfill_and_sso_cohorts(self) -> None:
+        now_sec = time.time()
+        exp_chr = self._chromium_ts(now_sec + 86400 * 30)
+        ts_chr = self._chromium_ts(now_sec - 120)
+
+        # 1. Seed Arc Cookies with ChatGPT + OpenAI (SSO companion) + transient WAF cookies + CF_Authorization
+        def _mk_row(host: str, name: str, val: str, offset: int) -> tuple:
+            t = ts_chr + offset
+            return (
+                t, host, "", name, "",
+                encrypt_chromium_v10(self.passphrase, host, val),
+                "/", exp_chr, 1, 1, t, 1, 1, 2, t,
+            )
+
+        arc_db_path = self.arc_root / "User Data" / "Default" / "Network" / "Cookies"
+        for old_db in (arc_db_path, Path(str(arc_db_path) + "-wal"), Path(str(arc_db_path) + "-shm")):
+            if old_db.exists():
+                old_db.unlink()
+        self._create_arc_db(
+            arc_db_path,
+            [
+                _mk_row(".chatgpt.com", "__Secure-next-auth.session-token", "cgpt_sess_ok", 1),
+                _mk_row(".chatgpt.com", "CF_Authorization", "cf_zt_jwt_keep", 2),
+                _mk_row(".chatgpt.com", "cf_clearance", "waf_drop_1", 3),
+                _mk_row(".chatgpt.com", "__cf_bm", "waf_drop_2", 4),
+                _mk_row(".chatgpt.com", "cf_chl_rc_ni", "1", 5),
+                _mk_row(".openai.com", "oai-did", "device_trust_keep", 6),
+                _mk_row(".openai.com", "unified_session_manifest", "sso_manifest_keep", 7),
+                _mk_row(".openai.com", "_cfuvid", "waf_drop_3", 8),
+            ],
+        )
+
+        # 2. Seed Arc Local Storage for web.telegram.org with kz_version="Z" & WebK account1 ONLY
+        def _make_ldb_log(recs: list[tuple[bytes, bytes]]) -> bytes:
+            pl = bytearray(struct.pack("<QI", 1, len(recs)))
+            for k, v in recs:
+                pl.append(1)
+                pl.extend(mod._encode_varint(len(k)))
+                pl.extend(k)
+                pl.extend(mod._encode_varint(len(v)))
+                pl.extend(v)
+            return struct.pack("<IHB", 0, len(pl), 1) + bytes(pl)
+
+        ls_dir = self.arc_root / "User Data" / "Default" / "Local Storage" / "leveldb"
+        ls_dir.mkdir(parents=True, exist_ok=True)
+        for old_f in ls_dir.glob("*"):
+            if old_f.is_file():
+                old_f.unlink()
+        (ls_dir / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+        (ls_dir / "MANIFEST-000001").write_bytes(struct.pack("<IHB", 0, 2, 1) + bytes([0x02, 0x03]))
+        acc1_str = json.dumps({"dcId": 4, "userId": "77889900", "dc4_auth_key": "aa" * 256, "dc4_server_salt": "bb" * 4})
+        (ls_dir / "000003.log").write_bytes(
+            _make_ldb_log([
+                (b"VERSION", b"1"),
+                (b"_https://web.telegram.org\x00\x01kz_version", b'\x01"Z"'),
+                (b"_https://web.telegram.org\x00\x01account1", b"\x01" + acc1_str.encode("utf-8")),
+            ])
+        )
+
+        # 3. Seed Arc IndexedDB LevelDB for https://www.ampere.sh (`firebaseLocalStorageDb`)
+        def _u16be_len(s: str) -> bytes:
+            raw = s.encode("utf-16-be")
+            return mod._encode_varint(len(raw) // 2) + raw
+
+        def _v8_s(s: str) -> bytes:
+            raw = s.encode("latin-1")
+            return b'"' + mod._encode_varint(len(raw)) + raw
+
+        idb_dir = self.arc_root / "User Data" / "Default" / "IndexedDB" / "https_www.ampere.sh_0.indexeddb.leveldb"
+        idb_dir.mkdir(parents=True, exist_ok=True)
+        (idb_dir / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+        (idb_dir / "MANIFEST-000001").write_bytes(struct.pack("<IHB", 0, 2, 1) + bytes([0x02, 0x03]))
+        fb_k = "firebase:authUser:AIzaSyUnitTest:[DEFAULT]"
+        v8_val = (
+            bytes.fromhex("26ff15fe000000000000000000000000ff0f")
+            + b"o" + _v8_s("fbase_key") + _v8_s(fb_k)
+            + _v8_s("value") + b"o" + _v8_s("uid") + _v8_s("u_123")
+            + _v8_s("stsTokenManager") + b"o" + _v8_s("refreshToken") + _v8_s("rt_secret_999")
+            + b"{\x01{\x02{\x02"
+        )
+        (idb_dir / "000003.log").write_bytes(
+            _make_ldb_log([
+                (b"\x00\x00\x00\x00\xc9" + _u16be_len("https_www.ampere.sh_0@1") + _u16be_len("firebaseLocalStorageDb"), b"\x03"),
+                (b"\x00\x03\x00\x00\x32\x01\x00", "firebaseLocalStorage".encode("utf-16-be")),
+                (b"\x00\x03\x01\x01\x01" + _u16be_len(fb_k), v8_val),
+            ])
+        )
+
+        # 4. Seed Zen with stale cf_clearance on .linux.do and stale Telegram tt-data IDB
+        zconn = sqlite3.connect(str(self.zen_prof_dir / "cookies.sqlite"))
+        mod._ensure_moz_cookies_initialized(zconn)
+        zconn.execute(
+            "INSERT OR REPLACE INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, sameSite, schemeMap, updateTime) VALUES ('', 'cf_clearance', 'stale_waf', '.linux.do', '/', ?, 50, 50, 1, 1, 256, 2, 50)",
+            (int((now_sec + 3600) * 1000),),
+        )
+        zconn.execute(
+            "INSERT OR REPLACE INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, sameSite, schemeMap, updateTime) VALUES ('', '_t', 'linuxdo_keep', 'linux.do', '/', ?, 51, 51, 1, 1, 256, 2, 51)",
+            (int((now_sec + 3600) * 1000),),
+        )
+        zconn.commit()
+        zconn.close()
+
+        stale_tg_idb = self.zen_prof_dir / "storage" / "default" / "https+++web.telegram.org" / "idb"
+        stale_tg_idb.mkdir(parents=True, exist_ok=True)
+        (stale_tg_idb / "12345tt-data.sqlite").write_bytes(b"stale")
+
+        # 5. Run catalog scan & migration (selecting chatgpt.com without openai.com to verify SSO auto-link!)
+        arc_profs = mod.discover_arc_profiles(self.arc_root)
+        zen_profs = mod.discover_zen_profiles(str(self.zen_root))
+        cat = {e.base_domain: e for e in mod.scan_site_catalog(arc_profs, zen_profs[0])}
+        self.assertTrue(cat["ampere.sh"].has_auth_signal)
+        self.assertEqual(cat["ampere.sh"].idb_auth_keys, ["firebase:authUser"])
+        self.assertEqual(cat["chatgpt.com"].sso_linked_domains, ["openai.com"])
+
+        rep = mod.run_cookie_migration(
+            arc_path=str(self.arc_root),
+            zen_path=str(self.zen_root),
+            arc_profile_filters=["Default"],
+            selected_base_domains=["chatgpt.com", "telegram.org", "ampere.sh", "linux.do"],
+            include_session=True,
+            explicit_passphrase=self.passphrase,
+        )
+        tots = rep.summary_totals()
+        self.assertEqual(tots["skipped_waf"], 4)
+        self.assertEqual(tots["purged_waf"], 1)
+        self.assertEqual(tots["idb_origins_written"], 1)
+        self.assertEqual(tots["telegram_idb_cleaned"], 1)
+
+        zconn2 = sqlite3.connect(str(self.zen_prof_dir / "cookies.sqlite"))
+        zm = {(r[0], r[1]): r[2] for r in zconn2.execute("SELECT host, name, value FROM moz_cookies").fetchall()}
+        zconn2.close()
+        self.assertEqual(zm[(".chatgpt.com", "__Secure-next-auth.session-token")], "cgpt_sess_ok")
+        self.assertEqual(zm[(".chatgpt.com", "CF_Authorization")], "cf_zt_jwt_keep")
+        self.assertEqual(zm[(".openai.com", "oai-did")], "device_trust_keep")
+        self.assertEqual(zm[("linux.do", "_t")], "linuxdo_keep")
+        self.assertNotIn((".chatgpt.com", "cf_clearance"), zm)
+        self.assertNotIn((".linux.do", "cf_clearance"), zm)
+
+        # Verify Telegram backfill & stale IDB deletion
+        self.assertFalse((stale_tg_idb / "12345tt-data.sqlite").exists())
+        tgls = sqlite3.connect(str(self.zen_prof_dir / "storage" / "default" / "https+++web.telegram.org" / "ls" / "data.sqlite"))
+        tg_rows = {r[0]: r[1].decode("utf-8") for r in tgls.execute("SELECT key, value FROM data").fetchall()}
+        tgls.close()
+        self.assertEqual(json.loads(tg_rows["user_auth"]), {"dcID": 4, "id": "77889900"})
+
+        # Verify Gecko IndexedDB for ampere.sh
+        fb_sq = self.zen_prof_dir / "storage" / "default" / "https+++www.ampere.sh" / "idb" / mod.gecko_idb_sqlite_filename("firebaseLocalStorageDb")
+        self.assertTrue(fb_sq.is_file())
+        fb_conn = sqlite3.connect(str(fb_sq))
+        od = fb_conn.execute("SELECT key, data FROM object_data").fetchone()
+        fb_conn.close()
+        self.assertEqual(od[0], mod.encode_gecko_idb_key(fb_k))
+        sc_raw = mod.snappy_decompress(od[1])
+        self.assertEqual(struct.unpack_from("<II", sc_raw, 0), (0x00090003, 0xFFF10000))
+        self.assertIn(b"rt_secret_999", sc_raw)
+
+        # Rollback restores everything cleanly
+        mod.rollback_zen_backup(zen_profs[0])
+        self.assertTrue((stale_tg_idb / "12345tt-data.sqlite").is_file())
+        self.assertFalse(fb_sq.exists())
 
 
 if __name__ == "__main__":

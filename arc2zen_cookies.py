@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-arc2zen_cookies.py — Seamless Arc -> Zen Browser Cookie & Local Storage Migrator (v1.3.0)
+arc2zen_cookies.py — Seamless Arc -> Zen Browser Cookie, Local Storage & Firebase Auth Migrator (v1.4.0)
 Modeled after Ardia Browser's open-source Rust migration pipeline (ardia-browser/ardia).
 
 Zero third-party dependencies (runs directly on macOS /usr/bin/python3, Linux, and Windows).
@@ -76,7 +76,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "1.3.0"
+TOOL_VERSION = "1.4.0"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -236,6 +236,133 @@ class MigrationError(Exception):
         self.code = code
 
 
+# Zero-false-positive transient WAF / bot-defense fingerprint cookies bound to Chromium UA/TLS/H2
+WAF_TRANSIENT_EXACT_NAMES: Set[str] = {
+    "cf_clearance",
+    "__cf_bm",
+    "__cfseq",
+    "_cfuvid",
+    "__cfruid",
+    "cf_ob_info",
+    "cf_use_ob",
+    "_abck",
+    "ak_bmsc",
+    "bm_sz",
+    "bm_sv",
+    "bm_mi",
+    "bm_so",
+    "bm_s",
+    "bm_sc",
+    "acw_sc__v2",
+    "acw_sc__v3",
+    "acw_tc",
+    "ssxmod_itna",
+    "ssxmod_itna2",
+    "ssxmod_itna3",
+    "aws-waf-token",
+    "datadome",
+    "_px",
+    "_px2",
+    "_px3",
+    "_pxde",
+    "_pxvid",
+    "_pxhd",
+    "pxcts",
+    "KP_UIDz",
+    "KP_UIDz-ssn",
+    "reese84",
+    "___utmvc",
+    "___utmva",
+    "___utmvb",
+    "TSPD_101",
+    "TSPD_101_DID",
+}
+WAF_TRANSIENT_LOWER_NAMES: Set[str] = {x.lower() for x in WAF_TRANSIENT_EXACT_NAMES}
+WAF_TRANSIENT_PREFIXES: Tuple[str, ...] = (
+    "cf_chl_",
+    "__cfseq_",
+    "incap_ses_",
+    "visid_incap_",
+)
+
+SSO_TIER1_COHORT_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("chatgpt.com", "openai.com"),
+    ("claude.ai", "anthropic.com", "claude.com"),
+    ("google.com", "youtube.com"),
+    ("live.com", "outlook.com", "microsoft.com"),
+    ("microsoftonline.com", "office.com", "sharepoint.com"),
+    ("x.com", "twitter.com"),
+    ("kimi.com", "kimi.ai", "moonshot.cn"),
+    ("icloud.com", "apple.com"),
+    ("taobao.com", "tmall.com"),
+    ("qq.com", "weiyun.com"),
+    ("atlassian.com", "atlassian.net", "trello.com", "bitbucket.org"),
+    ("steampowered.com", "steamcommunity.com"),
+    ("stackoverflow.com", "stackexchange.com"),
+    ("jd.com", "jd.hk", "3.cn"),
+    ("weibo.com", "weibo.cn", "sina.com.cn"),
+    ("proton.me", "protonmail.com"),
+    ("wikipedia.org", "wikimedia.org", "wikidata.org"),
+    ("facebook.com", "messenger.com"),
+    ("instagram.com", "threads.net", "threads.com"),
+)
+
+SSO_TIER2_COHORT_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("feishu.cn", "larksuite.com", "larkoffice.com"),
+    ("taobao.com", "tmall.com", "aliyun.com", "1688.com"),
+    ("qq.com", "tencent.com"),
+)
+
+
+def is_transient_waf_cookie(name: str) -> bool:
+    if not name:
+        return False
+    if name in WAF_TRANSIENT_EXACT_NAMES:
+        return True
+    low = name.strip().lower()
+    if low in ("cf_authorization", "cf_appsession"):
+        return False
+    if low in WAF_TRANSIENT_LOWER_NAMES:
+        return True
+    return low.startswith(WAF_TRANSIENT_PREFIXES)
+
+
+def get_sso_companion_domains(base_domain: str) -> Tuple[List[str], List[str]]:
+    bd = strip_brackets_and_dots(base_domain)
+    t1: Set[str] = set()
+    t2: Set[str] = set()
+    for grp in SSO_TIER1_COHORT_GROUPS:
+        if bd in grp:
+            t1.update(d for d in grp if d != bd)
+    for grp in SSO_TIER2_COHORT_GROUPS:
+        if bd in grp:
+            t2.update(d for d in grp if d != bd and d not in t1)
+    return sorted(t1), sorted(t2)
+
+
+def expand_domain_filters_with_sso(domains: Sequence[str]) -> List[str]:
+    if not domains:
+        return []
+    out: List[str] = []
+    seen: Set[str] = set()
+    for raw_d in domains:
+        clean = raw_d.strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(clean)
+        bd = compute_base_domain(low)
+        if bd:
+            t1, _ = get_sso_companion_domains(bd)
+            for peer in t1:
+                if peer not in seen:
+                    seen.add(peer)
+                    out.append(peer)
+    return out
+
+
 @dataclasses.dataclass
 class ArcProfileInfo:
     dir_name: str
@@ -248,6 +375,7 @@ class ArcProfileInfo:
     encrypted_rows: int = 0
     ls_origins_count: int = 0
     ls_keys_count: int = 0
+    firebase_idb_origins_count: int = 0
 
 
 @dataclasses.dataclass
@@ -313,6 +441,11 @@ class SiteCatalogEntry:
     ls_auth_keys: List[str] = dataclasses.field(default_factory=list)
     zen_ls_key_count: int = 0
     is_dbsc_risk: bool = False
+    waf_cookie_count: int = 0
+    idb_auth_keys: List[str] = dataclasses.field(default_factory=list)
+    zen_idb_exists: bool = False
+    sso_linked_domains: List[str] = dataclasses.field(default_factory=list)
+    sso_optional_domains: List[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -356,10 +489,16 @@ class ProfileImportStats:
     decrypt_failed: int = 0
     v20_unsupported: int = 0
     purged_stale: int = 0
+    skipped_waf: int = 0
+    purged_waf: int = 0
     ls_origins_written: int = 0
     ls_keys_added: int = 0
     ls_keys_updated: int = 0
     ls_keys_skipped: int = 0
+    idb_origins_written: int = 0
+    idb_records_written: int = 0
+    telegram_idb_cleaned: int = 0
+    warnings: List[str] = dataclasses.field(default_factory=list)
     domain_counts: Dict[str, int] = dataclasses.field(default_factory=dict)
 
 
@@ -389,10 +528,15 @@ class ImportRunReport:
             "decrypt_failed",
             "v20_unsupported",
             "purged_stale",
+            "skipped_waf",
+            "purged_waf",
             "ls_origins_written",
             "ls_keys_added",
             "ls_keys_updated",
             "ls_keys_skipped",
+            "idb_origins_written",
+            "idb_records_written",
+            "telegram_idb_cleaned",
         )
         return {k: sum(getattr(s, k) for s in self.profile_stats) for k in keys}
 
@@ -1342,6 +1486,23 @@ def apply_local_storage_to_zen(
                 Path(str(ls_db) + stale_sidecar).unlink(missing_ok=True)
             if os.name != "nt" and ls_db.is_file():
                 ls_db.chmod(0o600)
+
+            if atomic_replace and (urllib.parse.urlsplit(spec.canonical_origin).hostname or "").lower() == "web.telegram.org":
+                tg_idb_dir = origin_dir / "idb"
+                if tg_idb_dir.is_dir():
+                    cleaned_cnt = 0
+                    for child in list(tg_idb_dir.iterdir()):
+                        try:
+                            if child.is_dir():
+                                shutil.rmtree(child)
+                            else:
+                                child.unlink(missing_ok=True)
+                            cleaned_cnt += 1
+                        except OSError:
+                            pass
+                    if cleaned_cnt > 0:
+                        stats.telegram_idb_cleaned += 1
+
             wrote_any_origin = True
 
     if wrote_any_origin and not dry_run:
@@ -1362,6 +1523,1057 @@ def apply_local_storage_to_zen(
                 sconn.close()
 
 
+# ---------------------------------------------------------------------------
+# Pure-Python Snappy Compressor, Chromium IndexedDB V8 Reader & Gecko IDB Writer
+# ---------------------------------------------------------------------------
+_FIREBASE_IDB_CACHE: Dict[Tuple[str, float], Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]] = {}
+
+SCTAG_FLOAT_MAX = 0xFFF00000
+SCTAG_HEADER = 0xFFF10000
+SCTAG_NULL = 0xFFFF0000
+SCTAG_UNDEFINED = 0xFFFF0001
+SCTAG_BOOLEAN = 0xFFFF0002
+SCTAG_INT32 = 0xFFFF0003
+SCTAG_STRING = 0xFFFF0004
+SCTAG_ARRAY_OBJECT = 0xFFFF0007
+SCTAG_OBJECT_OBJECT = 0xFFFF0008
+SCTAG_END_OF_KEYS = 0xFFFF0013
+JS_STRUCTURED_CLONE_VERSION = 9
+JS_SC_DIFFERENT_PROCESS_FOR_IDB = 3
+GECKO_IDB_DEFAULT_SCHEMA_VERSION = 432
+
+
+def _encode_varint(val: int) -> bytes:
+    if val < 0:
+        raise ValueError("varint must be non-negative")
+    out = bytearray()
+    while val >= 0x80:
+        out.append((val & 0x7F) | 0x80)
+        val >>= 7
+    out.append(val & 0x7F)
+    return bytes(out)
+
+
+def snappy_compress(data: bytes) -> bytes:
+    n = len(data)
+    out = bytearray(_encode_varint(n))
+    if n == 0:
+        return bytes(out)
+
+    def _emit_literal(lit: bytes) -> None:
+        ln = len(lit)
+        if ln == 0:
+            return
+        m1 = ln - 1
+        if m1 < 60:
+            out.append(m1 << 2)
+        elif m1 <= 0xFF:
+            out.append(60 << 2)
+            out.append(m1)
+        elif m1 <= 0xFFFF:
+            out.append(61 << 2)
+            out.extend(struct.pack("<H", m1))
+        elif m1 <= 0xFFFFFF:
+            out.append(62 << 2)
+            out.extend(struct.pack("<I", m1)[:3])
+        else:
+            out.append(63 << 2)
+            out.extend(struct.pack("<I", m1))
+        out.extend(lit)
+
+    def _emit_copy(offset: int, length: int) -> None:
+        while length > 0:
+            chunk = min(length, 64)
+            if 0 < length - chunk < 4:
+                chunk = length - 4
+            if 4 <= chunk <= 11 and offset < 2048:
+                out.append(0x01 | ((chunk - 4) << 2) | ((offset >> 8) << 5))
+                out.append(offset & 0xFF)
+            elif offset < 65536:
+                out.append(0x02 | ((chunk - 1) << 2))
+                out.extend(struct.pack("<H", offset))
+            else:
+                out.append(0x03 | ((chunk - 1) << 2))
+                out.extend(struct.pack("<I", offset))
+            length -= chunk
+
+    if n < 16:
+        _emit_literal(data)
+        return bytes(out)
+
+    table: Dict[int, int] = {}
+    lit_start = 0
+    ip = 0
+    limit = n - 4
+    while ip <= limit:
+        w = struct.unpack_from("<I", data, ip)[0]
+        h = ((w * 0x1E35A7BD) & 0xFFFFFFFF) >> 18
+        cand = table.get(h, -1)
+        table[h] = ip
+        if cand >= 0 and 0 < ip - cand <= 65535 and data[cand : cand + 4] == data[ip : ip + 4]:
+            _emit_literal(data[lit_start:ip])
+            offset = ip - cand
+            mlen = 4
+            while ip + mlen < n and data[cand + mlen] == data[ip + mlen]:
+                mlen += 1
+            _emit_copy(offset, mlen)
+            ip += mlen
+            lit_start = ip
+        else:
+            ip += 1
+    _emit_literal(data[lit_start:])
+    return bytes(out)
+
+
+def gecko_idb_sqlite_filename(dbname: str) -> str:
+    h = 0
+    raw16 = dbname.encode("utf-16-le", "surrogatepass")
+    for i in range(0, len(raw16), 2):
+        code = raw16[i] | (raw16[i + 1] << 8)
+        h = ((h << 5) | (h >> 27)) & 0xFFFFFFFF
+        h = ((h ^ code) * 0x9E3779B9) & 0xFFFFFFFF
+    enc: List[str] = []
+    for ch in dbname:
+        o = ord(ch)
+        if ch in '/:*?"<>|\\%' or o < 0x20 or o > 0x7E:
+            for b in ch.encode("utf-8", "surrogatepass"):
+                enc.append(f"%{b:02X}")
+        else:
+            enc.append(ch)
+    s = "".join(enc)
+    out: List[str] = []
+    lo, hi = 0, len(s) - 1
+    while lo <= hi and len(out) < 21:
+        out.append(s[lo])
+        lo += 1
+        if lo <= hi and len(out) < 21:
+            out.append(s[hi])
+            hi -= 1
+    return f"{h}{''.join(out)}.sqlite"
+
+
+def encode_gecko_idb_key(key: str) -> bytes:
+    buf = bytearray([0x30])
+    u16 = key.encode("utf-16-le", "surrogatepass")
+    for i in range(0, len(u16), 2):
+        val = u16[i] | (u16[i + 1] << 8)
+        if val <= 0x007E:
+            buf.append(val + 1)
+        elif val <= 0x407E:
+            c = (val - 0x7F + 0x8000) & 0xFFFF
+            buf.append((c >> 8) & 0xFF)
+            buf.append(c & 0xFF)
+        else:
+            c = ((val << 6) | 0x00C00000) & 0xFFFFFF
+            buf.append((c >> 16) & 0xFF)
+            buf.append((c >> 8) & 0xFF)
+            buf.append(c & 0xFF)
+    while buf and buf[-1] == 0:
+        buf.pop()
+    return bytes(buf)
+
+
+def encode_spidermonkey_structured_clone(val: Any) -> bytes:
+    import math
+
+    buf = bytearray()
+
+    def _pair(tag: int, data: int) -> None:
+        buf.extend(struct.pack("<II", data & 0xFFFFFFFF, tag & 0xFFFFFFFF))
+
+    def _write_str(s: str) -> None:
+        try:
+            raw_l1 = s.encode("latin-1")
+            is_l1 = True
+        except UnicodeEncodeError:
+            is_l1 = False
+        if is_l1:
+            ln = len(raw_l1)
+            _pair(SCTAG_STRING, 0x80000000 | ln)
+            buf.extend(raw_l1)
+            pad = (-ln) & 7
+            if pad:
+                buf.extend(b"\x00" * pad)
+        else:
+            raw_u16 = s.encode("utf-16-le", "surrogatepass")
+            units = len(raw_u16) // 2
+            _pair(SCTAG_STRING, units)
+            buf.extend(raw_u16)
+            pad = (-len(raw_u16)) & 7
+            if pad:
+                buf.extend(b"\x00" * pad)
+
+    def _write_double(f: float) -> None:
+        if math.isnan(f):
+            buf.extend(struct.pack("<II", 0x00000000, 0x7FF80000))
+        else:
+            raw_d = struct.pack("<d", f)
+            _, hi = struct.unpack("<II", raw_d)
+            if hi > SCTAG_FLOAT_MAX and not math.isinf(f):
+                buf.extend(struct.pack("<II", 0x00000000, 0x7FF80000))
+            else:
+                buf.extend(raw_d)
+
+    def _enc(v: Any) -> None:
+        if v is None:
+            _pair(SCTAG_NULL, 0)
+        elif v is True:
+            _pair(SCTAG_BOOLEAN, 1)
+        elif v is False:
+            _pair(SCTAG_BOOLEAN, 0)
+        elif isinstance(v, int):
+            if -2147483648 <= v <= 2147483647:
+                _pair(SCTAG_INT32, v & 0xFFFFFFFF)
+            else:
+                _write_double(float(v))
+        elif isinstance(v, float):
+            _write_double(v)
+        elif isinstance(v, str):
+            _write_str(v)
+        elif isinstance(v, (list, tuple)):
+            _pair(SCTAG_ARRAY_OBJECT, len(v))
+            for idx, item in enumerate(v):
+                _pair(SCTAG_INT32, idx)
+                _enc(item)
+            _pair(SCTAG_END_OF_KEYS, 0)
+        elif isinstance(v, dict):
+            _pair(SCTAG_OBJECT_OBJECT, 0)
+            for k, item in v.items():
+                _write_str(str(k))
+                _enc(item)
+            _pair(SCTAG_END_OF_KEYS, 0)
+        else:
+            _write_str(str(v))
+
+    _pair(SCTAG_HEADER, (JS_STRUCTURED_CLONE_VERSION << 16) | JS_SC_DIFFERENT_PROCESS_FOR_IDB)
+    _enc(val)
+    return bytes(buf)
+
+
+class _V8UndefinedSentinel:
+    pass
+
+
+_V8_UNDEF = _V8UndefinedSentinel()
+
+
+def _iter_all_sstable_records_unfiltered(raw: bytes):
+    if len(raw) < 48:
+        return
+    footer = raw[-48:]
+    if footer[40:] != b"\x57\xfb\x80\x8b\x24\x75\x47\xdb":
+        return
+    p = 0
+    _, p = _read_varint(footer, p, 40)
+    _, p = _read_varint(footer, p, 40)
+    idx_off, p = _read_varint(footer, p, 40)
+    idx_sz, p = _read_varint(footer, p, 40)
+    idx_blk = _read_sstable_block(raw, idx_off, idx_sz)
+    if not idx_blk:
+        return
+    for _, h_bytes in _parse_sstable_block(idx_blk):
+        hp = 0
+        b_off, hp = _read_varint(h_bytes, hp, len(h_bytes))
+        b_sz, hp = _read_varint(h_bytes, hp, len(h_bytes))
+        dblk = _read_sstable_block(raw, b_off, b_sz)
+        if dblk:
+            yield from _parse_sstable_block(dblk)
+
+
+def _dump_idb_leveldb_live_records(ldb_dir: Path) -> Dict[bytes, bytes]:
+    active = _resolve_leveldb_active_files(ldb_dir)
+    sst_nums = active[0] if active else set()
+    log_nums = active[1] if active else set()
+    entries: List[Tuple[int, int, bytes, bytes]] = []
+    files: List[Tuple[str, int, Path]] = []
+    for f in sorted(ldb_dir.iterdir()):
+        if not f.is_file():
+            continue
+        if f.suffix in (".ldb", ".sst") and f.stem.isdigit():
+            num = int(f.stem)
+            if not active or num in sst_nums:
+                files.append(("ldb", num, f))
+        elif f.suffix == ".log" and f.stem.isdigit():
+            num = int(f.stem)
+            if not active or num in log_nums:
+                files.append(("log", num, f))
+
+    for ftype, _, fp in files:
+        try:
+            raw = fp.read_bytes()
+        except OSError:
+            continue
+        if ftype == "ldb":
+            for ikey, val in _iter_all_sstable_records_unfiltered(raw):
+                if len(ikey) >= 8:
+                    ukey = ikey[:-8]
+                    seq_type = struct.unpack_from("<Q", ikey, len(ikey) - 8)[0]
+                    entries.append((seq_type >> 8, seq_type & 0xFF, ukey, val))
+        else:
+            for rec in _iter_leveldb_log_records(raw):
+                if len(rec) < 12:
+                    continue
+                base_seq, _ = struct.unpack_from("<QI", rec, 0)
+                pos = 12
+                idx = 0
+                end = len(rec)
+                while pos < end:
+                    try:
+                        vtype = rec[pos]
+                        pos += 1
+                        klen, pos = _read_varint(rec, pos, end)
+                        if pos + klen > end:
+                            break
+                        ukey = rec[pos : pos + klen]
+                        pos += klen
+                        if vtype == 1:
+                            vlen, pos = _read_varint(rec, pos, end)
+                            if pos + vlen > end:
+                                break
+                            val = rec[pos : pos + vlen]
+                            pos += vlen
+                        else:
+                            val = b""
+                        entries.append((base_seq + idx, vtype, ukey, val))
+                        idx += 1
+                    except ValueError:
+                        break
+
+    entries.sort(key=lambda x: x[0])
+    live: Dict[bytes, bytes] = {}
+    for _, vtype, ukey, val in entries:
+        if vtype == 1:
+            live[ukey] = val
+        elif vtype == 0:
+            live.pop(ukey, None)
+    return live
+
+
+def _decode_idb_key_prefix(buf: bytes, pos: int = 0) -> Tuple[int, int, int, int]:
+    if pos >= len(buf):
+        raise ValueError("Empty IDB KeyPrefix")
+    b0 = buf[pos]
+    pos += 1
+    db_len = ((b0 >> 5) & 0x07) + 1
+    st_len = ((b0 >> 2) & 0x07) + 1
+    ix_len = (b0 & 0x03) + 1
+    if pos + db_len + st_len + ix_len > len(buf):
+        raise ValueError("Truncated IDB KeyPrefix")
+    db_id = int.from_bytes(buf[pos : pos + db_len], "little")
+    pos += db_len
+    st_id = int.from_bytes(buf[pos : pos + st_len], "little")
+    pos += st_len
+    ix_id = int.from_bytes(buf[pos : pos + ix_len], "little")
+    pos += ix_len
+    return db_id, st_id, ix_id, pos
+
+
+def _read_idb_utf16be_with_len(buf: bytes, pos: int) -> Tuple[str, int]:
+    units, pos = _read_varint(buf, pos, len(buf))
+    blen = units * 2
+    if pos + blen > len(buf):
+        raise ValueError("Truncated IDB StringWithLength")
+    return buf[pos : pos + blen].decode("utf-16-be", errors="surrogatepass"), pos + blen
+
+
+def decode_blink_v8_serialized_value(
+    raw_leveldb_val: bytes,
+    *,
+    database_id: int = 0,
+    blob_entry_bytes: Optional[bytes] = None,
+    blob_root: Optional[Path] = None,
+    strip_record_version: bool = True,
+) -> Any:
+    n = len(raw_leveldb_val)
+    pos = 0
+    if strip_record_version and pos < n and raw_leveldb_val[pos] != 0xFF:
+        _, pos = _read_varint(raw_leveldb_val, pos, n)
+    payload = raw_leveldb_val[pos:]
+
+    if len(payload) >= 4 and payload[0] == 0xFF and payload[1] == 0x11 and payload[2] == 0x01:
+        if not blob_entry_bytes or blob_root is None:
+            raise ValueError("External IndexedDB blob required but missing")
+        _, bp = _read_varint(payload, 3, len(payload))
+        blob_idx, _ = _read_varint(payload, bp, len(payload))
+        ep = 0
+        ext_blob_nums: List[int] = []
+        while ep < len(blob_entry_bytes):
+            otype = blob_entry_bytes[ep]
+            ep += 1
+            if otype in (0, 1):
+                bnum, ep = _read_varint(blob_entry_bytes, ep, len(blob_entry_bytes))
+                _, ep = _read_idb_utf16be_with_len(blob_entry_bytes, ep)
+                _, ep = _read_varint(blob_entry_bytes, ep, len(blob_entry_bytes))
+                if otype == 1:
+                    _, ep = _read_idb_utf16be_with_len(blob_entry_bytes, ep)
+                    _, ep = _read_varint(blob_entry_bytes, ep, len(blob_entry_bytes))
+                ext_blob_nums.append(bnum)
+            elif otype == 2:
+                tlen, ep = _read_varint(blob_entry_bytes, ep, len(blob_entry_bytes))
+                ep += tlen
+                ext_blob_nums.append(-1)
+            else:
+                break
+        if blob_idx >= len(ext_blob_nums) or ext_blob_nums[blob_idx] < 0:
+            raise ValueError("Invalid external blob index")
+        bnum = ext_blob_nums[blob_idx]
+        bpath = blob_root / f"{database_id:x}" / f"{(bnum >> 8) & 0xFF:02x}" / f"{bnum:x}"
+        payload = bpath.read_bytes()
+
+    if len(payload) >= 4 and payload[0] == 0xFF and payload[1] == 0x11 and payload[2] == 0x02:
+        decomp = snappy_decompress(payload[3:])
+        if decomp is None:
+            raise ValueError("Failed to Snappy-decompress IndexedDB value")
+        payload = decomp
+
+    raw = payload
+    n = len(raw)
+    pos = 0
+    v8_ver = 15
+    if pos < n and raw[pos] == 0xFF:
+        pos += 1
+        blink_ver, pos = _read_varint(raw, pos, n)
+        if blink_ver < 16:
+            v8_ver = blink_ver
+        else:
+            if blink_ver >= 21 and pos < n and raw[pos] == 0xFE:
+                if pos + 13 > n:
+                    raise ValueError("Truncated Blink v21 trailer header")
+                trailer_off = struct.unpack_from(">Q", raw, pos + 1)[0]
+                pos += 13
+                if 0 < trailer_off <= n:
+                    n = trailer_off
+            while pos < n and raw[pos] == 0x00:
+                pos += 1
+            if pos < n and raw[pos] == 0xFF:
+                pos += 1
+                v8_ver, pos = _read_varint(raw, pos, n)
+
+    refs: List[Any] = []
+
+    def _zigzag(p: int) -> Tuple[int, int]:
+        u, p = _read_varint(raw, p, n)
+        return (u >> 1) ^ -(u & 1), p
+
+    def _parse(p: int) -> Tuple[Any, int]:
+        while p < n and raw[p] == 0x00:
+            p += 1
+        if p >= n:
+            raise ValueError("Unexpected EOF in V8 stream")
+        tag = raw[p]
+        p += 1
+        if tag == ord("?"):
+            _, p = _read_varint(raw, p, n)
+            return _parse(p)
+        if tag in (ord("_"), ord("-")):
+            return _V8_UNDEF, p
+        if tag == ord("0"):
+            return None, p
+        if tag == ord("T"):
+            return True, p
+        if tag == ord("F"):
+            return False, p
+        if tag == ord("I"):
+            return _zigzag(p)
+        if tag == ord("U"):
+            return _read_varint(raw, p, n)
+        if tag == ord("N"):
+            if p + 8 > n:
+                raise ValueError("Truncated V8 double")
+            return struct.unpack_from("<d", raw, p)[0], p + 8
+        if tag == ord("Z"):
+            bf, p = _read_varint(raw, p, n)
+            bl = bf >> 1
+            mag = int.from_bytes(raw[p : p + bl], "little")
+            return (-mag if (bf & 1) else mag), p + bl
+        if tag == ord('"'):
+            slen, p = _read_varint(raw, p, n)
+            return raw[p : p + slen].decode("latin-1"), p + slen
+        if tag == ord("S"):
+            slen, p = _read_varint(raw, p, n)
+            return raw[p : p + slen].decode("utf-8", errors="surrogatepass"), p + slen
+        if tag == ord("c"):
+            blen, p = _read_varint(raw, p, n)
+            return raw[p : p + blen].decode("utf-16-le", errors="surrogatepass"), p + blen
+        if tag == ord("^"):
+            rid, p = _read_varint(raw, p, n)
+            return refs[rid], p
+        if tag == ord("D"):
+            ms = struct.unpack_from("<d", raw, p)[0]
+            refs.append(ms)
+            return ms, p + 8
+        if tag == ord("y"):
+            refs.append(True)
+            return True, p
+        if tag == ord("x"):
+            refs.append(False)
+            return False, p
+        if tag == ord("n"):
+            dv = struct.unpack_from("<d", raw, p)[0]
+            refs.append(dv)
+            return dv, p + 8
+        if tag == ord("s"):
+            slen, p = _read_varint(raw, p, n)
+            sv = raw[p : p + slen].decode("utf-8", errors="surrogatepass")
+            refs.append(sv)
+            return sv, p + slen
+        if tag == ord("B"):
+            blen, p = _read_varint(raw, p, n)
+            ab = raw[p : p + blen]
+            p += blen
+            refs.append(ab)
+            q = p
+            while q < n and raw[q] == 0x00:
+                q += 1
+            if q < n and raw[q] == ord("V"):
+                p = q + 1
+                _, p = _read_varint(raw, p, n)
+                boff, p = _read_varint(raw, p, n)
+                vlen, p = _read_varint(raw, p, n)
+                if v8_ver >= 14:
+                    _, p = _read_varint(raw, p, n)
+                view = list(ab[boff : boff + vlen])
+                refs.append(view)
+                return view, p
+            return list(ab), p
+        if tag == ord("o"):
+            obj: Dict[str, Any] = {}
+            refs.append(obj)
+            while True:
+                while p < n and raw[p] == 0x00:
+                    p += 1
+                if raw[p] == ord("{"):
+                    p += 1
+                    _, p = _read_varint(raw, p, n)
+                    return obj, p
+                k, p = _parse(p)
+                v, p = _parse(p)
+                if v is not _V8_UNDEF:
+                    obj[str(k)] = v
+        if tag == ord("A"):
+            length, p = _read_varint(raw, p, n)
+            arr: List[Any] = []
+            refs.append(arr)
+            for _ in range(length):
+                item, p = _parse(p)
+                arr.append(None if item is _V8_UNDEF else item)
+            while True:
+                while p < n and raw[p] == 0x00:
+                    p += 1
+                if raw[p] == ord("$"):
+                    p += 1
+                    _, p = _read_varint(raw, p, n)
+                    _, p = _read_varint(raw, p, n)
+                    return arr, p
+                _, p = _parse(p)
+                _, p = _parse(p)
+        if tag == ord("a"):
+            length, p = _read_varint(raw, p, n)
+            sarr: Any = [None] * min(length, 65536) if length <= 65536 else {}
+            refs.append(sarr)
+            while True:
+                while p < n and raw[p] == 0x00:
+                    p += 1
+                if raw[p] == ord("@"):
+                    p += 1
+                    _, p = _read_varint(raw, p, n)
+                    _, p = _read_varint(raw, p, n)
+                    return sarr, p
+                k, p = _parse(p)
+                v, p = _parse(p)
+                if v is not _V8_UNDEF:
+                    if isinstance(sarr, list) and isinstance(k, int) and 0 <= k < len(sarr):
+                        sarr[k] = v
+                    elif isinstance(sarr, dict):
+                        sarr[str(k)] = v
+        if tag == ord(";"):
+            mp: Dict[str, Any] = {}
+            refs.append(mp)
+            while True:
+                while p < n and raw[p] == 0x00:
+                    p += 1
+                if raw[p] == ord(":"):
+                    p += 1
+                    _, p = _read_varint(raw, p, n)
+                    return mp, p
+                mk, p = _parse(p)
+                mv, p = _parse(p)
+                mp[str(mk)] = mv
+        if tag == ord("'"):
+            st_list: List[Any] = []
+            refs.append(st_list)
+            while True:
+                while p < n and raw[p] == 0x00:
+                    p += 1
+                if raw[p] == ord(","):
+                    p += 1
+                    _, p = _read_varint(raw, p, n)
+                    return st_list, p
+                sv, p = _parse(p)
+                st_list.append(sv)
+        raise ValueError(f"Unsupported V8 tag 0x{tag:02x}")
+
+    val, _ = _parse(pos)
+    return val
+
+
+def read_arc_profile_firebase_auth(
+    profile_dir: Path,
+    use_cache: bool = True,
+) -> Tuple[Dict[str, Dict[str, Dict[str, Any]]], Dict[str, int]]:
+    idb_root = profile_dir / "IndexedDB"
+    if not idb_root.is_dir() or idb_root.is_symlink():
+        return {}, {}
+
+    try:
+        root_mtime = idb_root.stat().st_mtime
+    except OSError:
+        root_mtime = 0.0
+    cache_key = (str(idb_root), root_mtime)
+    if use_cache and cache_key in _FIREBASE_IDB_CACHE:
+        return _FIREBASE_IDB_CACHE[cache_key]
+
+    needle_ascii = b"firebaselocalstorage"
+    needle_u16be = b"\x00f\x00i\x00r\x00e\x00b\x00a\x00s\x00e\x00l\x00o\x00c\x00a\x00l\x00s\x00t\x00o\x00r\x00a\x00g\x00e"
+    needle_u16le = b"f\x00i\x00r\x00e\x00b\x00a\x00s\x00e\x00l\x00o\x00c\x00a\x00l\x00s\x00t\x00o\x00r\x00a\x00g\x00e\x00"
+
+    fb_by_origin: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    fb_ts_by_origin: Dict[str, int] = {}
+
+    for ldb_dir in sorted(idb_root.iterdir(), key=lambda x: x.name):
+        if not ldb_dir.is_dir() or ldb_dir.is_symlink() or not ldb_dir.name.endswith(".indexeddb.leveldb"):
+            continue
+        m_dir = re.match(r"^(https?)_(.+)_(\d+)\.indexeddb\.leveldb$", ldb_dir.name)
+        if not m_dir:
+            continue
+        scheme, host_part, port_str = m_dir.groups()
+        port_num = int(port_str)
+        if port_num == 0 or (scheme == "https" and port_num == 443) or (scheme == "http" and port_num == 80):
+            orig_url = f"{scheme}://{host_part}"
+        else:
+            orig_url = f"{scheme}://{host_part}:{port_num}"
+
+        has_marker = False
+        max_mtime = 0.0
+        for fp in ldb_dir.iterdir():
+            if not fp.is_file() or fp.suffix not in (".ldb", ".sst", ".log"):
+                continue
+            try:
+                st_f = fp.stat()
+                if st_f.st_mtime > max_mtime:
+                    max_mtime = st_f.st_mtime
+                if not has_marker and 0 < st_f.st_size <= 16 * 1024 * 1024:
+                    low = fp.read_bytes().lower()
+                    if needle_ascii in low or needle_u16be in low or needle_u16le in low:
+                        has_marker = True
+            except OSError:
+                continue
+        if not has_marker:
+            continue
+
+        with tempfile.TemporaryDirectory(prefix="arc2zen-idbsnap-") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            for item in ldb_dir.iterdir():
+                if item.is_file() and not item.is_symlink() and item.name != "LOCK":
+                    try:
+                        shutil.copy2(item, tmp_dir / item.name)
+                    except OSError:
+                        pass
+            live = _dump_idb_leveldb_live_records(tmp_dir)
+
+        fb_db_ids: Set[int] = set()
+        store_ids_by_db: Dict[int, Set[int]] = {}
+        data_rows: List[Tuple[int, int, bytes, str, bytes]] = []
+        blob_entries: Dict[Tuple[int, int, bytes], bytes] = {}
+
+        for ukey, uval in live.items():
+            try:
+                db_id, st_id, ix_id, p = _decode_idb_key_prefix(ukey, 0)
+            except ValueError:
+                continue
+            if db_id == 0 and st_id == 0 and ix_id == 0:
+                if p < len(ukey) and ukey[p] == 0xC9:
+                    try:
+                        _, p2 = _read_idb_utf16be_with_len(ukey, p + 1)
+                        db_name, _ = _read_idb_utf16be_with_len(ukey, p2)
+                        if db_name == "firebaseLocalStorageDb" and uval:
+                            fb_db_ids.add(int.from_bytes(uval, "little"))
+                    except Exception:
+                        continue
+            elif st_id == 0 and ix_id == 0:
+                if p < len(ukey) and ukey[p] == 0x32:
+                    try:
+                        s_id, p2 = _read_varint(ukey, p + 1, len(ukey))
+                        if p2 < len(ukey) and ukey[p2] == 0x00:
+                            s_name = uval.decode("utf-16-be", errors="surrogatepass")
+                            if s_name == "firebaseLocalStorage":
+                                store_ids_by_db.setdefault(db_id, set()).add(s_id)
+                    except Exception:
+                        continue
+            elif ix_id == 1:
+                if p < len(ukey) and ukey[p] == 0x01:
+                    try:
+                        idb_k_str, _ = _read_idb_utf16be_with_len(ukey, p + 1)
+                        data_rows.append((db_id, st_id, ukey[p:], idb_k_str, uval))
+                    except Exception:
+                        continue
+            elif ix_id == 3:
+                blob_entries[(db_id, st_id, ukey[p:])] = uval
+
+        if not fb_db_ids:
+            continue
+
+        blob_root = idb_root / f"{ldb_dir.stem[:-8]}.blob" if ldb_dir.name.endswith(".indexeddb.leveldb") else None
+        records: Dict[str, Dict[str, Any]] = {}
+        for db_id, st_id, raw_k_tail, k_str, raw_v in data_rows:
+            if db_id not in fb_db_ids:
+                continue
+            valid_stores = store_ids_by_db.get(db_id)
+            if valid_stores is not None and st_id not in valid_stores:
+                continue
+            try:
+                decoded = decode_blink_v8_serialized_value(
+                    raw_v,
+                    database_id=db_id,
+                    blob_entry_bytes=blob_entries.get((db_id, st_id, raw_k_tail)),
+                    blob_root=blob_root,
+                    strip_record_version=True,
+                )
+            except Exception:
+                continue
+            if isinstance(decoded, dict) and "value" in decoded:
+                fk = str(decoded.get("fbase_key") or k_str)
+                if fk.startswith("firebase:authUser:") or fk.startswith("firebase:"):
+                    records[fk] = {"fbase_key": fk, "value": decoded["value"]}
+
+        if any(k.startswith("firebase:authUser:") for k in records):
+            fb_by_origin[orig_url] = records
+            fb_ts_by_origin[orig_url] = int(max_mtime * 1_000_000) if max_mtime > 0 else int(time.time() * 1_000_000)
+
+    if use_cache:
+        _FIREBASE_IDB_CACHE[cache_key] = (fb_by_origin, fb_ts_by_origin)
+    return fb_by_origin, fb_ts_by_origin
+
+
+def _detect_zen_idb_user_version(zen_profile: ZenProfileInfo) -> int:
+    default_root = zen_profile.path / "storage" / "default"
+    if default_root.is_dir():
+        for sq in sorted(default_root.glob("*/idb/*.sqlite"))[:8]:
+            try:
+                with SQLiteSnapshot(sq, prefix="arc2zen-idbver-") as snap:
+                    conn = SQLiteSnapshot.connect_readonly(snap)
+                    try:
+                        row = conn.execute("PRAGMA user_version").fetchone()
+                        if row and int(row[0] or 0) >= 400:
+                            return int(row[0])
+                    finally:
+                        conn.close()
+            except Exception:
+                continue
+    return GECKO_IDB_DEFAULT_SCHEMA_VERSION
+
+
+def _ensure_gecko_origin_metadata_v2(origin_dir: Path, spec: GeckoOriginSpec, now_us: int) -> None:
+    origin_dir.mkdir(parents=True, exist_ok=True)
+    mv2_path = origin_dir / ".metadata-v2"
+    if mv2_path.is_file():
+        cleaned = strip_gecko_metadata_v2_usage_trailer(mv2_path.read_bytes())
+        tmp = origin_dir / ".metadata-v2.tmp"
+        tmp.write_bytes(cleaned)
+        os.replace(tmp, mv2_path)
+    else:
+        mv2_bytes = build_gecko_metadata_v2(
+            timestamp_us=now_us,
+            suffix=spec.suffix,
+            group=spec.group,
+            full_origin=spec.full_origin,
+        )
+        tmp = origin_dir / ".metadata-v2.tmp"
+        tmp.write_bytes(mv2_bytes)
+        os.replace(tmp, mv2_path)
+
+
+def _invalidate_zen_storage_sqlite_cache(zen_profile: ZenProfileInfo) -> None:
+    storage_db = zen_profile.path / "storage.sqlite"
+    if storage_db.is_file():
+        sconn = sqlite3.connect(str(storage_db), timeout=10.0)
+        try:
+            scur = sconn.cursor()
+            scur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='cache'")
+            if scur.fetchone() is not None:
+                scur.execute("UPDATE cache SET valid = 0 WHERE valid != 0")
+                sconn.commit()
+            try:
+                sconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        finally:
+            sconn.close()
+
+
+def apply_firebase_idb_to_zen(
+    zen_profile: ZenProfileInfo,
+    fb_batches: Sequence[Tuple[List[Tuple[GeckoOriginSpec, Dict[str, Dict[str, Any]], int]], ProfileImportStats]],
+    *,
+    conflict_policy: str = "overwrite",
+    now_us: int,
+    dry_run: bool = False,
+) -> None:
+    idb_schema_ver = _detect_zen_idb_user_version(zen_profile)
+    default_root = zen_profile.path / "storage" / "default"
+    sq_name = gecko_idb_sqlite_filename("firebaseLocalStorageDb")
+    files_dir_name = Path(sq_name).stem + ".files"
+    wrote_any = False
+
+    for entries, stats in fb_batches:
+        for spec, records, arc_ts_us in entries:
+            if not records:
+                continue
+            origin_dir = default_root / spec.dir_name
+            idb_dir = origin_dir / "idb"
+            sq_path = idb_dir / sq_name
+            mv2_path = origin_dir / ".metadata-v2"
+
+            zen_ts_us = 0
+            if mv2_path.is_file():
+                try:
+                    raw_mv2 = mv2_path.read_bytes()
+                    if len(raw_mv2) >= 8:
+                        zen_ts_us = int(struct.unpack_from(">q", raw_mv2, 0)[0])
+                except Exception:
+                    zen_ts_us = 0
+
+            if sq_path.is_file():
+                if conflict_policy == "skip":
+                    continue
+                if conflict_policy == "newer" and arc_ts_us > 0 and zen_ts_us > arc_ts_us:
+                    continue
+
+            encoded_rows: List[Tuple[int, bytes, bytes]] = []
+            for fk, rec_obj in sorted(records.items()):
+                k_blob = encode_gecko_idb_key(fk)
+                sc_raw = encode_spidermonkey_structured_clone(rec_obj)
+                sc_snappy = snappy_compress(sc_raw)
+                encoded_rows.append((1, k_blob, sc_snappy))
+
+            stats.idb_origins_written += 1
+            stats.idb_records_written += len(encoded_rows)
+            bd = compute_base_domain(urllib.parse.urlsplit(spec.canonical_origin).hostname or "")
+            if bd:
+                stats.domain_counts[bd] = stats.domain_counts.get(bd, 0) + len(encoded_rows)
+
+            if dry_run:
+                continue
+
+            _ensure_gecko_origin_metadata_v2(origin_dir, spec, now_us)
+            idb_dir.mkdir(parents=True, exist_ok=True)
+            (idb_dir / files_dir_name).mkdir(parents=True, exist_ok=True)
+
+            for ext in ("", "-wal", "-shm"):
+                Path(str(sq_path) + ext).unlink(missing_ok=True)
+
+            conn = sqlite3.connect(str(sq_path), timeout=15.0)
+            try:
+                conn.create_function("update_refcount", 2, lambda a, b: None)
+                conn.executescript(
+                    f"""
+                    PRAGMA page_size = 4096;
+                    PRAGMA auto_vacuum = 2;
+                    PRAGMA journal_mode = WAL;
+                    PRAGMA user_version = {idb_schema_ver};
+                    CREATE TABLE database(
+                        name TEXT PRIMARY KEY,
+                        origin TEXT NOT NULL,
+                        version INTEGER NOT NULL DEFAULT 0,
+                        last_vacuum_time INTEGER NOT NULL DEFAULT 0,
+                        last_analyze_time INTEGER NOT NULL DEFAULT 0,
+                        last_vacuum_size INTEGER NOT NULL DEFAULT 0
+                    ) WITHOUT ROWID;
+                    CREATE TABLE object_store(
+                        id INTEGER PRIMARY KEY,
+                        auto_increment INTEGER NOT NULL DEFAULT 0,
+                        name TEXT NOT NULL,
+                        key_path TEXT
+                    );
+                    CREATE TABLE object_store_index(
+                        id INTEGER PRIMARY KEY,
+                        object_store_id INTEGER NOT NULL,
+                        name TEXT NOT NULL,
+                        key_path TEXT NOT NULL,
+                        unique_index INTEGER NOT NULL,
+                        multientry INTEGER NOT NULL,
+                        locale TEXT,
+                        is_auto_locale BOOLEAN NOT NULL,
+                        FOREIGN KEY (object_store_id) REFERENCES object_store(id)
+                    );
+                    CREATE TABLE object_data(
+                        object_store_id INTEGER NOT NULL,
+                        key BLOB NOT NULL,
+                        index_data_values BLOB DEFAULT NULL,
+                        file_ids TEXT,
+                        data BLOB NOT NULL,
+                        PRIMARY KEY (object_store_id, key),
+                        FOREIGN KEY (object_store_id) REFERENCES object_store(id)
+                    ) WITHOUT ROWID;
+                    CREATE TABLE index_data(
+                        index_id INTEGER NOT NULL,
+                        value BLOB NOT NULL,
+                        object_data_key BLOB NOT NULL,
+                        object_store_id INTEGER NOT NULL,
+                        value_locale BLOB,
+                        PRIMARY KEY (index_id, value, object_data_key),
+                        FOREIGN KEY (index_id) REFERENCES object_store_index(id),
+                        FOREIGN KEY (object_store_id, object_data_key) REFERENCES object_data(object_store_id, key)
+                    ) WITHOUT ROWID;
+                    CREATE INDEX index_data_value_locale_index
+                        ON index_data (index_id, value_locale, object_data_key, value)
+                        WHERE value_locale IS NOT NULL;
+                    CREATE TABLE unique_index_data(
+                        index_id INTEGER NOT NULL,
+                        value BLOB NOT NULL,
+                        object_store_id INTEGER NOT NULL,
+                        object_data_key BLOB NOT NULL,
+                        value_locale BLOB,
+                        PRIMARY KEY (index_id, value),
+                        FOREIGN KEY (index_id) REFERENCES object_store_index(id),
+                        FOREIGN KEY (object_store_id, object_data_key) REFERENCES object_data(object_store_id, key)
+                    ) WITHOUT ROWID;
+                    CREATE INDEX unique_index_data_value_locale_index
+                        ON unique_index_data (index_id, value_locale, object_data_key, value)
+                        WHERE value_locale IS NOT NULL;
+                    CREATE TABLE file (id INTEGER PRIMARY KEY, refcount INTEGER NOT NULL);
+                    CREATE TRIGGER object_data_insert_trigger AFTER INSERT ON object_data FOR EACH ROW WHEN NEW.file_ids IS NOT NULL BEGIN SELECT update_refcount(NULL, NEW.file_ids); END;
+                    CREATE TRIGGER object_data_update_trigger AFTER UPDATE OF file_ids ON object_data FOR EACH ROW WHEN OLD.file_ids IS NOT NULL OR NEW.file_ids IS NOT NULL BEGIN SELECT update_refcount(OLD.file_ids, NEW.file_ids); END;
+                    CREATE TRIGGER object_data_delete_trigger AFTER DELETE ON object_data FOR EACH ROW WHEN OLD.file_ids IS NOT NULL BEGIN SELECT update_refcount(OLD.file_ids, NULL); END;
+                    CREATE TRIGGER file_update_trigger AFTER UPDATE ON file FOR EACH ROW WHEN NEW.refcount = 0 BEGIN DELETE FROM file WHERE id = OLD.id; END;
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO database (name, origin, version, last_vacuum_time, last_analyze_time, last_vacuum_size) VALUES (?, ?, 1, ?, 0, 0)",
+                    ("firebaseLocalStorageDb", spec.full_origin, now_us),
+                )
+                conn.execute(
+                    "INSERT INTO object_store (id, auto_increment, name, key_path) VALUES (1, 0, 'firebaseLocalStorage', 'fbase_key')"
+                )
+                conn.executemany(
+                    "INSERT INTO object_data (object_store_id, key, index_data_values, file_ids, data) VALUES (?, ?, NULL, NULL, ?)",
+                    encoded_rows,
+                )
+                conn.commit()
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+                qc = conn.execute("PRAGMA quick_check").fetchone()
+                if not qc or str(qc[0]).lower() != "ok":
+                    raise MigrationError(f"写入后 Zen IndexedDB 自检失败 ({spec.dir_name})", "verify_failed")
+            finally:
+                conn.close()
+
+            for sidecar in ("-wal", "-shm"):
+                Path(str(sq_path) + sidecar).unlink(missing_ok=True)
+            if os.name != "nt" and sq_path.is_file():
+                sq_path.chmod(0o600)
+            wrote_any = True
+
+    if wrote_any and not dry_run:
+        _invalidate_zen_storage_sqlite_cache(zen_profile)
+
+
+def normalize_telegram_web_local_storage(
+    orig_url: str,
+    kv_items: Dict[str, str],
+    stats: Optional[ProfileImportStats] = None,
+) -> Dict[str, str]:
+    host = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
+    if host != "web.telegram.org":
+        return kv_items
+
+    out = dict(kv_items)
+    has_dc_keys = any(re.match(r"^dc[1-5]_auth_key$", k) for k in out)
+    has_account1 = "account1" in out
+
+    if has_account1 and (not has_dc_keys or "user_auth" not in out):
+        try:
+            acc = json.loads(out["account1"])
+            if isinstance(acc, dict):
+                dc_id = acc.get("dcId")
+                user_id = acc.get("userId")
+                if dc_id and user_id and "user_auth" not in out:
+                    out["user_auth"] = json.dumps({"dcID": int(dc_id), "id": user_id}, separators=(",", ":"))
+                if dc_id and "dc" not in out:
+                    out["dc"] = str(dc_id)
+                for idx in range(1, 6):
+                    ak = f"dc{idx}_auth_key"
+                    ss = f"dc{idx}_server_salt"
+                    if ak in acc and ak not in out and acc[ak]:
+                        out[ak] = json.dumps(acc[ak]) if not str(acc[ak]).startswith('"') else str(acc[ak])
+                    if ss in acc and ss not in out and acc[ss]:
+                        out[ss] = json.dumps(acc[ss]) if not str(acc[ss]).startswith('"') else str(acc[ss])
+                has_dc_keys = any(re.match(r"^dc[1-5]_auth_key$", k) for k in out)
+        except Exception:
+            pass
+
+    kz_raw = str(out.get("kz_version") or "").strip().strip('"').upper()
+    if kz_raw in ("Z", "A") and not has_dc_keys and not has_account1 and stats is not None:
+        msg = "检测到 Telegram Web (/a/) 可能开启了本地密码锁 (Passcode)，明文会话未保存在 Local Storage；请先在 Arc 关闭 Telegram 网页本地密码锁后再重新迁移。"
+        if msg not in stats.warnings:
+            stats.warnings.append(msg)
+    return out
+
+
+def purge_zen_waf_cookies(
+    zen_profile: ZenProfileInfo,
+    *,
+    target_cohorts: Optional[Set[Tuple[int, str]]] = None,
+    dry_run: bool = False,
+) -> int:
+    if not zen_profile.cookies_db_path.is_file():
+        return 0
+    if dry_run:
+        with SQLiteSnapshot(zen_profile.cookies_db_path) as snap_db:
+            conn = SQLiteSnapshot.connect_readonly(snap_db)
+            try:
+                rows = conn.execute("SELECT id, name, host, originAttributes FROM moz_cookies").fetchall()
+            finally:
+                conn.close()
+        cnt = 0
+        for _, nm, host, oa in rows:
+            if not is_transient_waf_cookie(str(nm or "")):
+                continue
+            if target_cohorts is not None:
+                bd = compute_base_domain(str(host or ""))
+                cid = _extract_user_context_id_from_oa(str(oa or ""))
+                if (cid, bd) not in target_cohorts:
+                    continue
+            cnt += 1
+        return cnt
+
+    conn = sqlite3.connect(str(zen_profile.cookies_db_path), timeout=15.0)
+    try:
+        rows = conn.execute("SELECT id, name, host, originAttributes FROM moz_cookies").fetchall()
+        del_ids: List[Tuple[int]] = []
+        for row_id, nm, host, oa in rows:
+            if not is_transient_waf_cookie(str(nm or "")):
+                continue
+            if target_cohorts is not None:
+                bd = compute_base_domain(str(host or ""))
+                cid = _extract_user_context_id_from_oa(str(oa or ""))
+                if (cid, bd) not in target_cohorts:
+                    continue
+            del_ids.append((int(row_id),))
+        if del_ids:
+            conn.executemany("DELETE FROM moz_cookies WHERE id = ?", del_ids)
+            conn.commit()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        return len(del_ids)
+    finally:
+        conn.close()
+
+
 def scan_site_catalog(
     arc_profiles: Sequence[ArcProfileInfo],
     zen_profile: Optional[ZenProfileInfo] = None,
@@ -1372,6 +2584,7 @@ def scan_site_catalog(
 
     zen_domain_stats: Dict[str, List[int]] = {}
     zen_ls_counts: Dict[str, int] = {}
+    zen_fb_idb_domains: Set[str] = set()
 
     if zen_profile is not None:
         if zen_profile.cookies_db_path.is_file():
@@ -1414,9 +2627,6 @@ def scan_site_catalog(
             for entry in zen_storage_def.iterdir():
                 if not entry.is_dir() or not (entry.name.startswith("http+++") or entry.name.startswith("https+++")):
                     continue
-                ls_db = entry / "ls" / "data.sqlite"
-                if not ls_db.is_file():
-                    continue
                 raw_part = entry.name.split("^", 1)[0]
                 parts = raw_part.split("+++", 1)
                 if len(parts) != 2:
@@ -1429,16 +2639,21 @@ def scan_site_catalog(
                 bd = compute_base_domain(host_clean)
                 if not bd:
                     continue
-                try:
-                    with SQLiteSnapshot(ls_db, prefix="arc2zen-zls-") as snap_zls:
-                        zconn = SQLiteSnapshot.connect_readonly(snap_zls)
-                        try:
-                            kcnt = int(zconn.execute("SELECT COUNT(*) FROM data").fetchone()[0] or 0)
-                            zen_ls_counts[bd] = zen_ls_counts.get(bd, 0) + kcnt
-                        finally:
-                            zconn.close()
-                except Exception:
-                    pass
+                fb_sq = entry / "idb" / gecko_idb_sqlite_filename("firebaseLocalStorageDb")
+                if fb_sq.is_file():
+                    zen_fb_idb_domains.add(bd)
+                ls_db = entry / "ls" / "data.sqlite"
+                if ls_db.is_file():
+                    try:
+                        with SQLiteSnapshot(ls_db, prefix="arc2zen-zls-") as snap_zls:
+                            zconn = SQLiteSnapshot.connect_readonly(snap_zls)
+                            try:
+                                kcnt = int(zconn.execute("SELECT COUNT(*) FROM data").fetchone()[0] or 0)
+                                zen_ls_counts[bd] = zen_ls_counts.get(bd, 0) + kcnt
+                            finally:
+                                zconn.close()
+                    except Exception:
+                        pass
 
     grouped: Dict[str, Dict[str, Any]] = {}
 
@@ -1460,6 +2675,8 @@ def scan_site_catalog(
                 "max_active_us": 0,
                 "max_update_us": 0,
                 "has_psidts": False,
+                "waf_count": 0,
+                "idb_auth_keys": set(),
             }
             grouped[bd] = b
         return b
@@ -1523,9 +2740,11 @@ def scan_site_catalog(
             name_str = str(name or "").strip()
             if name_str:
                 entry["names"].add(name_str)
+                if is_transient_waf_cookie(name_str):
+                    entry["waf_count"] += 1
                 if name_str in ("__Secure-1PSIDTS", "__Secure-3PSIDTS"):
                     entry["has_psidts"] = True
-                if is_likely_auth_cookie_name(name_str, int(is_httponly or 0), int(is_secure or 0)):
+                if not is_transient_waf_cookie(name_str) and is_likely_auth_cookie_name(name_str, int(is_httponly or 0), int(is_secure or 0)):
                     entry["auth_names"].add(name_str)
 
             c_us = chromium_utc_to_unix_us(int(creation_utc or 0)) if creation_utc else 0
@@ -1560,16 +2779,45 @@ def scan_site_catalog(
             if ots > entry["max_update_us"]:
                 entry["max_update_us"] = ots
 
+        fb_map, fb_ts_map = read_arc_profile_firebase_auth(ap.profile_dir)
+        for orig_url, fb_records in fb_map.items():
+            ohost = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
+            if not ohost:
+                continue
+            bd = compute_base_domain(ohost)
+            if not bd:
+                continue
+            entry = _ensure_bucket(bd)
+            entry["hosts"].add(ohost)
+            entry["profiles"].add(ap.dir_name)
+            for fk in fb_records:
+                if fk.startswith("firebase:authUser:"):
+                    short_fk = fk.split(":")[0] + ":" + fk.split(":")[1]
+                    entry["idb_auth_keys"].add(short_fk)
+            fts = fb_ts_map.get(orig_url, 0)
+            if fts > entry["max_active_us"]:
+                entry["max_active_us"] = fts
+            if fts > entry["max_update_us"]:
+                entry["max_update_us"] = fts
+
+    present_bds: Set[str] = {
+        bd
+        for bd, inf in grouped.items()
+        if (inf["persistent"] + inf["session"] + inf["ls_keys_total"] + len(inf["idb_auth_keys"])) > 0
+    }
+
     catalog: List[SiteCatalogEntry] = []
     for bd, info in grouped.items():
         live_cookies = info["persistent"] + info["session"]
         ls_total = info["ls_keys_total"]
-        if live_cookies == 0 and ls_total == 0:
+        idb_auth_sorted = sorted(info["idb_auth_keys"])
+        if live_cookies == 0 and ls_total == 0 and not idb_auth_sorted:
             continue
         z_stat = zen_domain_stats.get(bd)
         z_count = z_stat[0] if z_stat else 0
         z_max_ts = z_stat[1] if z_stat else 0
         z_ls_cnt = zen_ls_counts.get(bd, 0)
+        z_idb = bd in zen_fb_idb_domains
         arc_newer = (info["max_update_us"] > z_max_ts) if z_count > 0 else True
 
         auth_cookies_sorted = sorted(info["auth_names"])
@@ -1577,9 +2825,12 @@ def scan_site_catalog(
         other_names = sorted(info["names"] - info["auth_names"])
         ordered_names = (auth_cookies_sorted + other_names)[:40]
 
-        has_auth = bool(auth_cookies_sorted or ls_auth_sorted)
+        has_auth = bool(auth_cookies_sorted or ls_auth_sorted or idb_auth_sorted)
         is_tracker = (bd in PURE_TRACKER_BASE_DOMAINS) and not has_auth and ls_total == 0
         is_dbsc = (bd in ("google.com", "youtube.com") or bd.startswith("google.")) and bool(info["has_psidts"])
+        t1_all, t2_all = get_sso_companion_domains(bd)
+        t1_present = [d for d in t1_all if d in present_bds]
+        t2_present = [d for d in t2_all if d in present_bds]
 
         catalog.append(
             SiteCatalogEntry(
@@ -1602,6 +2853,11 @@ def scan_site_catalog(
                 ls_auth_keys=ls_auth_sorted[:20],
                 zen_ls_key_count=z_ls_cnt,
                 is_dbsc_risk=is_dbsc,
+                waf_cookie_count=info["waf_count"],
+                idb_auth_keys=idb_auth_sorted,
+                zen_idb_exists=z_idb,
+                sso_linked_domains=t1_present,
+                sso_optional_domains=t2_present,
             )
         )
 
@@ -2086,6 +3342,7 @@ def discover_arc_profiles(arc_root: Path) -> List[ArcProfileInfo]:
             pass
 
         ls_origins_preview, _ = read_arc_profile_local_storage(prof_dir)
+        fb_origins_preview, _ = read_arc_profile_firebase_auth(prof_dir)
         profiles.append(
             ArcProfileInfo(
                 dir_name=dir_name,
@@ -2098,6 +3355,7 @@ def discover_arc_profiles(arc_root: Path) -> List[ArcProfileInfo]:
                 encrypted_rows=encrypted_rows,
                 ls_origins_count=len(ls_origins_preview),
                 ls_keys_count=sum(len(kv) for kv in ls_origins_preview.values()),
+                firebase_idb_origins_count=len(fb_origins_preview),
             )
         )
 
@@ -2821,6 +4079,7 @@ def read_and_convert_arc_profile_cookies(
     include_session: bool = False,
     session_ttl_hours: float = 24.0,
     partitioned_mode: str = "convert",
+    strip_waf_cookies: bool = True,
 ) -> Tuple[List[ConvertedCookie], ProfileImportStats]:
     stats = ProfileImportStats(
         arc_profile=arc_prof.dir_name,
@@ -2899,6 +4158,10 @@ def read_and_convert_arc_profile_cookies(
             continue
         if not domain_matches_filter(host_str, domain_filters, exclude_domain_filters):
             stats.skipped_domain_filter += 1
+            continue
+
+        if strip_waf_cookies and is_transient_waf_cookie(name_str):
+            stats.skipped_waf += 1
             continue
 
         is_session = (int(has_expires if has_expires is not None else 1) == 0) or (int(expires_utc or 0) <= 0)
@@ -3327,6 +4590,8 @@ def run_cookie_migration(
     include_cookies: bool = True,
     include_session: bool = False,
     include_local_storage: bool = True,
+    strip_waf_cookies: bool = True,
+    auto_link_sso: bool = True,
     session_ttl_hours: float = 24.0,
     partitioned_mode: str = "convert",
     dry_run: bool = False,
@@ -3344,11 +4609,20 @@ def run_cookie_migration(
     zen_profiles = discover_zen_profiles(zen_path)
     zen_prof = select_zen_profile(zen_profiles, zen_profile_selector)
 
+    if auto_link_sso and domain_filters:
+        domain_filters = expand_domain_filters_with_sso(domain_filters)
+
     allowed_bds: Optional[Set[str]] = None
     if selected_base_domains is not None:
         allowed_bds = {strip_brackets_and_dots(d) for d in selected_base_domains if strip_brackets_and_dots(d)}
         if not allowed_bds:
             raise MigrationError("未勾选任何要导入的站点（请至少勾选 1 个站点）。", "empty_site_selection")
+        if auto_link_sso:
+            sso_extra: Set[str] = set()
+            for bd_item in list(allowed_bds):
+                t1_peers, _ = get_sso_companion_domains(bd_item)
+                sso_extra.update(t1_peers)
+            allowed_bds.update(sso_extra)
 
     if only_auth_sites or skip_tracker_domains:
         catalog = scan_site_catalog(arc_profiles, zen_prof)
@@ -3383,7 +4657,9 @@ def run_cookie_migration(
 
     batches: List[Tuple[List[ConvertedCookie], ProfileImportStats]] = []
     ls_batches: List[Tuple[List[Tuple[GeckoOriginSpec, Dict[str, str], int]], ProfileImportStats]] = []
+    fb_batches: List[Tuple[List[Tuple[GeckoOriginSpec, Dict[str, Dict[str, Any]], int]], ProfileImportStats]] = []
     touched_ls_dirs: List[str] = []
+    waf_target_cohorts: Set[Tuple[int, str]] = set()
 
     if not include_cookies and not include_local_storage:
         raise MigrationError("不能同时关闭 Cookie 与 Local Storage 迁移。", "bad_args")
@@ -3403,7 +4679,10 @@ def run_cookie_migration(
                     include_session=include_session,
                     session_ttl_hours=session_ttl_hours,
                     partitioned_mode=partitioned_mode,
+                    strip_waf_cookies=strip_waf_cookies,
                 )
+                for c in cookies:
+                    waf_target_cohorts.add((m.user_context_id, c.base_domain))
             else:
                 cookies = []
                 st = ProfileImportStats(
@@ -3412,6 +4691,9 @@ def run_cookie_migration(
                     user_context_id=m.user_context_id,
                     container_name=m.container_name,
                 )
+            if allowed_bds is not None:
+                for bd_item in allowed_bds:
+                    waf_target_cohorts.add((m.user_context_id, bd_item))
             batches.append((cookies, st))
 
             if include_local_storage:
@@ -3429,9 +4711,32 @@ def run_cookie_migration(
                     spec = build_gecko_origin_spec(orig_url, m.user_context_id)
                     if spec is None:
                         continue
-                    prof_ls_entries.append((spec, kv, int(ls_ts_map.get(orig_url, 0))))
+                    norm_kv = normalize_telegram_web_local_storage(orig_url, kv, st)
+                    prof_ls_entries.append((spec, norm_kv, int(ls_ts_map.get(orig_url, 0))))
                     touched_ls_dirs.append(spec.dir_name)
+                    if bd:
+                        waf_target_cohorts.add((m.user_context_id, bd))
                 ls_batches.append((prof_ls_entries, st))
+
+                fb_map, fb_ts_map = read_arc_profile_firebase_auth(arc_prof.profile_dir, use_cache=False)
+                prof_fb_entries: List[Tuple[GeckoOriginSpec, Dict[str, Dict[str, Any]], int]] = []
+                for orig_url, fb_records in sorted(fb_map.items()):
+                    ohost = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
+                    if not ohost:
+                        continue
+                    bd = compute_base_domain(ohost)
+                    if allowed_bds is not None and bd not in allowed_bds:
+                        continue
+                    if not domain_matches_filter(ohost, domain_filters, exclude_domain_filters):
+                        continue
+                    spec = build_gecko_origin_spec(orig_url, m.user_context_id)
+                    if spec is None:
+                        continue
+                    prof_fb_entries.append((spec, fb_records, int(fb_ts_map.get(orig_url, 0))))
+                    touched_ls_dirs.append(spec.dir_name)
+                    if bd:
+                        waf_target_cohorts.add((m.user_context_id, bd))
+                fb_batches.append((prof_fb_entries, st))
 
     backup_dir: Optional[Path] = None
     created_containers: List[ZenContainerInfo] = []
@@ -3443,10 +4748,31 @@ def run_cookie_migration(
         schema_ver, verified_total = apply_cookies_to_zen(zen_prof, batches, conflict_policy=conflict_policy, dry_run=dry_run)
     else:
         schema_ver, verified_total = zen_prof.schema_version, None
+
+    if strip_waf_cookies and batches:
+        cohorts_filter = waf_target_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
+        purged_waf_cnt = purge_zen_waf_cookies(zen_prof, target_cohorts=cohorts_filter, dry_run=dry_run)
+        if purged_waf_cnt > 0:
+            batches[0][1].purged_waf += purged_waf_cnt
+            if not dry_run and zen_prof.cookies_db_path.is_file():
+                c_chk = sqlite3.connect(str(zen_prof.cookies_db_path), timeout=10.0)
+                try:
+                    verified_total = int(c_chk.execute("SELECT COUNT(*) FROM moz_cookies").fetchone()[0])
+                finally:
+                    c_chk.close()
+
     if include_local_storage and ls_batches:
         apply_local_storage_to_zen(
             zen_prof,
             ls_batches,
+            conflict_policy=conflict_policy,
+            now_us=now_us,
+            dry_run=dry_run,
+        )
+    if include_local_storage and fb_batches:
+        apply_firebase_idb_to_zen(
+            zen_prof,
+            fb_batches,
             conflict_policy=conflict_policy,
             now_us=now_us,
             dry_run=dry_run,
@@ -3558,6 +4884,16 @@ def print_import_report(report: ImportRunReport) -> None:
         print(
             f"      Local Storage : 写入源 {st.ls_origins_written} 个 | 新增键 {st.ls_keys_added} | 覆盖键 {st.ls_keys_updated} | 跳过键 {st.ls_keys_skipped}"
         )
+        if st.idb_origins_written or st.telegram_idb_cleaned:
+            print(
+                f"      IndexedDB 适配: Firebase 鉴权写入 {st.idb_origins_written} 源 ({st.idb_records_written} 项) | Telegram 旧缓存清理 {st.telegram_idb_cleaned} 处"
+            )
+        if st.skipped_waf or st.purged_waf:
+            print(
+                f"      WAF 指纹剥离  : 跳过源端瞬态盾 {st.skipped_waf} 条 | 清理 Zen 残留盾 {st.purged_waf} 条"
+            )
+        for w_msg in st.warnings:
+            print(f"      [提示]        : {w_msg}")
         if st.domain_counts:
             top_domains = sorted(st.domain_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
             top_str = ", ".join(f"{d} ({cnt})" for d, cnt in top_domains)
@@ -3914,9 +5250,9 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
     <div class="topbar-inner">
       <div class="brand-group">
         <span class="brand-title mono">arc2zen</span>
-        <span class="version-tag mono">v1.3.0</span>
+        <span class="version-tag mono">v__TOOL_VERSION__</span>
         <span class="v-sep" aria-hidden="true"></span>
-        <span class="brand-caption">可视化站点筛选 · Cookie 与 Local Storage 跨内核迁移工作台</span>
+        <span class="brand-caption">可视化站点筛选 · Cookie、Local Storage 与 Firebase IDB 跨内核迁移工作台</span>
       </div>
       <div class="topbar-controls">
         <label class="field-inline" for="zenProfile">
@@ -3985,7 +5321,15 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
           </label>
           <label class="check-label">
             <input type="checkbox" id="includeLocalStorage" checked>
-            <span>同步 Local Storage (Telegram / Discord / SPA 必需)</span>
+            <span>同步 Local Storage &amp; Firebase IDB</span>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="stripWafCookies" checked>
+            <span>剥离 WAF 指纹 (cf_clearance 等防 403)</span>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="autoLinkSso" checked>
+            <span>SSO 关联认证域联动</span>
           </label>
           <label class="check-label">
             <input type="checkbox" id="includeSession" checked>
@@ -4172,7 +5516,8 @@ function usableCountsForSite(s) {
   const incLS = document.getElementById("includeLocalStorage").checked;
   const cookies = (s.persistent_count || 0) + (incSess ? (s.session_count || 0) : 0);
   const ls = incLS ? (s.ls_key_count || 0) : 0;
-  return { cookies: cookies, ls: ls, total: cookies + ls };
+  const idb = incLS ? ((s.idb_auth_keys || []).length) : 0;
+  return { cookies: cookies, ls: ls, idb: idb, total: cookies + ls + idb };
 }
 
 async function refreshAll(selectedZenPath) {
@@ -4277,13 +5622,13 @@ function renderSitesTable() {
   document.getElementById("cnt-all").textContent = String(basePool.length);
   document.getElementById("cnt-auth").textContent = String(basePool.filter(function(s) { return s.has_auth_signal; }).length);
   document.getElementById("cnt-ls").textContent = String(basePool.filter(function(s) { return (s.ls_key_count || 0) > 0; }).length);
-  document.getElementById("cnt-missing").textContent = String(basePool.filter(function(s) { return (s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0; }).length);
+  document.getElementById("cnt-missing").textContent = String(basePool.filter(function(s) { return (s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0 && !s.zen_idb_exists; }).length);
   document.getElementById("cnt-selected").textContent = String(basePool.filter(function(s) { return selectedDomains.has(s.base_domain); }).length);
 
   const filtered = basePool.filter(function(s) {
     if (activeTab === "auth" && !s.has_auth_signal) return false;
     if (activeTab === "ls" && !(s.ls_key_count > 0)) return false;
-    if (activeTab === "missing" && !((s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0)) return false;
+    if (activeTab === "missing" && !((s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0 && !s.zen_idb_exists)) return false;
     if (activeTab === "selected" && !selectedDomains.has(s.base_domain)) return false;
     if (q) {
       const hitDom = s.base_domain.toLowerCase().includes(q);
@@ -4329,11 +5674,16 @@ function renderSitesTable() {
     const isExp = expandedDomains.has(s.base_domain);
     const hasCkAuth = (s.auth_cookie_names || []).length > 0;
     const hasLsAuth = (s.ls_auth_keys || []).length > 0;
+    const hasIdbAuth = (s.idb_auth_keys || []).length > 0;
 
     let sigHtml = "";
     if (s.has_auth_signal) {
-      const modeLabel = (hasCkAuth && hasLsAuth) ? "Cookie + LS 凭证" : (hasLsAuth ? "LS 令牌" : "Cookie 凭证");
-      const sampleKeys = [].concat(s.ls_auth_keys || [], s.auth_cookie_names || []).slice(0, 2).join(", ");
+      let modeLabel = "Cookie 凭证";
+      if (hasIdbAuth && (hasCkAuth || hasLsAuth)) modeLabel = "复合 + Firebase IDB";
+      else if (hasIdbAuth) modeLabel = "Firebase IDB 凭证";
+      else if (hasCkAuth && hasLsAuth) modeLabel = "Cookie + LS 凭证";
+      else if (hasLsAuth) modeLabel = "LS 令牌";
+      const sampleKeys = [].concat(s.idb_auth_keys || [], s.ls_auth_keys || [], s.auth_cookie_names || []).slice(0, 2).join(", ");
       sigHtml = '<span class="micro-tag is-auth"><span class="status-dot is-ok"></span>' + modeLabel + '</span>' +
                 (sampleKeys ? '<span class="signal-keys mono">' + esc(sampleKeys) + '</span>' : '');
     } else if (s.is_tracker_domain) {
@@ -4346,18 +5696,26 @@ function renderSitesTable() {
     if (s.session_count > 0) {
       ckCell += '<span class="mono cell-sub">' + (incSess ? ("+" + s.session_count + " 会话") : ("(" + s.session_count + " 略)")) + '</span>';
     }
+    if ((s.waf_cookie_count || 0) > 0 && document.getElementById("stripWafCookies").checked) {
+      ckCell += '<span class="mono cell-sub">(-' + s.waf_cookie_count + ' WAF)</span>';
+    }
 
     let lsCell = '<span class="mono cell-sub">—</span>';
-    if ((s.ls_key_count || 0) > 0) {
-      lsCell = incLS
-        ? ('<span class="mono cell-primary">' + s.ls_key_count + '</span><span class="cell-sub">键</span>')
-        : ('<span class="mono cell-sub">' + s.ls_key_count + ' 略</span>');
+    if ((s.ls_key_count || 0) > 0 || hasIdbAuth) {
+      const parts = [];
+      if ((s.ls_key_count || 0) > 0) {
+        parts.push(incLS ? ('<span class="mono cell-primary">' + s.ls_key_count + '</span><span class="cell-sub">键</span>') : ('<span class="mono cell-sub">' + s.ls_key_count + ' 略</span>'));
+      }
+      if (hasIdbAuth) {
+        parts.push(incLS ? '<span class="micro-tag">IDB</span>' : '<span class="cell-sub">IDB 略</span>');
+      }
+      lsCell = parts.join(" ");
     }
 
     let zenBadge = "";
     const zCk = s.zen_existing_count || 0;
     const zLs = s.zen_ls_key_count || 0;
-    if (zCk === 0 && zLs === 0) {
+    if (zCk === 0 && zLs === 0 && !s.zen_idb_exists) {
       zenBadge = '<span class="micro-tag">未收录</span>';
     } else if (s.arc_has_newer) {
       zenBadge = '<span class="micro-tag"><span class="status-dot is-warn"></span>Arc 较新</span>';
@@ -4373,6 +5731,7 @@ function renderSitesTable() {
             '<svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></svg>' +
           '</button>' +
           '<span class="domain-name mono">' + esc(s.base_domain) + '</span>' +
+          ((s.sso_linked_domains || []).length ? ('<span class="micro-tag is-muted mono" title="SSO 关联主域">SSO: ' + esc(s.sso_linked_domains.join(", ")) + '</span>') : '') +
         '</div></td>' +
         '<td class="col-signal">' + sigHtml + '</td>' +
         '<td class="col-cookies">' + ckCell + '</td>' +
@@ -4411,17 +5770,27 @@ function renderSitesTable() {
   updateSummaryBar();
 }
 
+function toggleDomainWithSso(bd, nextChecked) {
+  if (nextChecked) selectedDomains.add(bd); else selectedDomains.delete(bd);
+  if (document.getElementById("autoLinkSso").checked) {
+    const entry = allSites.find(function(x) { return x.base_domain === bd; });
+    if (entry && (entry.sso_linked_domains || []).length) {
+      entry.sso_linked_domains.forEach(function(peer) {
+        if (nextChecked) selectedDomains.add(peer); else selectedDomains.delete(peer);
+      });
+    }
+  }
+}
+
 function applyRangeSelection(idx, nextChecked, shiftKey) {
   if (shiftKey && lastClickedIdx >= 0 && lastClickedIdx < visibleList.length) {
     const lo = Math.min(lastClickedIdx, idx);
     const hi = Math.max(lastClickedIdx, idx);
     for (let i = lo; i <= hi; i++) {
-      const bd = visibleList[i].base_domain;
-      if (nextChecked) selectedDomains.add(bd); else selectedDomains.delete(bd);
+      toggleDomainWithSso(visibleList[i].base_domain, nextChecked);
     }
   } else if (idx >= 0 && idx < visibleList.length) {
-    const bd = visibleList[idx].base_domain;
-    if (nextChecked) selectedDomains.add(bd); else selectedDomains.delete(bd);
+    toggleDomainWithSso(visibleList[idx].base_domain, nextChecked);
   }
   lastClickedIdx = idx;
   renderSitesTable();
@@ -4475,6 +5844,8 @@ async function executeMigration(dryRun) {
       conflict_policy: document.getElementById("conflictPolicy").value,
       include_session: document.getElementById("includeSession").checked,
       include_local_storage: document.getElementById("includeLocalStorage").checked,
+      strip_waf_cookies: document.getElementById("stripWafCookies").checked,
+      auto_link_sso: document.getElementById("autoLinkSso").checked,
       quit_zen: document.getElementById("autoQuitZen").checked,
       partitioned_mode: document.getElementById("convertPartitioned").checked ? "convert" : "skip"
     });
@@ -4536,7 +5907,8 @@ function renderReportPanel(rep, siteCount) {
       '<div class="metric-box"><div class="metric-label">Cookie 新增 / 覆盖</div><div class="metric-val mono">+' + (t.added || 0) + ' / ~' + (t.updated || 0) + '</div></div>' +
       '<div class="metric-box"><div class="metric-label">清理冲突旧残余 Cookie</div><div class="metric-val mono">' + (t.purged_stale || 0) + '</div></div>' +
       '<div class="metric-box"><div class="metric-label">Local Storage 写入源</div><div class="metric-val mono">' + (t.ls_origins_written || 0) + ' 个源</div></div>' +
-      '<div class="metric-box"><div class="metric-label">Local Storage 新增 / 覆盖键</div><div class="metric-val mono">+' + (t.ls_keys_added || 0) + ' / ~' + (t.ls_keys_updated || 0) + '</div></div>' +
+      '<div class="metric-box"><div class="metric-label">WAF 脏指纹跳过 / 清理</div><div class="metric-val mono">' + (t.skipped_waf || 0) + ' / ' + (t.purged_waf || 0) + '</div></div>' +
+      '<div class="metric-box"><div class="metric-label">Firebase IDB 鉴权写入</div><div class="metric-val mono">' + (t.idb_origins_written || 0) + ' 源 (' + (t.idb_records_written || 0) + ' 项)</div></div>' +
       '<div class="metric-box"><div class="metric-label">Zen 库当前有效 Cookie</div><div class="metric-val mono">' + (rep.verified_target_total != null ? rep.verified_target_total : "预演未落盘") + '</div></div>' +
     '</div>' +
     (rep.backup_dir ? ('<div class="cell-sub mono" style="margin-left:0;">备份位置: ' + esc(rep.backup_dir) + '</div>') : '');
@@ -4564,7 +5936,7 @@ document.getElementById("closeReportBtn").addEventListener("click", function() {
   document.getElementById("reportPanel").hidden = true;
 });
 
-["includeLocalStorage", "includeSession", "hideTrackers"].forEach(function(id) {
+["includeLocalStorage", "includeSession", "stripWafCookies", "hideTrackers"].forEach(function(id) {
   document.getElementById(id).addEventListener("change", renderSitesTable);
 });
 document.getElementById("siteSearch").addEventListener("input", renderSitesTable);
@@ -4666,7 +6038,7 @@ def create_gui_http_server(
     port: int = 0,
 ) -> Tuple[http.server.ThreadingHTTPServer, str]:
     csrf_token = secrets.token_urlsafe(24)
-    rendered_html = GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps(csrf_token))
+    rendered_html = GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps(csrf_token)).replace("__TOOL_VERSION__", TOOL_VERSION)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -4756,6 +6128,8 @@ def create_gui_http_server(
                     sel_bds = req.get("selected_base_domains")
                     inc_ck = req.get("include_cookies")
                     inc_ls = req.get("include_local_storage")
+                    st_waf = req.get("strip_waf_cookies")
+                    lnk_sso = req.get("auto_link_sso")
                     rep = run_cookie_migration(
                         arc_path=arc_path,
                         zen_path=zen_path,
@@ -4767,6 +6141,8 @@ def create_gui_http_server(
                         include_cookies=True if inc_ck is None else bool(inc_ck),
                         include_session=bool(req.get("include_session")),
                         include_local_storage=True if inc_ls is None else bool(inc_ls),
+                        strip_waf_cookies=True if st_waf is None else bool(st_waf),
+                        auto_link_sso=True if lnk_sso is None else bool(lnk_sso),
                         partitioned_mode=req.get("partitioned_mode") or "convert",
                         dry_run=bool(req.get("dry_run")),
                         quit_zen=bool(req.get("quit_zen")),
@@ -4870,8 +6246,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--single-container", type=int, help="将所有选中的 Arc Profile 统一导入同一个 Zen userContextId")
     p_imp.add_argument("--no-auto-containers", action="store_true", help="禁止为额外的 Arc Profile 自动创建新的 Zen 容器")
     p_imp.add_argument("--include-session", action="store_true", help="同时迁移无固定过期时间的会话级 Cookie")
-    p_imp.add_argument("--no-cookies", action="store_true", help="跳过 Cookie 解密与迁移（仅迁移 Local Storage，无需触发钥匙串弹窗）")
-    p_imp.add_argument("--no-local-storage", action="store_true", help="跳过 Local Storage 迁移（仅迁移 HTTP Cookie）")
+    p_imp.add_argument("--no-cookies", action="store_true", help="跳过 Cookie 解密与迁移（仅迁移 Local Storage & Firebase IDB 并清理 Zen WAF 脏指纹）")
+    p_imp.add_argument("--no-local-storage", action="store_true", help="跳过 Local Storage 与 Firebase IndexedDB 迁移（仅迁移 HTTP Cookie）")
+    p_imp.add_argument("--keep-waf-cookies", action="store_true", help="保留 cf_clearance / __cf_bm 等绑定浏览器指纹的瞬态 WAF Cookie（默认自动剥离防 403）")
+    p_imp.add_argument("--no-sso-link", action="store_true", help="按 --domain 过滤时禁止自动联动 SSO 关联认证主域（如 chatgpt.com <-> openai.com）")
     p_imp.add_argument("--session-ttl-hours", type=float, default=24.0, help="会话 Cookie 的缓冲有效期小时数")
     p_imp.add_argument("--partitioned", choices=("convert", "skip"), default="convert", help="CHIPS 分区 Cookie 处理方式")
     p_imp.add_argument("--json", action="store_true", help="以 JSON 输出导入统计报告（不含任何敏感值）")
@@ -5025,6 +6403,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 include_cookies=not args.no_cookies,
                 include_session=args.include_session,
                 include_local_storage=not args.no_local_storage,
+                strip_waf_cookies=not args.keep_waf_cookies,
+                auto_link_sso=not args.no_sso_link,
                 session_ttl_hours=args.session_ttl_hours,
                 partitioned_mode=args.partitioned,
                 dry_run=args.dry_run,
