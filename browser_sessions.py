@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-browser_sessions.py — Universal Chromium & Firefox/Gecko Session Migrator & Archive Tool (v0.1.2)
+browser_sessions.py — Universal Chromium & Firefox/Gecko Session Migrator & Archive Tool (v0.1.3)
 Supports Google Chrome, Arc, Brave, Microsoft Edge, Helium, Dia, Vivaldi & Chromium
   -> Mozilla Firefox, Zen Browser, Floorp, LibreWolf & Waterfox.
 Modeled after Ardia Browser's open-source Rust migration pipeline (ardia-browser/ardia).
@@ -79,7 +79,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.1.2"
+TOOL_VERSION = "0.1.3"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -3099,7 +3099,7 @@ GECKO_BROWSER_SPECS: Tuple[GeckoBrowserSpec, ...] = (
     GeckoBrowserSpec(
         browser_id="zen",
         display_name="Zen Browser",
-        darwin_rels=("Library/Application Support/zen",),
+        darwin_rels=("Library/Application Support/zen", "Library/Application Support/app.zen-browser.zen"),
         win_rels=("zen",),
         linux_rels=(".zen", ".config/zen", ".var/app/app.zen_browser.zen/.zen", ".var/app/app.zen_browser.zen/config/zen"),
         macos_app_suffixes=("/Zen.app/Contents/MacOS/zen", "/Zen Browser.app/Contents/MacOS/zen"),
@@ -3477,7 +3477,12 @@ def resolve_source_browser(explicit_source: Any = None) -> Tuple[ChromiumBrowser
 
     installed = discover_installed_chromium_browsers()
     if installed:
-        spec, root = installed[0]
+        ranked = sorted(
+            installed,
+            key=lambda item: _score_browser_endpoint("chromium", item[0].browser_id, item[1]),
+            reverse=True,
+        )
+        spec, root = ranked[0]
         return spec, root.resolve()
     checked = ", ".join(str(c) for c in default_arc_roots()[:6])
     raise MigrationError(f"未检测到本地 Chromium 系浏览器数据目录（已检查: {checked} 等）。可通过 --source 指定。", "arc_not_found")
@@ -3700,15 +3705,29 @@ def infer_gecko_browser_spec(target_path: Optional[Path]) -> GeckoBrowserSpec:
 def discover_installed_gecko_browsers() -> List[Tuple[GeckoBrowserSpec, Path, List["ZenProfileInfo"]]]:
     found: List[Tuple[GeckoBrowserSpec, Path, List[ZenProfileInfo]]] = []
     for spec in GECKO_BROWSER_SPECS:
+        candidates_for_spec: List[Tuple[Tuple[int, float], Path, List[ZenProfileInfo]]] = []
         for root in _gecko_candidate_roots_for_spec(spec):
             try:
                 if root.is_dir():
                     profs = _parse_zen_root(root)
                     if profs:
-                        found.append((spec, root.resolve(), profs))
-                        break
+                        has_live_lock = int(any((p.path / "lock").is_symlink() or (p.path / ".parentlock").exists() for p in profs))
+                        best_mtime = 0.0
+                        for p in profs:
+                            for fname in ("cookies.sqlite", "cookies.sqlite-wal", "prefs.js", "zen-sessions.jsonlz4"):
+                                try:
+                                    st = (p.path / fname).stat()
+                                    if st.st_mtime > best_mtime:
+                                        best_mtime = st.st_mtime
+                                except OSError:
+                                    continue
+                        candidates_for_spec.append(((has_live_lock, best_mtime), root.resolve(), profs))
             except (OSError, MigrationError):
                 continue
+        if candidates_for_spec:
+            candidates_for_spec.sort(key=lambda item: item[0], reverse=True)
+            _, best_root, best_profs = candidates_for_spec[0]
+            found.append((spec, best_root, best_profs))
     return found
 
 
@@ -3875,7 +3894,12 @@ def resolve_target_browser_profiles(explicit_target: Any = None) -> Tuple[GeckoB
 
     installed = discover_installed_gecko_browsers()
     if installed:
-        spec, _, profs = installed[0]
+        ranked = sorted(
+            installed,
+            key=lambda item: _score_browser_endpoint("gecko", item[0].browser_id, item[1]),
+            reverse=True,
+        )
+        spec, _, profs = ranked[0]
         return spec, profs
 
     checked = ", ".join(str(r) for r in default_zen_roots()[:6])
@@ -3897,39 +3921,46 @@ def _parse_zen_root(zen_root: Path) -> List[ZenProfileInfo]:
 
     if installs_ini.is_file():
         icp = configparser.RawConfigParser()
-        icp.read(installs_ini, encoding="utf-8")
-        for sec in icp.sections():
-            if icp.has_option(sec, "Default"):
-                rel = icp.get(sec, "Default").strip()
-                if rel:
-                    p = (zen_root / rel).resolve()
-                    if p not in install_defaults:
-                        install_defaults.append(p)
+        try:
+            icp.read(installs_ini, encoding="utf-8")
+            for sec in icp.sections():
+                if icp.has_option(sec, "Default"):
+                    rel = icp.get(sec, "Default").strip().replace("\\", "/")
+                    if rel:
+                        p = (zen_root / rel).resolve()
+                        if p not in install_defaults:
+                            install_defaults.append(p)
+        except (configparser.Error, UnicodeDecodeError, OSError):
+            pass
 
     if ini_path.is_file():
         cp = configparser.RawConfigParser()
-        cp.read(ini_path, encoding="utf-8")
-        for sec in cp.sections():
-            if sec.startswith("Install") and cp.has_option(sec, "Default"):
-                rel = cp.get(sec, "Default").strip()
-                if rel:
-                    p = (zen_root / rel).resolve()
-                    if p not in install_defaults:
-                        install_defaults.append(p)
+        try:
+            cp.read(ini_path, encoding="utf-8")
+            for sec in cp.sections():
+                if sec.startswith("Install") and cp.has_option(sec, "Default"):
+                    rel = cp.get(sec, "Default").strip().replace("\\", "/")
+                    if rel:
+                        p = (zen_root / rel).resolve()
+                        if p not in install_defaults:
+                            install_defaults.append(p)
 
-        for sec in cp.sections():
-            if not sec.startswith("Profile") or not cp.has_option(sec, "Path"):
-                continue
-            raw_path = cp.get(sec, "Path").strip()
-            is_rel = cp.get(sec, "IsRelative", fallback="1").strip() == "1"
-            prof_path = (zen_root / raw_path).resolve() if is_rel else Path(raw_path).expanduser().resolve()
-            if not prof_path.is_dir():
-                continue
-            name = cp.get(sec, "Name", fallback=prof_path.name).strip()
-            is_def = (prof_path in install_defaults) or (
-                not install_defaults and cp.get(sec, "Default", fallback="0").strip() == "1"
-            )
-            profiles.append(_build_zen_profile_info(name, prof_path, is_def))
+            for sec in cp.sections():
+                if not sec.startswith("Profile") or not cp.has_option(sec, "Path"):
+                    continue
+                raw_path = cp.get(sec, "Path").strip()
+                is_rel = cp.get(sec, "IsRelative", fallback="1").strip() == "1"
+                norm_rel = raw_path.replace("\\", "/") if is_rel else raw_path
+                prof_path = (zen_root / norm_rel).resolve() if is_rel else Path(raw_path).expanduser().resolve()
+                if not prof_path.is_dir():
+                    continue
+                name = cp.get(sec, "Name", fallback=prof_path.name).strip()
+                is_def = (prof_path in install_defaults) or (
+                    not install_defaults and cp.get(sec, "Default", fallback="0").strip() == "1"
+                )
+                profiles.append(_build_zen_profile_info(name, prof_path, is_def))
+        except (configparser.Error, UnicodeDecodeError, OSError):
+            pass
 
     if not profiles:
         profiles_dir = zen_root / "Profiles"
@@ -5091,6 +5122,7 @@ def _run_chromium_to_gecko_migration(
     relaunch_target: bool = True,
     open_target_after: bool = False,
     target_launch_hint: Optional[str] = None,
+    target_reopen_url: Optional[str] = None,
     explicit_passphrase: Optional[str] = None,
 ) -> ImportRunReport:
     source_spec, arc_root = resolve_source_browser(arc_path)
@@ -5295,7 +5327,7 @@ def _run_chromium_to_gecko_migration(
         write_ok = not dry_run
     finally:
         if not dry_run and ((was_running and relaunch_target) or (write_ok and open_target_after)):
-            did_relaunch = relaunch_gecko_browser(target_spec, zen_prof.path, launch_hint=captured_hint)
+            did_relaunch = relaunch_gecko_browser(target_spec, zen_prof.path, launch_hint=captured_hint, reopen_url=target_reopen_url)
 
     return ImportRunReport(
         dry_run=dry_run,
@@ -6295,13 +6327,17 @@ def launch_browser_target(
     launch_path: Optional[Path],
     running_check: Optional[Callable[[], bool]] = None,
     wait_timeout_sec: float = 2.5,
+    reopen_url: Optional[str] = None,
 ) -> bool:
     if launch_path is None:
         return False
     try:
         if sys.platform == "darwin" and launch_path.is_dir() and launch_path.name.lower().endswith(".app"):
+            cmd = ["/usr/bin/open", "-a", str(launch_path)]
+            if reopen_url:
+                cmd.append(reopen_url)
             res = subprocess.run(
-                ["/usr/bin/open", "-a", str(launch_path)],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=8,
@@ -6322,7 +6358,10 @@ def launch_browser_target(
                 )
             else:
                 popen_kw["start_new_session"] = True
-            proc = subprocess.Popen([str(launch_path)], **popen_kw)
+            argv_cmd = [str(launch_path)]
+            if reopen_url:
+                argv_cmd.append(reopen_url)
+            proc = subprocess.Popen(argv_cmd, **popen_kw)
             threading.Thread(target=proc.wait, daemon=True).start()
     except Exception:
         return False
@@ -6344,6 +6383,7 @@ def relaunch_gecko_browser(
     zen_profile_path: Optional[Path] = None,
     launch_hint: Optional[str] = None,
     allow_custom_path_fallback: bool = False,
+    reopen_url: Optional[str] = None,
 ) -> bool:
     _cleanup_dead_gecko_locks(zen_profile_path)
     target_app = resolve_browser_launch_target(
@@ -6356,6 +6396,7 @@ def relaunch_gecko_browser(
     return launch_browser_target(
         target_app,
         running_check=(lambda: is_zen_running(zen_profile_path)) if zen_profile_path is not None else None,
+        reopen_url=reopen_url,
     )
 
 
@@ -6364,6 +6405,7 @@ def relaunch_chromium_browser(
     root_or_profile_path: Optional[Path] = None,
     launch_hint: Optional[str] = None,
     allow_custom_path_fallback: bool = False,
+    reopen_url: Optional[str] = None,
 ) -> bool:
     _cleanup_dead_chromium_locks(root_or_profile_path)
     target_app = resolve_browser_launch_target(
@@ -6376,6 +6418,7 @@ def relaunch_chromium_browser(
     return launch_browser_target(
         target_app,
         running_check=(lambda: is_chromium_running(root_or_profile_path, spec)) if root_or_profile_path is not None else None,
+        reopen_url=reopen_url,
     )
 
 
@@ -7427,13 +7470,344 @@ def _detect_custom_path_engine(p: Path) -> str:
     return "chromium"
 
 
+def _identify_browser_id_from_exec_or_app(exec_or_app_path: str) -> Optional[str]:
+    if not exec_or_app_path:
+        return None
+    norm = exec_or_app_path.strip().replace("\\", "/")
+    app_segs = [seg.lower() for seg in norm.split("/") if seg.lower().endswith(".app")]
+    if app_segs:
+        outer_app = app_segs[0]
+        app_map = {
+            "helium.app": "helium",
+            "ego lite.app": "ego-lite",
+            "ego-lite.app": "ego-lite",
+            "ego.app": "ego",
+            "arc.app": "arc",
+            "google chrome.app": "chrome",
+            "google chrome canary.app": "chrome-canary",
+            "google chrome beta.app": "chrome-beta",
+            "dia.app": "dia",
+            "comet.app": "comet",
+            "tabbit.app": "tabbit",
+            "tabbit browser.app": "tabbit",
+            "brave browser.app": "brave",
+            "microsoft edge.app": "edge",
+            "vivaldi.app": "vivaldi",
+            "opera.app": "opera",
+            "chromium.app": "chromium",
+            "zen.app": "zen",
+            "zen browser.app": "zen",
+            "firefox.app": "firefox",
+            "firefox nightly.app": "firefox",
+            "firefox developer edition.app": "firefox",
+            "firefox beta.app": "firefox",
+            "floorp.app": "floorp",
+            "librewolf.app": "librewolf",
+            "waterfox.app": "waterfox",
+        }
+        if outer_app in app_map:
+            return app_map[outer_app]
+
+    base = norm.rsplit("/", 1)[-1].lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    exe_map = {
+        "helium": "helium",
+        "helium-browser": "helium",
+        "ego lite": "ego-lite",
+        "ego-lite": "ego-lite",
+        "egolite": "ego-lite",
+        "ego": "ego",
+        "arc": "arc",
+        "google-chrome": "chrome",
+        "google-chrome-stable": "chrome",
+        "chrome": "chrome",
+        "google-chrome-canary": "chrome-canary",
+        "google-chrome-unstable": "chrome-canary",
+        "google-chrome-beta": "chrome-beta",
+        "dia": "dia",
+        "comet": "comet",
+        "tabbit": "tabbit",
+        "brave": "brave",
+        "brave-browser": "brave",
+        "brave browser": "brave",
+        "msedge": "edge",
+        "microsoft-edge": "edge",
+        "microsoft-edge-stable": "edge",
+        "microsoft edge": "edge",
+        "vivaldi": "vivaldi",
+        "vivaldi-bin": "vivaldi",
+        "opera": "opera",
+        "chromium": "chromium",
+        "chromium-browser": "chromium",
+        "zen": "zen",
+        "zen-bin": "zen",
+        "firefox": "firefox",
+        "firefox-bin": "firefox",
+        "firefox-esr": "firefox",
+        "floorp": "floorp",
+        "floorp-bin": "floorp",
+        "librewolf": "librewolf",
+        "librewolf-bin": "librewolf",
+        "waterfox": "waterfox",
+        "waterfox-bin": "waterfox",
+    }
+    return exe_map.get(base)
+
+
+def _detect_system_default_browser_id() -> Optional[str]:
+    if sys.platform == "darwin":
+        try:
+            import plistlib
+            ls_plist = Path.home() / "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"
+            if ls_plist.is_file():
+                data = plistlib.loads(ls_plist.read_bytes())
+                bundle_map = {
+                    "net.imput.helium": "helium",
+                    "com.citrolabs.egolite": "ego-lite",
+                    "com.citrolabs.ego-lite": "ego-lite",
+                    "com.citrolabs.ego": "ego",
+                    "company.thebrowser.browser": "arc",
+                    "company.thebrowser.dia": "dia",
+                    "com.google.chrome": "chrome",
+                    "com.google.chrome.canary": "chrome-canary",
+                    "com.google.chrome.beta": "chrome-beta",
+                    "com.brave.browser": "brave",
+                    "com.microsoft.edgemac": "edge",
+                    "com.vivaldi.vivaldi": "vivaldi",
+                    "com.operasoftware.opera": "opera",
+                    "org.chromium.chromium": "chromium",
+                    "app.zen-browser.zen": "zen",
+                    "io.github.zen_browser.zen": "zen",
+                    "org.mozilla.firefox": "firefox",
+                    "org.mozilla.nightly": "firefox",
+                    "org.mozilla.firefoxdeveloperedition": "firefox",
+                    "org.ablaze.floorp": "floorp",
+                    "io.gitlab.librewolf-community.librewolf": "librewolf",
+                    "net.waterfox.waterfox": "waterfox",
+                }
+                for h in data.get("LSHandlers", []):
+                    if not isinstance(h, dict):
+                        continue
+                    if h.get("LSHandlerURLScheme") in ("https", "http") or h.get("LSHandlerContentType") == "public.html":
+                        role = str(h.get("LSHandlerRoleAll") or "").strip().lower()
+                        if role in bundle_map:
+                            return bundle_map[role]
+        except Exception:
+            pass
+    return None
+
+
+def _snapshot_running_browser_ids() -> Set[str]:
+    running: Set[str] = set()
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(["ps", "-ax", "-o", "comm="], capture_output=True, text=True, timeout=2.5)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    bid = _identify_browser_id_from_exec_or_app(line.strip())
+                    if bid:
+                        running.add(bid)
+        except Exception:
+            pass
+    elif os.name != "nt":
+        for g_spec in GECKO_BROWSER_SPECS:
+            if _find_gecko_main_pids(g_spec):
+                running.add(g_spec.browser_id)
+        for c_spec in CHROMIUM_BROWSER_SPECS:
+            if _find_chromium_main_pids(c_spec):
+                running.add(c_spec.browser_id)
+    return running
+
+
+def _endpoint_recent_activity_mtime(engine: str, root_path: Path) -> float:
+    best = 0.0
+    candidates: List[Path] = []
+    if engine == "chromium":
+        ud = root_path / "User Data" if (root_path / "User Data").is_dir() else root_path
+        candidates.extend([
+            ud / "Default" / "Network" / "Cookies",
+            ud / "Default" / "Network" / "Cookies-wal",
+            ud / "Default" / "Cookies",
+            ud / "Default" / "Cookies-wal",
+            ud / "Default" / "Preferences",
+            ud / "Local State",
+        ])
+    else:
+        candidates.extend([
+            root_path / "cookies.sqlite",
+            root_path / "cookies.sqlite-wal",
+            root_path / "prefs.js",
+            root_path / "profiles.ini",
+        ])
+        profs_dir = root_path / "Profiles"
+        if profs_dir.is_dir():
+            try:
+                for child in profs_dir.iterdir():
+                    if child.is_dir():
+                        candidates.extend([child / "cookies.sqlite", child / "cookies.sqlite-wal", child / "prefs.js"])
+            except OSError:
+                pass
+    for fp in candidates:
+        try:
+            st = fp.stat()
+            if st.st_mtime > best:
+                best = st.st_mtime
+        except OSError:
+            continue
+    return best
+
+
+def _score_browser_endpoint(
+    engine: str,
+    browser_id: str,
+    root_path: Path,
+    running_ids: Optional[Set[str]] = None,
+    sys_default_id: Optional[str] = None,
+) -> Tuple[int, int, float]:
+    r_ids = running_ids if running_ids is not None else _snapshot_running_browser_ids()
+    d_id = sys_default_id if sys_default_id is not None else _detect_system_default_browser_id()
+    is_run = 1 if browser_id in r_ids else 0
+    is_def = 1 if (d_id and browser_id == d_id) else 0
+    mtime = _endpoint_recent_activity_mtime(engine, root_path)
+    return (is_run, is_def, mtime)
+
+
+def _detect_http_request_browser_id(
+    client_address: Any,
+    headers: Any,
+    installed_ids: Set[str],
+    server_port: int = 0,
+) -> Optional[str]:
+    if not installed_ids:
+        return None
+
+    # 1. Exact loopback TCP peer PID attribution (distinguishes Helium vs ego lite vs Arc vs Chrome even with identical UA)
+    try:
+        host_ip = str(client_address[0]) if client_address and len(client_address) >= 2 else ""
+        client_port = int(client_address[1]) if client_address and len(client_address) >= 2 else 0
+    except (ValueError, TypeError, IndexError):
+        host_ip, client_port = "", 0
+
+    if client_port > 0 and host_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"):
+        my_pid = os.getpid()
+        if os.name != "nt":
+            lsof_bin = "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else (shutil.which("lsof") or "")
+            if lsof_bin:
+                try:
+                    res = subprocess.run(
+                        [lsof_bin, "-nP", "-a", f"-iTCP:{client_port}", "-sTCP:ESTABLISHED", "-Fpn"],
+                        capture_output=True,
+                        text=True,
+                        timeout=1.5,
+                    )
+                    peer_pids: List[int] = []
+                    cur_lsof_pid: Optional[int] = None
+                    cport_tok = f":{client_port}->"
+                    sport_tok = f":{server_port}" if server_port > 0 else ""
+                    for line in (res.stdout or "").splitlines():
+                        if line.startswith("p") and line[1:].isdigit():
+                            pval = int(line[1:])
+                            cur_lsof_pid = pval if pval != my_pid else None
+                        elif line.startswith("n") and cur_lsof_pid is not None:
+                            if cport_tok in line and (not sport_tok or line.endswith(sport_tok)):
+                                if cur_lsof_pid not in peer_pids:
+                                    peer_pids.append(cur_lsof_pid)
+                    for p_start in peer_pids:
+                        cur_pid = p_start
+                        for _ in range(4):
+                            if cur_pid <= 1:
+                                break
+                            pr = subprocess.run(
+                                ["ps", "-p", str(cur_pid), "-o", "ppid=,comm="],
+                                capture_output=True,
+                                text=True,
+                                timeout=1.0,
+                            )
+                            parts = (pr.stdout or "").strip().split(None, 1)
+                            if len(parts) == 2:
+                                bid = _identify_browser_id_from_exec_or_app(parts[1])
+                                if bid and bid in installed_ids:
+                                    return bid
+                                cur_pid = int(parts[0]) if parts[0].isdigit() else 0
+                            else:
+                                break
+                except Exception:
+                    pass
+        else:
+            try:
+                ns = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True, timeout=2.0)
+                port_tail = f":{client_port}"
+                srv_tail = f":{server_port}" if server_port > 0 else ""
+                for line in (ns.stdout or "").splitlines():
+                    cols = line.split()
+                    if (
+                        len(cols) >= 5
+                        and cols[1].endswith(port_tail)
+                        and (not srv_tail or cols[2].endswith(srv_tail))
+                        and cols[3].upper() == "ESTABLISHED"
+                        and cols[4].isdigit()
+                    ):
+                        wpid = int(cols[4])
+                        if wpid == my_pid:
+                            continue
+                        tl = subprocess.run(["tasklist", "/FI", f"PID eq {wpid}", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=1.5)
+                        first_line = (tl.stdout or "").strip().splitlines()
+                        if first_line:
+                            exe_col = first_line[0].split(",", 1)[0].strip('"')
+                            bid = _identify_browser_id_from_exec_or_app(exe_col)
+                            if bid and bid in installed_ids:
+                                return bid
+            except Exception:
+                pass
+
+    # 2. HTTP X-Browser-Hint, Sec-CH-UA & User-Agent brand token fallback
+    if headers is not None:
+        hint_ua = str(headers.get("X-Browser-Hint") or "")
+        sec_ua = str(headers.get("Sec-CH-UA") or "")
+        raw_ua = str(headers.get("User-Agent") or "")
+        combined = f"{hint_ua} {sec_ua} {raw_ua}".lower()
+        for token, bid in (
+            ("helium", "helium"),
+            ("ego lite", "ego-lite"),
+            ("egolite", "ego-lite"),
+            ("zen/", "zen"),
+            ("zenbrowser", "zen"),
+            ("floorp", "floorp"),
+            ("librewolf", "librewolf"),
+            ("waterfox", "waterfox"),
+            ("edg/", "edge"),
+            ("microsoft edge", "edge"),
+            ("opr/", "opera"),
+            ("opera", "opera"),
+            ("vivaldi", "vivaldi"),
+            ("brave", "brave"),
+            ("dia/", "dia"),
+            ("comet/", "comet"),
+            ("tabbit", "tabbit"),
+            ("arc/", "arc"),
+            ("firefox/", "firefox"),
+        ):
+            if token in combined and bid in installed_ids:
+                return bid
+        if "google chrome" in f"{hint_ua} {sec_ua}".lower() and "chrome" in installed_ids:
+            return "chrome"
+
+    return None
+
+
 def discover_all_browser_endpoints() -> List[Dict[str, str]]:
-    out: List[Dict[str, str]] = []
+    running_ids = _snapshot_running_browser_ids()
+    sys_def_id = _detect_system_default_browser_id()
+    scored: List[Tuple[Tuple[int, int, float], Dict[str, str]]] = []
     for c_spec, c_root in discover_installed_chromium_browsers():
-        out.append({"id": c_spec.browser_id, "name": c_spec.display_name, "engine": "chromium", "root": str(c_root)})
+        score = _score_browser_endpoint("chromium", c_spec.browser_id, c_root, running_ids, sys_def_id)
+        scored.append((score, {"id": c_spec.browser_id, "name": c_spec.display_name, "engine": "chromium", "root": str(c_root)}))
     for g_spec, g_root, _ in discover_installed_gecko_browsers():
-        out.append({"id": g_spec.browser_id, "name": g_spec.display_name, "engine": "gecko", "root": str(g_root)})
-    return out
+        score = _score_browser_endpoint("gecko", g_spec.browser_id, g_root, running_ids, sys_def_id)
+        scored.append((score, {"id": g_spec.browser_id, "name": g_spec.display_name, "engine": "gecko", "root": str(g_root)}))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in scored]
 
 
 def _normalize_browser_id_alias(raw: str) -> str:
@@ -8034,6 +8408,7 @@ def rollback_any_target_with_status(
     quit_target: bool = False,
     relaunch_target: bool = True,
     target_launch_hint: Optional[str] = None,
+    target_reopen_url: Optional[str] = None,
 ) -> Tuple[Path, bool]:
     tgt_ep = resolve_any_endpoint(target_selector, prefer_engine="gecko")
     did_relaunch = False
@@ -8053,7 +8428,7 @@ def rollback_any_target_with_status(
             )
         finally:
             if was_running and quit_target and relaunch_target and not is_zen_running(zp.path):
-                did_relaunch = relaunch_gecko_browser(g_spec, zp.path, launch_hint=captured_hint)
+                did_relaunch = relaunch_gecko_browser(g_spec, zp.path, launch_hint=captured_hint, reopen_url=target_reopen_url)
         return restored, did_relaunch
 
     cp = select_chromium_profile(tgt_ep.chromium_profiles, target_profile_selector)
@@ -8072,7 +8447,7 @@ def rollback_any_target_with_status(
         )
     finally:
         if was_running and quit_target and relaunch_target and not is_chromium_running(tgt_ep.root_path, c_spec):
-            did_relaunch = relaunch_chromium_browser(c_spec, tgt_ep.root_path, launch_hint=captured_hint)
+            did_relaunch = relaunch_chromium_browser(c_spec, tgt_ep.root_path, launch_hint=captured_hint, reopen_url=target_reopen_url)
     return restored, did_relaunch
 
 
@@ -8145,6 +8520,7 @@ def run_universal_session_migration(
     relaunch_target: bool = True,
     open_target_after: bool = False,
     target_launch_hint: Optional[str] = None,
+    target_reopen_url: Optional[str] = None,
     explicit_passphrase: Optional[str] = None,
     target_explicit_passphrase: Optional[str] = None,
 ) -> ImportRunReport:
@@ -8183,6 +8559,7 @@ def run_universal_session_migration(
             relaunch_target=relaunch_target,
             open_target_after=open_target_after,
             target_launch_hint=target_launch_hint,
+            target_reopen_url=target_reopen_url,
             explicit_passphrase=explicit_passphrase,
         )
 
@@ -8428,7 +8805,7 @@ def run_universal_session_migration(
             write_ok = not dry_run
         finally:
             if not dry_run and ((was_running and relaunch_target) or (write_ok and open_target_after)):
-                did_relaunch = relaunch_chromium_browser(tgt_spec, tgt_ep.root_path, launch_hint=captured_hint)
+                did_relaunch = relaunch_chromium_browser(tgt_spec, tgt_ep.root_path, launch_hint=captured_hint, reopen_url=target_reopen_url)
 
         return ImportRunReport(
             dry_run=dry_run,
@@ -8521,7 +8898,7 @@ def run_universal_session_migration(
         write_ok = not dry_run
     finally:
         if not dry_run and ((was_running and relaunch_target) or (write_ok and open_target_after)):
-            did_relaunch = relaunch_gecko_browser(tgt_g_spec, tgt_zp.path, launch_hint=captured_hint)
+            did_relaunch = relaunch_gecko_browser(tgt_g_spec, tgt_zp.path, launch_hint=captured_hint, reopen_url=target_reopen_url)
 
     return ImportRunReport(
         dry_run=dry_run,
@@ -8567,6 +8944,7 @@ def run_cookie_migration(
     relaunch_target: bool = True,
     open_target_after: bool = False,
     target_launch_hint: Optional[str] = None,
+    target_reopen_url: Optional[str] = None,
     explicit_passphrase: Optional[str] = None,
     target_explicit_passphrase: Optional[str] = None,
 ) -> ImportRunReport:
@@ -8597,6 +8975,7 @@ def run_cookie_migration(
         relaunch_target=relaunch_target,
         open_target_after=open_target_after,
         target_launch_hint=target_launch_hint,
+        target_reopen_url=target_reopen_url,
         explicit_passphrase=explicit_passphrase,
         target_explicit_passphrase=target_explicit_passphrase,
     )
@@ -8608,41 +8987,50 @@ def print_scan_overview(
     zen_profiles: Sequence[ZenProfileInfo],
     selected_zen: ZenProfileInfo,
     mappings: Sequence[ProfileMapping],
+    *,
+    source_name: str = "Chromium",
+    target_name: str = "Firefox/Gecko",
 ) -> None:
     print("=" * 78)
     print(f"  browser-sessions v{TOOL_VERSION} — 跨浏览器全向登录会话互导与导入/导出工作台")
     print("=" * 78)
-    print(f"\n[1] Arc 数据源目录: {arc_root}")
+    print(f"\n[1] {source_name} 数据源目录: {arc_root}")
     for p in arc_profiles:
         spaces_str = f" | Spaces: {', '.join(p.space_names)}" if p.space_names else ""
         email_str = f" <{p.account_email}>" if p.account_email else ""
         ls_str = f" | Local Storage: {p.ls_origins_count} 源 ({p.ls_keys_count} 键)" if p.ls_origins_count else ""
         print(f"    - {p.dir_name} ({p.display_name}{email_str}): Cookie {p.total_rows} 条 (加密 {p.encrypted_rows}){ls_str}{spaces_str}")
 
-    print(f"\n[2] Zen 目标配置 ({len(zen_profiles)} 个已发现，当前选中 `*`):")
+    print(f"\n[2] {target_name} 目标配置 ({len(zen_profiles)} 个已发现，当前选中 `*`):")
     for zp in zen_profiles:
         mark = "*" if zp.path == selected_zen.path else " "
         unit = "毫秒 ms (Firefox 142+)" if zp.schema_version >= 16 else "秒 s (旧版)"
         running_tag = " [正在运行!]" if is_zen_running(zp.path) else ""
         print(f"   {mark} {zp.name} -> {zp.path}{running_tag}")
-        print(f"       Schema v{zp.schema_version} (expiry={unit}) | 公开容器: {len(zp.containers)} 个 | Zen Spaces: {len(zp.workspaces)} 个")
+        print(f"       Schema v{zp.schema_version} (expiry={unit}) | 公开容器: {len(zp.containers)} 个 | Spaces: {len(zp.workspaces)} 个")
 
-    print("\n[3] Arc Profile -> Zen 容器 (userContextId) 自动对齐映射:")
+    print(f"\n[3] {source_name} Profile -> {target_name} 容器 (userContextId) 自动对齐映射:")
     for m in mappings:
         cid_tag = "userContextId=0 (无前缀)" if m.user_context_id == 0 else f"^userContextId={m.user_context_id}"
         new_tag = " [导入时自动新建]" if m.needs_container_creation else ""
-        print(f"    - Arc '{m.arc_dir_name}' ({m.arc_display_name})  ==>  Zen 容器 '{m.container_name}' ({cid_tag}){new_tag}")
+        print(f"    - {source_name} '{m.arc_dir_name}' ({m.arc_display_name})  ==>  {target_name} 容器 '{m.container_name}' ({cid_tag}){new_tag}")
         print(f"      依据: {m.match_reason}")
     print("=" * 78 + "\n")
 
 
-def print_sites_table(catalog: Sequence[SiteCatalogEntry], limit: int = 60) -> None:
+def print_sites_table(
+    catalog: Sequence[SiteCatalogEntry],
+    limit: int = 60,
+    *,
+    source_name: str = "来源",
+    target_name: str = "目标",
+) -> None:
     auth_total = sum(1 for s in catalog if s.has_auth_signal)
     missing_total = sum(1 for s in catalog if s.zen_existing_count == 0 and s.zen_ls_key_count == 0)
     ls_sites = sum(1 for s in catalog if s.ls_key_count > 0)
     print("=" * 96)
     print(
-        f"  Arc 站点目录 (共 {len(catalog)} 个独立站点 | 含登录凭证: {auth_total} 个 | 含 Local Storage: {ls_sites} 个 | Zen 未收录: {missing_total} 个)"
+        f"  {source_name} 站点目录 (共 {len(catalog)} 个独立站点 | 含登录凭证: {auth_total} 个 | 含 Local Storage: {ls_sites} 个 | {target_name} 未收录: {missing_total} 个)"
     )
     print("=" * 96)
     print(f"  {'站点主域名 (baseDomain)':<28} {'Cookies':<11} {'LocalStorage':<14} {'状态标记':<18} {'代表凭证键'}")
@@ -8657,11 +9045,11 @@ def print_sites_table(catalog: Sequence[SiteCatalogEntry], limit: int = 60) -> N
         elif s.is_tracker_domain:
             tags.append("[追踪域]")
         if s.zen_existing_count == 0 and s.zen_ls_key_count == 0:
-            tags.append("[Zen缺失]")
+            tags.append(f"[{target_name}缺失]")
         elif s.arc_has_newer:
-            tags.append("[Arc较新]")
+            tags.append(f"[{source_name}较新]")
         else:
-            tags.append(f"[Zen:{s.zen_existing_count}]")
+            tags.append(f"[{target_name}:{s.zen_existing_count}]")
         tag_str = "".join(tags)
         sample_keys = ", ".join((s.auth_cookie_names + s.ls_auth_keys)[:3] or s.cookie_names[:3])
         if len(sample_keys) > 24:
@@ -9353,10 +9741,25 @@ let allSites = [];
 let loadedBundleData = null;
 let loadedBundleName = "";
 let currentSourceId = "";
+let lastLocalSourceId = "";
 let currentTargetId = "";
 let currentSourceName = "Chromium";
 let currentTargetName = "Firefox";
+let currentViewerId = "";
 let currentTargetRunning = false;
+let scanReqSeq = 0;
+let sitesReqSeq = 0;
+const CLIENT_BROWSER_HINT = (function() {
+  try {
+    const brands = (navigator.userAgentData && Array.isArray(navigator.userAgentData.brands))
+      ? navigator.userAgentData.brands.map(function(b) { return b.brand || ""; }).join(",")
+      : "";
+    const braveTag = (navigator.brave ? " Brave" : "");
+    return (brands + braveTag).trim();
+  } catch (e) {
+    return "";
+  }
+})();
 let selectedDomains = new Set();
 let expandedDomains = new Set();
 let activeTab = "all";
@@ -9403,10 +9806,13 @@ async function api(path, payload) {
     if (path === "/api/rollback") return { restored_from: "backup-20261218-preview", target_relaunched: false };
     if (path === "/api/open_target") return { browser_name: currentTargetName, launched: true };
     if (path === "/api/decode_bundle") return { bundle: PRELOADED.bundle || { format: "browser-sessions-bundle", version: 1, profiles: [] } };
+    if (path === "/api/job_status") return { status: "not_found" };
   }
+  const hdrs = { "Content-Type": "application/json", "X-Arc2Zen-Token": TOKEN };
+  if (CLIENT_BROWSER_HINT) hdrs["X-Browser-Hint"] = CLIENT_BROWSER_HINT;
   const res = await fetch(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Arc2Zen-Token": TOKEN },
+    headers: hdrs,
     body: JSON.stringify(payload || {})
   });
   const data = await res.json();
@@ -9428,6 +9834,7 @@ function usableCountsForSite(s) {
 }
 
 async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
+  const myScanSeq = ++scanReqSeq;
   showNotice("", "");
   try {
     const reqSource = sourceOverride !== undefined ? sourceOverride : (currentSourceId || null);
@@ -9438,13 +9845,22 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       zen_profile: selectedZenPath || null,
       bundle_data: loadedBundleData
     });
+    if (myScanSeq !== scanReqSeq) return;
 
+    currentViewerId = scan.viewer_browser_id || "";
     currentSourceId = scan.selected_source_id || "";
+    if (!loadedBundleData && currentSourceId && currentSourceId !== "__bundle__") {
+      lastLocalSourceId = currentSourceId;
+    }
     currentTargetId = scan.selected_target_id || "";
     currentSourceName = scan.selected_source_name || "Chromium";
     currentTargetName = scan.selected_target_name || "Firefox";
 
-    function fillEndpointSelect(selEl, items, selectedVal, extraTop) {
+    function formatEndpointOptionLabel(item, viewerId) {
+      return item.name + (viewerId && item.id === viewerId ? " (当前浏览器)" : "");
+    }
+
+    function fillEndpointSelect(selEl, items, selectedVal, extraTop, viewerId) {
       selEl.innerHTML = "";
       if (extraTop) {
         const o = document.createElement("option");
@@ -9460,7 +9876,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
         g1.label = "Chromium 内核";
         cr.forEach(function(x) {
           const o = document.createElement("option");
-          o.value = x.id; o.textContent = x.name;
+          o.value = x.id; o.textContent = formatEndpointOptionLabel(x, viewerId);
           if (x.id === selectedVal) o.selected = true;
           g1.appendChild(o);
         });
@@ -9469,7 +9885,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
         g2.label = "Firefox / Gecko 内核";
         gk.forEach(function(x) {
           const o = document.createElement("option");
-          o.value = x.id; o.textContent = x.name;
+          o.value = x.id; o.textContent = formatEndpointOptionLabel(x, viewerId);
           if (x.id === selectedVal) o.selected = true;
           g2.appendChild(o);
         });
@@ -9477,7 +9893,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       } else {
         (items || []).forEach(function(x) {
           const o = document.createElement("option");
-          o.value = x.id; o.textContent = x.name;
+          o.value = x.id; o.textContent = formatEndpointOptionLabel(x, viewerId);
           if (x.id === selectedVal) o.selected = true;
           selEl.appendChild(o);
         });
@@ -9485,8 +9901,8 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
     }
 
     const bundleOpt = loadedBundleData ? { id: "__bundle__", name: "会话包: " + loadedBundleName } : null;
-    fillEndpointSelect(document.getElementById("sourceBrowser"), scan.source_browsers, loadedBundleData ? "__bundle__" : currentSourceId, bundleOpt);
-    fillEndpointSelect(document.getElementById("targetBrowser"), scan.target_browsers, currentTargetId, null);
+    fillEndpointSelect(document.getElementById("sourceBrowser"), scan.source_browsers, loadedBundleData ? "__bundle__" : currentSourceId, bundleOpt, currentViewerId);
+    fillEndpointSelect(document.getElementById("targetBrowser"), scan.target_browsers, currentTargetId, null, currentViewerId);
     document.getElementById("clearBundleBtn").hidden = !loadedBundleData;
 
     const sel = document.getElementById("zenProfile");
@@ -9559,31 +9975,37 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
 }
 
 async function loadSitesCatalog() {
+  const mySitesSeq = ++sitesReqSeq;
   const profs = getCheckedProfiles();
   if (!profs.length) {
     allSites = [];
     renderSitesTable();
     return;
   }
-  const res = await api("/api/sites", {
-    source_browser: loadedBundleData ? null : (currentSourceId || null),
-    target_browser: currentTargetId || null,
-    zen_profile: document.getElementById("zenProfile").value,
-    arc_profiles: profs,
-    bundle_data: loadedBundleData
-  });
-  allSites = res.sites || [];
-  const trackerCnt = allSites.filter(function(s) { return s.is_tracker_domain; }).length;
-  document.getElementById("trackerCountLabel").textContent = String(trackerCnt);
+  try {
+    const res = await api("/api/sites", {
+      source_browser: loadedBundleData ? null : (currentSourceId || null),
+      target_browser: currentTargetId || null,
+      zen_profile: document.getElementById("zenProfile").value,
+      arc_profiles: profs,
+      bundle_data: loadedBundleData
+    });
+    if (mySitesSeq !== sitesReqSeq) return;
+    allSites = res.sites || [];
+    const trackerCnt = allSites.filter(function(s) { return s.is_tracker_domain; }).length;
+    document.getElementById("trackerCountLabel").textContent = String(trackerCnt);
 
-  if (!initializedSelection) {
-    selectedDomains = new Set(allSites.filter(function(s) { return !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
-    initializedSelection = true;
-  } else {
-    const valid = new Set(allSites.map(function(s) { return s.base_domain; }));
-    selectedDomains = new Set(Array.from(selectedDomains).filter(function(d) { return valid.has(d); }));
+    if (!initializedSelection) {
+      selectedDomains = new Set(allSites.filter(function(s) { return !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
+      initializedSelection = true;
+    } else {
+      const valid = new Set(allSites.map(function(s) { return s.base_domain; }));
+      selectedDomains = new Set(Array.from(selectedDomains).filter(function(d) { return valid.has(d); }));
+    }
+    renderSitesTable();
+  } catch (err) {
+    if (mySitesSeq === sitesReqSeq) showNotice("error", err.message);
   }
-  renderSitesTable();
 }
 
 function renderSitesTable() {
@@ -9832,7 +10254,12 @@ async function executeMigration(dryRun) {
       quit_zen: document.getElementById("autoQuitZen").checked,
       partitioned_mode: document.getElementById("convertPartitioned").checked ? "convert" : "skip"
     });
-    const relaunchNote = (!dryRun && rep.target_relaunched) ? ("，已自动重启 " + currentTargetName) : "";
+    const tgtLabel = currentTargetName;
+    if (rep && rep.deferred_self_relaunch) {
+      showNotice("warn", "正在安全关闭并自动重启当前浏览器 (" + (rep.target_name || tgtLabel) + ")，迁移完成后将自动恢复结果报告页面…");
+      return;
+    }
+    const relaunchNote = (!dryRun && rep.target_relaunched) ? ("，已自动重启 " + tgtLabel) : "";
     if (!dryRun) await refreshAll(document.getElementById("zenProfile").value);
     showNotice("ok", dryRun
       ? ("模拟预演完成：共校验 " + chosen.length + " 个站点，未改动任何目标浏览器本地文件。")
@@ -9866,12 +10293,17 @@ async function handleRollbackClick() {
   resetRollbackButton();
   setBusy(true, true);
   try {
+    const tgtLabel = currentTargetName;
     const res = await api("/api/rollback", {
       target_browser: currentTargetId || null,
       zen_profile: document.getElementById("zenProfile").value,
       quit_zen: document.getElementById("autoQuitZen").checked
     });
-    const rbNote = res.target_relaunched ? ("（已自动重启 " + currentTargetName + "）") : "";
+    if (res && res.deferred_self_relaunch) {
+      showNotice("warn", "正在安全关闭并自动重启当前浏览器 (" + (res.target_name || tgtLabel) + ")，回滚完成后将自动恢复页面…");
+      return;
+    }
+    const rbNote = res.target_relaunched ? ("（已自动重启 " + tgtLabel + "）") : "";
     await refreshAll(document.getElementById("zenProfile").value);
     showNotice("ok", "已无损恢复至最近备份: " + res.restored_from + rbNote);
   } catch (err) {
@@ -9915,10 +10347,17 @@ document.getElementById("refreshBtn").addEventListener("click", function() {
 document.getElementById("sourceBrowser").addEventListener("change", function(e) {
   if (e.target.value !== "__bundle__") { loadedBundleData = null; loadedBundleName = ""; }
   initializedSelection = false;
-  refreshAll(document.getElementById("zenProfile").value, e.target.value === "__bundle__" ? null : e.target.value, currentTargetId);
+  const nextSrc = e.target.value === "__bundle__" ? null : e.target.value;
+  const nextTgt = (nextSrc && nextSrc === currentTargetId) ? null : currentTargetId;
+  refreshAll(nextTgt ? document.getElementById("zenProfile").value : null, nextSrc, nextTgt);
 });
 document.getElementById("targetBrowser").addEventListener("change", function(e) {
-  refreshAll(null, currentSourceId, e.target.value);
+  const nextTgt = e.target.value;
+  const nextSrc = (!loadedBundleData && nextTgt && nextTgt === currentSourceId)
+    ? (currentTargetId && currentTargetId !== nextTgt ? currentTargetId : null)
+    : currentSourceId;
+  if (nextSrc !== currentSourceId) initializedSelection = false;
+  refreshAll(null, nextSrc, nextTgt);
 });
 document.getElementById("zenProfile").addEventListener("change", function(e) {
   refreshAll(e.target.value, currentSourceId, currentTargetId);
@@ -10045,12 +10484,13 @@ document.getElementById("btnImport").addEventListener("click", function() { exec
 document.getElementById("btnRollback").addEventListener("click", handleRollbackClick);
 
 document.getElementById("swapBrowsersBtn").addEventListener("click", function() {
-  if (loadedBundleData) { loadedBundleData = null; loadedBundleName = ""; }
-  const prevSrc = currentSourceId;
+  const prevSrc = (loadedBundleData || currentSourceId === "__bundle__") ? lastLocalSourceId : currentSourceId;
   const prevTgt = currentTargetId;
-  if (!prevSrc || !prevTgt) return;
+  if (loadedBundleData) { loadedBundleData = null; loadedBundleName = ""; }
+  if (!prevTgt) return;
   initializedSelection = false;
-  refreshAll(null, prevTgt, prevSrc);
+  const nextTgt = (prevSrc && prevSrc !== prevTgt) ? prevSrc : null;
+  refreshAll(null, prevTgt, nextTgt);
 });
 document.getElementById("loadBundleBtn").addEventListener("click", function() {
   document.getElementById("bundleFileInput").click();
@@ -10058,8 +10498,11 @@ document.getElementById("loadBundleBtn").addEventListener("click", function() {
 document.getElementById("clearBundleBtn").addEventListener("click", function() {
   loadedBundleData = null;
   loadedBundleName = "";
+  const restoredSrc = lastLocalSourceId || null;
+  currentSourceId = restoredSrc || "";
+  const nextTgt = (restoredSrc && restoredSrc === currentTargetId) ? null : currentTargetId;
   initializedSelection = false;
-  refreshAll(document.getElementById("zenProfile").value, currentSourceId, currentTargetId);
+  refreshAll(nextTgt ? document.getElementById("zenProfile").value : null, restoredSrc, nextTgt);
 });
 function arrayBufferToBase64(buf) {
   const bytes = new Uint8Array(buf);
@@ -10148,7 +10591,46 @@ document.getElementById("btnExport").addEventListener("click", async function() 
 });
 
 
-refreshAll();
+async function restoreDeferredJobIfPresent() {
+  try {
+    const params = new URLSearchParams(window.location.search || "");
+    const jobId = params.get("job");
+    if (!jobId) return;
+    try {
+      const cleanUrl = window.location.pathname + window.location.hash;
+      window.history.replaceState(null, "", cleanUrl || "/");
+    } catch (e) {}
+    for (let attempt = 0; attempt < 15; attempt++) {
+      const st = await api("/api/job_status", { job_id: jobId });
+      if (!st || st.status === "not_found") return;
+      if (st.status === "running") {
+        await new Promise(function(r) { setTimeout(r, 250); });
+        continue;
+      }
+      if (st.status === "error") {
+        showNotice("error", st.error || "迁移或回滚执行失败。");
+        return;
+      }
+      if (st.kind === "import" && st.report) {
+        if (st.source_browser || st.target_browser) {
+          await refreshAll(null, st.source_browser || currentSourceId || null, st.target_browser || currentTargetId || null);
+        }
+        const tName = st.target_name || currentTargetName;
+        showNotice("ok", "迁移完成：所选 " + (st.site_count || 0) + " 个站点的 Cookie 与 Local Storage 已写入并通过完整性自检，已自动重启 " + tName + "。");
+        renderReportPanel(st.report, st.site_count || 0);
+      } else if (st.kind === "rollback") {
+        if (st.target_browser) {
+          await refreshAll(null, currentSourceId || null, st.target_browser);
+        }
+        const tName = st.target_name || currentTargetName;
+        showNotice("ok", "已无损恢复至最近备份: " + (st.restored_from || "") + "（已自动重启 " + tName + "）");
+      }
+      return;
+    }
+  } catch (e) {}
+}
+
+refreshAll().then(restoreDeferredJobIfPresent);
 </script>
 </body>
 </html>
@@ -10162,6 +10644,8 @@ def create_gui_http_server(
 ) -> Tuple[http.server.ThreadingHTTPServer, str]:
     csrf_token = secrets.token_urlsafe(24)
     rendered_html = GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps(csrf_token)).replace("__TOOL_VERSION__", TOOL_VERSION)
+    jobs_lock = threading.Lock()
+    completed_jobs: Dict[str, Dict[str, Any]] = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -10179,8 +10663,28 @@ def create_gui_http_server(
             except (BrokenPipeError, ConnectionResetError):
                 return
 
+        def _resolve_viewer_browser_id(self, installed_ids: Set[str]) -> Optional[str]:
+            if not installed_ids:
+                return None
+            cached_on_conn = getattr(self.connection, "_c2f_viewer_bid", None)
+            if isinstance(cached_on_conn, str) and cached_on_conn in installed_ids:
+                return cached_on_conn
+            srv_port = int(self.server.server_address[1]) if self.server and self.server.server_address else 0
+            det = _detect_http_request_browser_id(
+                self.client_address,
+                self.headers,
+                installed_ids,
+                server_port=srv_port,
+            )
+            if det:
+                try:
+                    setattr(self.connection, "_c2f_viewer_bid", det)
+                except Exception:
+                    pass
+            return det
+
         def do_GET(self) -> None:
-            if self.path != "/":
+            if urllib.parse.urlsplit(self.path).path != "/":
                 self.send_error(404)
                 return
             body = rendered_html.encode("utf-8")
@@ -10201,19 +10705,35 @@ def create_gui_http_server(
                 return
             length = int(self.headers.get("Content-Length") or 0)
             req = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
-            eff_source = req.get("source_browser") or arc_path
-            eff_target = req.get("target_browser") or zen_path
             raw_bundle_in = req.get("bundle_data")
             bundle_in = _decode_bundle_obj(raw_bundle_in) if raw_bundle_in else None
+            eff_source = req.get("source_browser") or arc_path
+            eff_target = req.get("target_browser") or zen_path
+            all_choices_cached = discover_all_browser_endpoints()
+            installed_ids = {c["id"] for c in all_choices_cached}
+            viewer_bid = self._resolve_viewer_browser_id(installed_ids)
+
+            if not eff_source and not bundle_in and viewer_bid:
+                eff_source = viewer_bid
+
             try:
-                if self.path == "/api/scan":
+                if self.path == "/api/job_status":
+                    jid = str(req.get("job_id") or "")
+                    with jobs_lock:
+                        j_entry = dict(completed_jobs[jid]) if jid in completed_jobs else None
+                    if j_entry is None:
+                        self._send_json(200, {"status": "not_found"})
+                    else:
+                        self._send_json(200, j_entry)
+                elif self.path == "/api/scan":
                     src_ep = None if bundle_in else resolve_any_endpoint(eff_source)
                     tgt_ep = resolve_any_endpoint(
                         eff_target,
-                        prefer_engine=("gecko" if (src_ep and src_ep.engine == "chromium" and not eff_target) else None),
                         exclude_id=(src_ep.browser_id if (src_ep and not eff_target) else None),
                     )
-                    all_choices = discover_all_browser_endpoints()
+                    if src_ep and tgt_ep.browser_id == src_ep.browser_id and not arc_path and not zen_path and len(all_choices_cached) > 1:
+                        tgt_ep = resolve_any_endpoint(None, exclude_id=src_ep.browser_id)
+                    all_choices = all_choices_cached
                     src_choices = (
                         [{"id": src_ep.browser_id, "name": src_ep.display_name, "engine": src_ep.engine, "root": str(src_ep.root_path)}]
                         if (arc_path and src_ep)
@@ -10298,6 +10818,7 @@ def create_gui_http_server(
                         200,
                         {
                             "version": TOOL_VERSION,
+                            "viewer_browser_id": viewer_bid or "",
                             "arc_root": str(src_ep.root_path) if src_ep else "bundle",
                             "source_browsers": src_choices,
                             "selected_source_id": "__bundle__" if bundle_in else (src_ep.browser_id if src_ep else ""),
@@ -10313,7 +10834,12 @@ def create_gui_http_server(
                     )
                 elif self.path == "/api/sites":
                     src_ep = None if bundle_in else resolve_any_endpoint(eff_source)
-                    tgt_ep = resolve_any_endpoint(eff_target, prefer_engine=("gecko" if (src_ep and src_ep.engine == "chromium" and not eff_target) else None))
+                    tgt_ep = resolve_any_endpoint(
+                        eff_target,
+                        exclude_id=(src_ep.browser_id if (src_ep and not eff_target) else None),
+                    )
+                    if src_ep and tgt_ep.browser_id == src_ep.browser_id and not arc_path and not zen_path and len(all_choices_cached) > 1:
+                        tgt_ep = resolve_any_endpoint(None, exclude_id=src_ep.browser_id)
                     catalog = scan_any_site_catalog(
                         src_ep,
                         source_profile_filters=req.get("arc_profiles") or (),
@@ -10357,6 +10883,85 @@ def create_gui_http_server(
                     st_waf = req.get("strip_waf_cookies")
                     lnk_sso = req.get("auto_link_sso")
                     relaunch_flag = req.get("relaunch_target")
+                    is_dry = bool(req.get("dry_run"))
+                    do_quit = bool(req.get("quit_zen"))
+                    do_relaunch = True if relaunch_flag is None else bool(relaunch_flag)
+                    tgt_ep_pre = resolve_any_endpoint(eff_target)
+
+                    if not is_dry and do_quit and do_relaunch and viewer_bid and tgt_ep_pre.browser_id == viewer_bid:
+                        job_id = secrets.token_urlsafe(12)
+                        srv_port = int(self.server.server_address[1])
+                        reopen_url = f"http://127.0.0.1:{srv_port}/?job={job_id}"
+                        site_cnt = len(sel_bds) if isinstance(sel_bds, list) else 0
+                        with jobs_lock:
+                            if len(completed_jobs) >= 16:
+                                completed_jobs.pop(next(iter(completed_jobs)), None)
+                            completed_jobs[job_id] = {
+                                "status": "running",
+                                "kind": "import",
+                                "target_name": tgt_ep_pre.display_name,
+                                "source_browser": eff_source,
+                                "target_browser": tgt_ep_pre.browser_id,
+                                "site_count": site_cnt,
+                            }
+
+                        def _bg_import() -> None:
+                            time.sleep(0.25)
+                            try:
+                                r_bg = run_universal_session_migration(
+                                    source_selector=eff_source,
+                                    target_selector=eff_target,
+                                    target_profile_selector=req.get("zen_profile"),
+                                    source_profile_filters=req.get("arc_profiles") or (),
+                                    bundle_data=bundle_in,
+                                    domain_filters=req.get("domains") or (),
+                                    selected_base_domains=sel_bds if sel_bds is not None else None,
+                                    conflict_policy=req.get("conflict_policy") or "overwrite",
+                                    include_cookies=True if inc_ck is None else bool(inc_ck),
+                                    include_session=bool(req.get("include_session")),
+                                    include_local_storage=True if inc_ls is None else bool(inc_ls),
+                                    strip_waf_cookies=True if st_waf is None else bool(st_waf),
+                                    auto_link_sso=True if lnk_sso is None else bool(lnk_sso),
+                                    partitioned_mode=req.get("partitioned_mode") or "convert",
+                                    dry_run=False,
+                                    quit_target=True,
+                                    relaunch_target=True,
+                                    open_target_after=bool(req.get("open_target_after")),
+                                    target_reopen_url=reopen_url,
+                                )
+                                rep_dict = {
+                                    "dry_run": r_bg.dry_run,
+                                    "zen_schema_version": r_bg.zen_schema_version,
+                                    "expiry_unit": r_bg.expiry_unit,
+                                    "backup_dir": r_bg.backup_dir,
+                                    "verified_target_total": r_bg.verified_target_total,
+                                    "target_was_running": r_bg.target_was_running,
+                                    "target_relaunched": r_bg.target_relaunched,
+                                    "totals": r_bg.summary_totals(),
+                                    "profile_stats": [dataclasses.asdict(s) for s in r_bg.profile_stats],
+                                }
+                                with jobs_lock:
+                                    completed_jobs[job_id] = {
+                                        "status": "done",
+                                        "kind": "import",
+                                        "target_name": tgt_ep_pre.display_name,
+                                        "source_browser": eff_source,
+                                        "target_browser": tgt_ep_pre.browser_id,
+                                        "site_count": site_cnt,
+                                        "report": rep_dict,
+                                    }
+                            except Exception as bg_exc:
+                                with jobs_lock:
+                                    completed_jobs[job_id] = {
+                                        "status": "error",
+                                        "kind": "import",
+                                        "error": str(bg_exc),
+                                    }
+
+                        self._send_json(200, {"deferred_self_relaunch": True, "job_id": job_id, "target_name": tgt_ep_pre.display_name})
+                        threading.Thread(target=_bg_import, daemon=True).start()
+                        return
+
                     rep = run_universal_session_migration(
                         source_selector=eff_source,
                         target_selector=eff_target,
@@ -10372,9 +10977,9 @@ def create_gui_http_server(
                         strip_waf_cookies=True if st_waf is None else bool(st_waf),
                         auto_link_sso=True if lnk_sso is None else bool(lnk_sso),
                         partitioned_mode=req.get("partitioned_mode") or "convert",
-                        dry_run=bool(req.get("dry_run")),
-                        quit_target=bool(req.get("quit_zen")),
-                        relaunch_target=True if relaunch_flag is None else bool(relaunch_flag),
+                        dry_run=is_dry,
+                        quit_target=do_quit,
+                        relaunch_target=do_relaunch,
                         open_target_after=bool(req.get("open_target_after")),
                     )
                     self._send_json(
@@ -10393,11 +10998,60 @@ def create_gui_http_server(
                     )
                 elif self.path == "/api/rollback":
                     relaunch_flag = req.get("relaunch_target")
+                    do_quit = bool(req.get("quit_zen"))
+                    do_relaunch = True if relaunch_flag is None else bool(relaunch_flag)
+                    tgt_ep_pre = resolve_any_endpoint(eff_target, prefer_engine="gecko")
+
+                    if do_quit and do_relaunch and viewer_bid and tgt_ep_pre.browser_id == viewer_bid:
+                        job_id = secrets.token_urlsafe(12)
+                        srv_port = int(self.server.server_address[1])
+                        reopen_url = f"http://127.0.0.1:{srv_port}/?job={job_id}"
+                        with jobs_lock:
+                            if len(completed_jobs) >= 16:
+                                completed_jobs.pop(next(iter(completed_jobs)), None)
+                            completed_jobs[job_id] = {
+                                "status": "running",
+                                "kind": "rollback",
+                                "target_name": tgt_ep_pre.display_name,
+                                "target_browser": tgt_ep_pre.browser_id,
+                            }
+
+                        def _bg_rollback() -> None:
+                            time.sleep(0.25)
+                            try:
+                                rb_path, rb_rel = rollback_any_target_with_status(
+                                    eff_target,
+                                    target_profile_selector=req.get("zen_profile"),
+                                    quit_target=True,
+                                    relaunch_target=True,
+                                    target_reopen_url=reopen_url,
+                                )
+                                with jobs_lock:
+                                    completed_jobs[job_id] = {
+                                        "status": "done",
+                                        "kind": "rollback",
+                                        "target_name": tgt_ep_pre.display_name,
+                                        "target_browser": tgt_ep_pre.browser_id,
+                                        "restored_from": str(rb_path),
+                                        "target_relaunched": rb_rel,
+                                    }
+                            except Exception as bg_exc:
+                                with jobs_lock:
+                                    completed_jobs[job_id] = {
+                                        "status": "error",
+                                        "kind": "rollback",
+                                        "error": str(bg_exc),
+                                    }
+
+                        self._send_json(200, {"deferred_self_relaunch": True, "job_id": job_id, "target_name": tgt_ep_pre.display_name})
+                        threading.Thread(target=_bg_rollback, daemon=True).start()
+                        return
+
                     restored, did_relaunch = rollback_any_target_with_status(
                         eff_target,
                         target_profile_selector=req.get("zen_profile"),
-                        quit_target=bool(req.get("quit_zen")),
-                        relaunch_target=True if relaunch_flag is None else bool(relaunch_flag),
+                        quit_target=do_quit,
+                        relaunch_target=do_relaunch,
                     )
                     self._send_json(200, {"restored_from": str(restored), "target_relaunched": did_relaunch})
                 elif self.path == "/api/open_target":
@@ -10426,7 +11080,23 @@ def launch_local_gui(
     port: int = 0,
     open_browser: bool = True,
 ) -> int:
-    server, _ = create_gui_http_server(arc_path=arc_path, zen_path=zen_path, port=port)
+    try:
+        server, _ = create_gui_http_server(arc_path=arc_path, zen_path=zen_path, port=port)
+    except OSError:
+        if port > 0:
+            existing_url = f"http://127.0.0.1:{port}/"
+            try:
+                import urllib.request
+                with urllib.request.urlopen(existing_url, timeout=2) as resp:
+                    html_probe = resp.read(4096).decode("utf-8", errors="ignore")
+                if "browser-sessions" in html_probe:
+                    print(f"检测到本地迁移工作台已在运行，直接复用: {existing_url}", flush=True)
+                    if open_browser:
+                        webbrowser.open(existing_url)
+                    return 0
+            except Exception:
+                pass
+        raise
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"已启动本地可视化站点筛选迁移工作台: {url}", flush=True)
@@ -10471,25 +11141,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command")
 
-    p_scan = sub.add_parser("scan", help="扫描本地 Arc 与 Zen 配置及容器对齐映射（不触发钥匙串弹窗）")
+    p_scan = sub.add_parser("scan", help="扫描本地来源与目标浏览器配置及容器对齐映射（不触发钥匙串弹窗）")
     p_scan.add_argument("--json", action="store_true", help="以 JSON 输出扫描结果")
 
-    p_sites = sub.add_parser("sites", help="免钥匙串列出 Arc 内所有有效站点 (Cookie + Local Storage)、登录凭证标记及与 Zen 的对比状态")
+    p_sites = sub.add_parser("sites", help="免钥匙串列出来源浏览器内所有有效站点 (Cookie + Local Storage)、登录凭证标记及与目标浏览器的对比状态")
     p_sites.add_argument("--only-auth", action="store_true", help="仅显示疑似含有登录凭证 (Cookie 或 Local Storage) 的站点")
     p_sites.add_argument("--only-ls", action="store_true", help="仅显示含有 Local Storage 数据的站点")
-    p_sites.add_argument("--missing-in-zen", action="store_true", help="仅显示 Zen 当前尚未收录的站点")
+    p_sites.add_argument("--missing-in-zen", action="store_true", help="仅显示目标浏览器当前尚未收录的站点")
     p_sites.add_argument("--hide-trackers", action="store_true", help="隐藏纯广告/统计追踪域名")
     p_sites.add_argument("--search", help="按域名、Cookie 名或 Local Storage 键名关键字过滤")
     p_sites.add_argument("--limit", type=int, default=60, help="终端表格最多显示行数 (0 表示不限制，默认 60)")
     p_sites.add_argument("--json", action="store_true", help="以 JSON 输出站点目录（不含任何敏感值）")
 
-    p_imp = sub.add_parser("import", help="解密 Arc Cookie 并连同站点 Local Storage 按条件导入到 Zen 浏览器")
-    p_imp.add_argument("--dry-run", action="store_true", help="仅在内存中预演解密与冲突统计，不写入 Zen")
+    p_imp = sub.add_parser("import", help="读取来源浏览器或会话包的 Cookie 与 Local Storage 并按条件导入到目标浏览器")
+    p_imp.add_argument("--dry-run", action="store_true", help="仅在内存中预演解密与冲突统计，不写入目标浏览器")
     p_imp.add_argument("--yes", "-y", action="store_true", help="跳过交互确认直接执行")
     p_imp.add_argument("--quit-target", "--quit-zen", dest="quit_zen", action="store_true", help="若目标浏览器正在运行，先自动优雅退出并在导入完成后自动重启")
     p_imp.add_argument("--no-relaunch", action="store_true", help="配合 --quit-target 使用：仅关闭目标浏览器，导入完成后不自动重启")
     p_imp.add_argument("--open-target", action="store_true", help="导入完成后自动启动目标浏览器（即使导入前未运行）")
-    p_imp.add_argument("--source-profile", "--arc-profile", dest="arc_profile", action="append", default=[], help="仅导入指定的来源 Chromium Profile")
+    p_imp.add_argument("--source-profile", "--arc-profile", dest="arc_profile", action="append", default=[], help="仅导入指定的来源 Profile（支持 Chromium、Firefox/Gecko 及会话包）")
     p_imp.add_argument("--domain", action="append", default=[], help="仅导入匹配的站点域名及其子域名 (可重复或逗号分隔)")
     p_imp.add_argument("--exclude-domain", action="append", default=[], help="排除匹配的站点域名及其子域名")
     p_imp.add_argument("--only-auth-sites", action="store_true", help="仅导入包含登录凭证特征 (Cookie 或 Local Storage) 的站点")
@@ -10500,11 +11170,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="overwrite",
         help="写入冲突策略: overwrite=整站原子覆盖并清理旧残余(默认，防登录态撕裂), newer=整站活跃时间较新时替换, skip=仅补缺失",
     )
-    p_imp.add_argument("--container-map", help="手动指定 Arc Profile 到 Zen userContextId 的映射")
-    p_imp.add_argument("--single-container", type=int, help="将所有选中的 Arc Profile 统一导入同一个 Zen userContextId")
-    p_imp.add_argument("--no-auto-containers", action="store_true", help="禁止为额外的 Arc Profile 自动创建新的 Zen 容器")
+    p_imp.add_argument("--container-map", help="手动指定来源 Profile 到目标 Gecko userContextId 的映射")
+    p_imp.add_argument("--single-container", type=int, help="将所有选中的来源 Profile 统一导入同一个目标 userContextId")
+    p_imp.add_argument("--no-auto-containers", action="store_true", help="禁止为额外的来源 Profile 自动创建新的目标容器")
     p_imp.add_argument("--include-session", action="store_true", help="同时迁移无固定过期时间的会话级 Cookie")
-    p_imp.add_argument("--no-cookies", action="store_true", help="跳过 Cookie 解密与迁移（仅迁移 Local Storage & Firebase IDB 并清理 Zen WAF 脏指纹）")
+    p_imp.add_argument("--no-cookies", action="store_true", help="跳过 Cookie 解密与迁移（仅迁移 Local Storage & Firebase IDB 并清理目标 WAF 脏指纹）")
     p_imp.add_argument("--no-local-storage", action="store_true", help="跳过 Local Storage 与 Firebase IndexedDB 迁移（仅迁移 HTTP Cookie）")
     p_imp.add_argument("--keep-waf-cookies", action="store_true", help="保留 cf_clearance / __cf_bm 等绑定浏览器指纹的瞬态 WAF Cookie（默认自动剥离防 403）")
     p_imp.add_argument("--no-sso-link", action="store_true", help="按 --domain 过滤时禁止自动联动 SSO 关联认证主域（如 chatgpt.com <-> openai.com）")
@@ -10557,7 +11227,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if s_ep.engine == "chromium" and t_ep.engine == "gecko":
                 sel_zen = select_zen_profile(t_ep.gecko_profiles, args.zen_profile)
                 mappings = build_profile_mappings(s_ep.chromium_profiles, sel_zen)
-                print_scan_overview(s_ep.root_path, s_ep.chromium_profiles, t_ep.gecko_profiles, sel_zen, mappings)
+                print_scan_overview(
+                    s_ep.root_path,
+                    s_ep.chromium_profiles,
+                    t_ep.gecko_profiles,
+                    sel_zen,
+                    mappings,
+                    source_name=s_ep.display_name,
+                    target_name=t_ep.display_name,
+                )
             else:
                 tgt_path = (
                     str(select_zen_profile(t_ep.gecko_profiles, args.zen_profile).path)
@@ -10640,7 +11318,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     }
                     print(json.dumps(payload, indent=2, ensure_ascii=False))
                 else:
-                    print_scan_overview(s_ep.root_path, s_ep.chromium_profiles, t_ep.gecko_profiles, sel_zen, mappings)
+                    print_scan_overview(
+                        s_ep.root_path,
+                        s_ep.chromium_profiles,
+                        t_ep.gecko_profiles,
+                        sel_zen,
+                        mappings,
+                        source_name=s_ep.display_name,
+                        target_name=t_ep.display_name,
+                    )
                 return 0
 
             tgt_path = (
@@ -10711,7 +11397,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.json:
                 print(json.dumps([dataclasses.asdict(s) for s in catalog], indent=2, ensure_ascii=False))
             else:
-                print_sites_table(catalog, limit=args.limit)
+                print_sites_table(
+                    catalog,
+                    limit=args.limit,
+                    source_name=(s_ep.display_name if s_ep else "会话包"),
+                    target_name=(t_ep.display_name if t_ep else "目标"),
+                )
             return 0
 
         if args.command == "import":

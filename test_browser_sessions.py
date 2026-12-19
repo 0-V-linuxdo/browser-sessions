@@ -663,8 +663,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.1.2")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.1.2")
+        self.assertEqual(mod.TOOL_VERSION, "0.1.3")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.1.3")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -714,7 +714,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.1.2", html)
+            self.assertIn("v0.1.3", html)
             self.assertIn("自动关闭并重启目标浏览器", html)
             self.assertIn('id="openTargetBtn"', html)
             self.assertIn("/api/decode_bundle", html)
@@ -744,8 +744,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.1.2")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.1.2")
+        self.assertEqual(mod.TOOL_VERSION, "0.1.3")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.1.3")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -920,9 +920,10 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         chr_launcher = self.root / "relaunch_chr.sh"
         chr_launcher.write_text(
             "#!/bin/sh\n"
-            f'/usr/bin/python3 -c \'import sqlite3; c=sqlite3.connect({json.dumps(str(chr_def / "Network" / "Cookies"))}); '
+            f'/usr/bin/python3 -c \'import sqlite3,sys; c=sqlite3.connect({json.dumps(str(chr_def / "Network" / "Cookies"))}); '
             f'cnt=c.execute("SELECT COUNT(*) FROM cookies").fetchone()[0]; c.close(); '
-            f'open({json.dumps(str(relaunch_events))}, "a").write(str(cnt)+"\\n")\'\n'
+            f'arg=sys.argv[1] if len(sys.argv)>1 else ""; '
+            f'open({json.dumps(str(relaunch_events))}, "a").write(str(cnt)+("|"+arg if arg else "")+"\\n")\' "$@"\n'
             "/bin/sleep 30 >/dev/null 2>&1 &\n"
             "NEW_PID=$!\n"
             f'echo "$NEW_PID" >> {json.dumps(str(pid_registry))}\n'
@@ -944,6 +945,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             quit_target=True,
             relaunch_target=True,
             target_launch_hint=str(chr_launcher),
+            target_reopen_url="http://127.0.0.1:18924/?job=test123",
             explicit_passphrase=self.passphrase,
             target_explicit_passphrase="target-chr-pass",
         )
@@ -952,7 +954,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         self.assertTrue(rep_imp.target_relaunched)
         self.assertTrue(mod.is_chromium_running(chr_tgt))
         events_after_imp = relaunch_events.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(events_after_imp, ["2"])
+        self.assertEqual(events_after_imp, ["2|http://127.0.0.1:18924/?job=test123"])
 
         restored_bk, rb_relaunched = mod.rollback_any_target_with_status(
             str(chr_tgt),
@@ -964,7 +966,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         self.assertTrue(rb_relaunched)
         self.assertTrue(mod.is_chromium_running(chr_tgt))
         events_after_rb = relaunch_events.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(events_after_rb, ["2", "0"])
+        self.assertEqual(events_after_rb, ["2|http://127.0.0.1:18924/?job=test123", "0"])
 
         # 3. Gecko target: premature-quit guard when source passphrase fails BEFORE writing + auto-relaunch on valid import
         g_proc = subprocess.Popen(["/bin/sleep", "30"])
@@ -1062,9 +1064,63 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             with urllib.request.urlopen(sites_req, timeout=5) as sr:
                 sites_payload = json.loads(sr.read().decode("utf-8"))
             self.assertEqual(sites_payload["sites"][0]["base_domain"], "discord.com")
+
+            # Verify /?job=... query route returns HTTP 200 HTML and /api/job_status returns clean not_found
+            with urllib.request.urlopen(base_url + "/?job=nonexistent", timeout=5) as jr:
+                self.assertEqual(jr.status, 200)
+                self.assertIn("(当前浏览器)", jr.read().decode("utf-8"))
+            j_req = urllib.request.Request(
+                base_url + "/api/job_status",
+                data=json.dumps({"job_id": "nonexistent"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-C2F-Token": csrf},
+                method="POST",
+            )
+            with urllib.request.urlopen(j_req, timeout=5) as jsr:
+                self.assertEqual(json.loads(jsr.read().decode("utf-8"))["status"], "not_found")
         finally:
             server.shutdown()
             server.server_close()
+
+        # 5. Current-browser auto-detection (nested macOS Helpers + HTTP headers + unpinned GUI server)
+        self.assertEqual(
+            mod._identify_browser_id_from_exec_or_app(
+                "/Applications/Helium.app/Contents/Frameworks/Helium Framework.framework/Versions/159/Helpers/Helium Helper (Aperitif).app/Contents/MacOS/Helium Helper (Aperitif)"
+            ),
+            "helium",
+        )
+        self.assertEqual(
+            mod._identify_browser_id_from_exec_or_app(
+                "/Applications/ego lite.app/Contents/Frameworks/ego Framework.framework/Helpers/ego Helper (Aperitif Renderer).app/Contents/MacOS/ego Helper (Aperitif Renderer)"
+            ),
+            "ego-lite",
+        )
+        self.assertEqual(
+            mod._identify_browser_id_from_exec_or_app(
+                "/Applications/Firefox Nightly.app/Contents/MacOS/plugin-container.app/Contents/MacOS/plugin-container"
+            ),
+            "firefox",
+        )
+        self.assertEqual(
+            mod._identify_browser_id_from_exec_or_app("/Applications/Zen.app/Contents/MacOS/zen"),
+            "zen",
+        )
+        self.assertEqual(
+            mod._detect_http_request_browser_id(
+                ("192.0.2.1", 0),
+                {"User-Agent": "Mozilla/5.0 Gecko/20100101 Firefox/147.0", "Sec-CH-UA": ""},
+                {"arc", "helium", "firefox", "zen"},
+            ),
+            "firefox",
+        )
+        self.assertEqual(
+            mod._detect_http_request_browser_id(
+                ("192.0.2.1", 0),
+                {"User-Agent": "Mozilla/5.0 Chrome/147.0.0.0", "Sec-CH-UA": '"Chromium";v="147"', "X-Browser-Hint": "Chromium,Brave"},
+                {"arc", "brave", "chrome", "zen"},
+            ),
+            "brave",
+        )
+        self.assertIn("Library/Application Support/app.zen-browser.zen", mod.GECKO_SPECS_BY_ID["zen"].darwin_rels)
 
 
 if __name__ == "__main__":
