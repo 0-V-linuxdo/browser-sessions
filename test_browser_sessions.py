@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.4")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.4")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.5")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.5")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.4", html)
+            self.assertIn("v0.2.5", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.4")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.4")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.5")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.5")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -2354,6 +2354,45 @@ class Arc2ZenCookiesTests(unittest.TestCase):
 
         alt_svc = self.zen_prof_dir / "AlternateServices.txt"
         alt_svc.write_text("0\tdiscord.com:443\th3:443\n0\tgithub.com:443\th3:443\n", encoding="utf-8")
+        (self.zen_prof_dir / "prefs.js").write_text(
+            'user_pref("network.dns.disablePrefetch", true);\nuser_pref("network.http.max-persistent-connections-per-proxy", 32);\n',
+            encoding="utf-8",
+        )
+        zen_sess_payload = {
+            "tabs": [
+                {
+                    "entries": [
+                        {
+                            "url": "https://discord.com/channels/@me",
+                            "title": "Discord",
+                            "cacheKey": 99,
+                            "csp": "stale-csp",
+                            "docshellUUID": "{old-uuid}",
+                            "triggeringPrincipal_base64": '{"1":{"0":"https://discord.com/channels/@me"}}',
+                        }
+                    ],
+                    "index": 1,
+                    "pinned": True,
+                    "zenWorkspace": "{ws-fun}",
+                    "zenSyncId": "sync-discord-1",
+                    "groupId": "grp-1",
+                    "storage": {"https://discord.com": {"stale_ss": "1"}},
+                    "wireframe": {"rects": []},
+                    "_zenPinnedInitialState": {
+                        "entry": {"url": "https://discord.com/channels/@me", "title": "Discord", "cacheKey": 99, "csp": "stale-csp"}
+                    },
+                },
+                {
+                    "entries": [{"url": "https://github.com/notifications", "title": "GitHub", "cacheKey": 42}],
+                    "index": 1,
+                    "pinned": True,
+                    "storage": {"https://github.com": {"keep_gh": "1"}},
+                },
+            ]
+        }
+        (self.zen_prof_dir / "zen-sessions.jsonlz4").write_bytes(
+            compress_mozlz4_literals(json.dumps(zen_sess_payload).encode("utf-8"))
+        )
 
         # 4. Build Chromium source with Discord auth + Chromium-bound keys that must be stripped
         disc_src = self.root / "ArcDiscordV24"
@@ -2406,11 +2445,29 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             dry_run=False,
         )
 
-        # Verify cache2 surgical eviction & AlternateServices cleanup
+        # Verify cache2 surgical eviction, AlternateServices cleanup, proxy/H2-WS prefs & zen-sessions.jsonlz4 pinned tab sanitization
         self.assertFalse(e_disc.exists())
         self.assertFalse(e_cdn.exists())
         self.assertTrue(e_gh.exists())
         self.assertEqual(alt_svc.read_text(encoding="utf-8").strip(), "0\tgithub.com:443\th3:443")
+        prefs_after = (self.zen_prof_dir / "prefs.js").read_text(encoding="utf-8")
+        self.assertIn('user_pref("network.http.max-persistent-connections-per-proxy", 256);', prefs_after)
+        self.assertIn('user_pref("network.http.max-urgent-start-excessive-connections-per-host", 12);', prefs_after)
+        self.assertIn('user_pref("network.http.http2.websockets", false);', prefs_after)
+
+        zs_after = json.loads(mod.decompress_mozlz4((self.zen_prof_dir / "zen-sessions.jsonlz4").read_bytes()).decode("utf-8"))
+        d_tab_after = zs_after["tabs"][0]
+        gh_tab_after = zs_after["tabs"][1]
+        self.assertTrue(d_tab_after["pinned"])
+        self.assertEqual(d_tab_after["zenWorkspace"], "{ws-fun}")
+        self.assertEqual(d_tab_after["zenSyncId"], "sync-discord-1")
+        self.assertNotIn("storage", d_tab_after)
+        self.assertNotIn("wireframe", d_tab_after)
+        self.assertEqual(d_tab_after["entries"][0]["cacheKey"], 0)
+        self.assertNotIn("csp", d_tab_after["entries"][0])
+        self.assertNotIn("csp", d_tab_after["_zenPinnedInitialState"]["entry"])
+        self.assertEqual(gh_tab_after["entries"][0]["cacheKey"], 42)
+        self.assertIn("storage", gh_tab_after)
 
         # Verify stale Discord CacheStorage & IDB removed and QuotaManager cache.valid stayed 1!
         self.assertFalse((disc_origin_dir / "cache").exists())

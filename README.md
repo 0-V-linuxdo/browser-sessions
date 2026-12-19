@@ -1,4 +1,4 @@
-# browser-sessions — 跨浏览器全向登录会话 · 拓展与配置一键互导工作台 (v0.2.4)
+# browser-sessions — 跨浏览器全向登录会话 · 拓展与配置一键互导工作台 (v0.2.5)
 
 > 原 `arc2zen-cookies` / `chromium2firefox-sessions` 统一升级为 **`browser-sessions`**（采用 `0.x.x` 版本规范，保留 `chromium2firefox_sessions.py` 与 `arc2zen_cookies.py` 兼容入口）。
 
@@ -15,7 +15,7 @@
 - **便携会话包（Portable Session Bundle）**：
   支持将勾选站点的三层会话导出为无损代理安全 `.json` 或 `PBKDF2-HMAC-SHA256`（210,000 轮 Encrypt-then-MAC）加密 `.psb` 会话文件，并随时导回任意 Chromium 或 Firefox 浏览器。
 
-## 核心能力 (v0.2.4)
+## 核心能力 (v0.2.5)
 
 1. **拓展 + 对应配置 + 启停/权限/固定状态四向无损互导（`storage.local` + `storage.sync` + `IndexedDB` + 未开启态/隐私窗口/MV3 站点权限/工具栏固定）**
    - **跨内核智能匹配、通用词防撞库、官方 `browser-mappings` 与 MV3 安全转码直装**：内置 70+ 款主流拓展跨平台 ID 注册表（Violentmonkey、Tampermonkey、Stylus、uBlock Origin、Dark Reader、Bitwarden、1Password、小电视空降助手、Voyager、pakku、Read Frog、Immersive Translate、Vimium、Saladict、ZeroOmega、React/Vue DevTools 等）与 Mozilla AMO REST API v5（含 `browser-mappings/?browser=chrome` 映射表、精确全名优先双阶段校验与通用短词防误匹配保护）；目标为 Firefox / Zen Browser 时优先复用本机签名 `.xpi` 或下载校验 AMO `SHA-256` 签名包，对本地未打包 MV3 开发拓展及目标已开启 `xpinstall.signatures.required=false` 时的兼容 Chrome WebExtension 自动执行 Chromium MV3 → Gecko MV3 清单转码（`background.service_worker` → `background.scripts`、`userScripts` 移入 `optional_permissions`、规范化 `declarative_net_request` 与根路径 `/` 资源引用、校验 `_locales` 与 `default_locale` 一致性，自动拦截 `oauth2`/`offscreen`/`debugger` 等 Chrome 专有二进制/运行时拓展）并预分配 `extensions.webextensions.uuids` 实现零点击激活。
@@ -25,8 +25,8 @@
    - **HTTP Cookies（跨钥匙串重编码 + Schema 24 / Gecko Schema 16 双向对齐）**：在 `Helium → ego lite` 等同内核不同浏览器互导时，自动使用来源钥匙串读取并使用目标浏览器专属钥匙串（含 Chromium `meta.version >= 24` 的 32 字节 `SHA-256(host_key)` 域绑定前缀与空值 51 字节密文不变量）重编码写入；跨内核互导自动往返转换 CHIPS 分区（`top_frame_site_key` ↔ `^partitionKey`）与毫秒级过期时间。
    - **DOM `Local Storage`（LevelDB Castagnoli `CRC32C` ↔ Gecko LSNG + QuotaManager 零阻塞原位同步）**：内置完整 C++ LevelDB 32KB `CRC32C` 块读写器与 Gecko LSNG（Snappy + UTF-16LE/UTF-8 + `ls/usage` 一致性清理）双向引擎，无损保留非配对 UTF-16 代理项（Lone Surrogates），对已存在站点原位同步 `storage.sqlite` `origin.client_usages` 而保持 `cache.valid = 1`（彻底消除 500+ 站点与上千标签页配置下的 `QuotaManager` 30 秒冷启动锁库），自动恢复 Discord 网页版因活跃标签页 `hideToken()` 从磁盘暂删至内存的 LevelDB 预墓碑 `token`/`tokens`（同时剥离跨内核 `deviceProperties` / `gateway_encoding_override` / `ApexExperimentStore` 脏缓存并清理陈旧 `CacheStorage` 与 `cache2` HTTP 磁盘缓存，防止卡在 `"Did you know"` 加载屏），并支持 Telegram Web `/k/` 与 `/a/` 双端密钥自动互补。
    - **Firebase Auth (`firebaseLocalStorageDb`) 双向合成**：支持 Blink v21 / V8 `ValueSerializer`（`idb_cmp1` + `ExistsEntryKey` 版本索引）与 Gecko IndexedDB（Schema v432 + Snappy SpiderMonkey `JSStructuredClone v9`）双向无损读写。
-3. **零误伤瞬态 WAF 指纹全分区剥离 + `cache2` HTTP 磁盘缓存定向净化 + 20 组一级 SSO 关联主域自动联动**
-   - 默认跨全量 `originAttributes`（含 CHIPS `^partitionKey` 分区与多容器，兼容 `--no-cookies` 模式）剥离 `cf_clearance`、`__cf_bm`、`_cfuvid`、`_abck`、`acw_sc__v2` 等绑定旧浏览器指纹的瞬态反爬记录并定向清理目标系统 `cache2` 旧 HTML/字节码缓存（满 1 GiB 淘汰阈值时自动全清防 `Cache2 I/O` 阻塞），完整保留 `CF_Authorization`、`oai-did`、`_gh_sess`、`bili_jct`、`ct0` 等登录与设备信任凭证；内置 `discord.com ↔ discordapp.com ↔ discord.gg`、`chatgpt.com ↔ openai.com`、`google.com ↔ youtube.com`、`claude.ai ↔ claude.com`、`x.com ↔ twitter.com` 等 20 组 SSO 主域自动联动。
+3. **零误伤瞬态 WAF 指纹全分区剥离 + `cache2` / `SessionStore` 固定标签定向净化 + 本地代理连接池扩容 + 20 组一级 SSO 联动**
+   - 默认跨全量 `originAttributes`（含 CHIPS `^partitionKey` 分区与多容器，兼容 `--no-cookies` 模式）剥离 `cf_clearance`、`__cf_bm`、`_cfuvid`、`_abck`、`acw_sc__v2` 等绑定旧浏览器指纹的瞬态反爬记录，定向清理目标系统 `cache2` 旧 HTML/字节码缓存与 `zen-sessions.jsonlz4` / `recovery.jsonlz4` 中对应站点的旧 `sessionStorage` / `cacheKey` / `csp` 状态（100% 保留 Zen 工作区、固定状态与 `zenSyncId`），并自动将 Gecko 本地代理连接池上限调优至 `256` 且关闭代理下的 `network.http.http2.websockets` 多路复用死锁（防止多标签页与后台脚本请求占满 32 槽位饿死 Discord WebSocket 网关）；内置 `discord.com ↔ discordapp.com ↔ discord.gg`、`chatgpt.com ↔ openai.com`、`google.com ↔ youtube.com`、`claude.ai ↔ claude.com`、`x.com ↔ twitter.com` 等 20 组 SSO 主域自动联动。
 4. **全视口自适应可视化工作台（`--gui` 站点会话 / 拓展与配置双视图）、生命周期自动重启与双向 SHA-256 快照回滚**
    - 单屏桌面全高布局（左上角整合来源/互换/目标/配置/运行状态路由栏，打开页面通过本地回环连接进程归属自动将**当前访问浏览器设为默认目标浏览器**并标注 `(当前浏览器)`，同时按真实登录态丰富度自动选取另一款活跃主力浏览器作为默认来源；列表区自适应撑满视口无底部留白与无横向溢出，零 Emoji、零渐变），支持直接加载明文 `.json` 与口令保护 `.psb` 会话包；当目标浏览器处于运行状态（包括默认向当前浏览器自身导入或回滚）时，确认后均在完成源端解密后自动优雅关闭目标浏览器、清理残留死锁与崩溃恢复弹窗标记，并在写入完成后自动重启恢复结果报告页（CLI 可加 `--no-relaunch` 保持关闭，或加 `--open-target` / 点击面板「启动目标浏览器」一键拉起原本未运行的浏览器）。
 

@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.2.4"
+TOOL_VERSION = "0.2.5"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -621,6 +621,25 @@ def decompress_mozlz4(data: bytes) -> bytes:
 
     if len(out) != expected_size:
         raise ValueError(f"mozLz4 uncompressed size mismatch: got {len(out)}, expected {expected_size}")
+    return bytes(out)
+
+
+def compress_mozlz4_literals(raw: bytes) -> bytes:
+    """Encode raw bytes into a valid single-block Mozilla `mozLz40\\0` payload (zero external deps)."""
+    n = len(raw)
+    out = bytearray(b"mozLz40\x00" + struct.pack("<I", n))
+    if n == 0:
+        return bytes(out)
+    if n < 15:
+        out.append(n << 4)
+    else:
+        out.append(0xF0)
+        rem = n - 15
+        while rem >= 255:
+            out.append(255)
+            rem -= 255
+        out.append(rem)
+    out.extend(raw)
     return bytes(out)
 
 
@@ -4936,10 +4955,14 @@ def create_zen_backup(
         "storage.sqlite",
         "storage.sqlite-wal",
         "storage.sqlite-shm",
+        "prefs.js",
+        "zen-sessions.jsonlz4",
+        "sessionstore.jsonlz4",
+        "sessionstore-backups/recovery.jsonlz4",
+        "sessionstore-backups/recovery.baklz4",
     ]
     if include_extensions:
         core_files.extend([
-            "prefs.js",
             "extensions.json",
             "extension-preferences.json",
             "addonStartup.json.lz4",
@@ -4951,7 +4974,7 @@ def create_zen_backup(
             clean_nm = Path(xpi_nm).name
             if clean_nm:
                 core_files.append(f"extensions/{clean_nm}")
-    for rel in core_files:
+    for rel in dict.fromkeys(core_files):
         src = zen_profile.path / rel
         if src.is_file():
             dst = backup_dir / rel
@@ -5178,6 +5201,206 @@ def purge_gecko_http_cache2(
             pass
 
     return removed
+
+
+def ensure_gecko_proxy_websocket_prefs(zen_profile_dir: Path, *, dry_run: bool = False) -> bool:
+    """Harden Gecko proxy connection pool & HTTP/2 WebSocket preferences in `prefs.js`.
+
+    In profiles with hundreds/thousands of restored tabs, active WebExtensions, or background userscript
+    fetches routed through a local proxy (e.g. Clash/Mihomo `127.0.0.1:7897`), Gecko's default
+    `network.http.max-persistent-connections-per-proxy = 32` (Bugzilla 423377), half-upgraded WebSocket
+    pool retention (Bugzilla 2051402), and HTTP/2 WebSocket Extended CONNECT coalescing over proxies
+    (`network.http.http2.websockets = true`, Bugzilla 1655372 / 1698307) starve `wss://gateway.discord.gg`
+    and leave Discord Web stuck on `"Did you know"`.
+    """
+    prefs_p = zen_profile_dir / "prefs.js"
+    if not prefs_p.is_file():
+        return False
+    try:
+        raw_text = prefs_p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+    target_min_ints = {
+        "network.http.max-persistent-connections-per-proxy": 256,
+        "network.http.max-urgent-start-excessive-connections-per-host": 12,
+    }
+    existing_ints: Dict[str, int] = {}
+    existing_h2_ws: Optional[bool] = None
+    kept_lines: List[str] = []
+
+    pref_re = re.compile(r'^\s*user_pref\(\s*"([^"]+)"\s*,\s*([^)]+?)\s*\)\s*;\s*$')
+    for ln in raw_text.splitlines():
+        m = pref_re.match(ln)
+        if m:
+            pk, pv = m.group(1), m.group(2).strip()
+            if pk in target_min_ints:
+                try:
+                    val_i = int(pv)
+                    existing_ints[pk] = max(existing_ints.get(pk, val_i), val_i)
+                    continue
+                except ValueError:
+                    continue
+            elif pk == "network.http.http2.websockets":
+                existing_h2_ws = (pv.lower() == "true")
+                continue
+        kept_lines.append(ln)
+
+    desired_proxy = max(existing_ints.get("network.http.max-persistent-connections-per-proxy", 0), 256)
+    desired_urgent = max(existing_ints.get("network.http.max-urgent-start-excessive-connections-per-host", 0), 12)
+    already_optimal = (
+        existing_ints.get("network.http.max-persistent-connections-per-proxy") == desired_proxy
+        and existing_ints.get("network.http.max-urgent-start-excessive-connections-per-host") == desired_urgent
+        and existing_h2_ws is False
+    )
+    if already_optimal:
+        return False
+    if dry_run:
+        return True
+
+    kept_lines.append(f'user_pref("network.http.max-persistent-connections-per-proxy", {desired_proxy});')
+    kept_lines.append(f'user_pref("network.http.max-urgent-start-excessive-connections-per-host", {desired_urgent});')
+    kept_lines.append('user_pref("network.http.http2.websockets", false);')
+    tmp_pf = zen_profile_dir / f".prefs.js.proxy-tmp-{os.getpid()}"
+    tmp_pf.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        tmp_pf.chmod(0o600)
+    os.replace(tmp_pf, prefs_p)
+    return True
+
+
+def _sanitize_gecko_session_entry_dict(entry: Dict[str, Any]) -> Dict[str, Any]:
+    clean: Dict[str, Any] = {
+        "url": entry.get("url", ""),
+        "title": entry.get("title", entry.get("url", "")),
+        "cacheKey": 0,
+        "triggeringPrincipal_base64": entry.get("triggeringPrincipal_base64", '{"3":{}}'),
+    }
+    if "persist" in entry:
+        clean["persist"] = entry["persist"]
+    if "hasUserInteraction" in entry:
+        clean["hasUserInteraction"] = entry["hasUserInteraction"]
+    return clean
+
+
+def sanitize_gecko_sessionstore_for_domains(
+    zen_profile_dir: Path,
+    target_base_domains: Optional[Set[str]] = None,
+    *,
+    dry_run: bool = False,
+) -> int:
+    """Sanitize stale tab-level `sessionStorage` (`storage`), `cacheKey`, `csp`, `wireframe`, and
+    `structuredCloneState` inside `zen-sessions.jsonlz4`, `sessionstore.jsonlz4`, and
+    `sessionstore-backups/recovery*.jsonlz4` for migrated domains while preserving 100% of Zen
+    workspace/pinned/sync metadata (`zenWorkspace`, `pinned`, `zenEssential`, `zenSyncId`, `groupId`)."""
+    expanded_domains: Optional[Set[str]] = None
+    if target_base_domains is not None:
+        expanded_domains = set()
+        for raw_bd in target_base_domains:
+            bd = strip_brackets_and_dots(raw_bd).lower()
+            if not bd:
+                continue
+            expanded_domains.add(bd)
+            t1, _ = get_sso_companion_domains(bd)
+            for peer in t1:
+                expanded_domains.add(peer.lower())
+        if not expanded_domains:
+            return 0
+
+    def _matches_url(u: Any) -> bool:
+        if not isinstance(u, str) or not u.startswith(("http://", "https://")):
+            return False
+        if expanded_domains is None:
+            return True
+        host = (urllib.parse.urlsplit(u).hostname or "").lower()
+        bd = compute_base_domain(host)
+        return bool(bd and bd in expanded_domains)
+
+    def _sanitize_tab(tab: Any) -> bool:
+        if not isinstance(tab, dict):
+            return False
+        entries = tab.get("entries")
+        if not isinstance(entries, list) or not entries:
+            return False
+        idx = max(0, min(int(tab.get("index", 1) or 1) - 1, len(entries) - 1))
+        cur_entry = entries[idx] if isinstance(entries[idx], dict) else {}
+        if not _matches_url(cur_entry.get("url")) and not any(
+            isinstance(e, dict) and _matches_url(e.get("url")) for e in entries
+        ):
+            return False
+
+        target_entry = (
+            cur_entry
+            if _matches_url(cur_entry.get("url"))
+            else next((e for e in reversed(entries) if isinstance(e, dict) and _matches_url(e.get("url"))), cur_entry)
+        )
+        clean_entry = _sanitize_gecko_session_entry_dict(target_entry)
+        had_dirty_tab_fields = any(k in tab for k in ("storage", "wireframe", "formdata", "scroll", "presState"))
+        had_dirty_entry = (entries != [clean_entry]) or (tab.get("index") != 1)
+
+        init_state = tab.get("_zenPinnedInitialState")
+        had_dirty_init = False
+        if isinstance(init_state, dict) and isinstance(init_state.get("entry"), dict):
+            if _matches_url(init_state["entry"].get("url")):
+                clean_init_e = _sanitize_gecko_session_entry_dict(init_state["entry"])
+                if init_state["entry"] != clean_init_e:
+                    had_dirty_init = True
+                    if not dry_run:
+                        init_state["entry"] = clean_init_e
+
+        if not (had_dirty_tab_fields or had_dirty_entry or had_dirty_init):
+            return False
+        if not dry_run:
+            tab["entries"] = [clean_entry]
+            tab["index"] = 1
+            for k_drop in ("storage", "wireframe", "formdata", "scroll", "presState"):
+                tab.pop(k_drop, None)
+        return True
+
+    sanitized_tabs = 0
+    rel_candidates = (
+        "zen-sessions.jsonlz4",
+        "sessionstore.jsonlz4",
+        "sessionstore-backups/recovery.jsonlz4",
+        "sessionstore-backups/recovery.baklz4",
+    )
+    for rel in rel_candidates:
+        sp = zen_profile_dir / rel
+        if not sp.is_file():
+            continue
+        try:
+            raw_json = decompress_mozlz4(sp.read_bytes())
+            data = json.loads(raw_json.decode("utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        file_changed = 0
+        for win in data.get("windows") or []:
+            if isinstance(win, dict):
+                for t in win.get("tabs") or []:
+                    if _sanitize_tab(t):
+                        file_changed += 1
+        for t in data.get("tabs") or []:
+            if _sanitize_tab(t):
+                file_changed += 1
+
+        if file_changed > 0:
+            sanitized_tabs += file_changed
+            if not dry_run:
+                encoded_json = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                compressed = compress_mozlz4_literals(encoded_json)
+                # Self-verify round-trip before atomic replace
+                if decompress_mozlz4(compressed) != encoded_json:
+                    raise MigrationError(f"mozLz4 会话文件回写自检失败: {sp.name}", "verify_failed")
+                tmp_sp = sp.parent / f".{sp.name}.tmp-{os.getpid()}"
+                tmp_sp.write_bytes(compressed)
+                if os.name != "nt":
+                    tmp_sp.chmod(0o600)
+                os.replace(tmp_sp, sp)
+
+    return sanitized_tabs
 
 
 def list_zen_backups(zen_profile: ZenProfileInfo) -> List[Path]:
@@ -6097,6 +6320,8 @@ def _run_chromium_to_gecko_migration(
                 else None
             )
             purge_gecko_http_cache2(zen_prof.path, target_base_domains=cache_bds, dry_run=False)
+            sanitize_gecko_sessionstore_for_domains(zen_prof.path, target_base_domains=cache_bds, dry_run=False)
+            ensure_gecko_proxy_websocket_prefs(zen_prof.path, dry_run=False)
         if include_extensions and batches:
             ext_results = apply_extensions_to_gecko(
                 src_ep_for_ext,
@@ -13826,6 +14051,8 @@ def run_universal_session_migration(
                 else None
             )
             purge_gecko_http_cache2(tgt_zp.path, target_base_domains=u_cache_bds, dry_run=False)
+            sanitize_gecko_sessionstore_for_domains(tgt_zp.path, target_base_domains=u_cache_bds, dry_run=False)
+            ensure_gecko_proxy_websocket_prefs(tgt_zp.path, dry_run=False)
         if include_extensions and g_batches:
             g_ext_results = apply_extensions_to_gecko(
                 src_ep,
