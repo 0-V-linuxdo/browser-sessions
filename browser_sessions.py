@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-browser_sessions.py — Universal Chromium & Firefox/Gecko Session Migrator & Archive Tool (v0.1.3)
+browser_sessions.py — Universal Chromium & Firefox/Gecko Session Migrator & Archive Tool (v0.2.1)
 Supports Google Chrome, Arc, Brave, Microsoft Edge, Helium, Dia, Vivaldi & Chromium
   -> Mozilla Firefox, Zen Browser, Floorp, LibreWolf & Waterfox.
 Modeled after Ardia Browser's open-source Rust migration pipeline (ardia-browser/ardia).
@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.2.0"
+TOOL_VERSION = "0.2.1"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -5512,6 +5512,7 @@ def _run_chromium_to_gecko_migration(
                 conflict_policy=conflict_policy,
                 now_us=now_us,
                 dry_run=dry_run,
+                backup_dir=backup_dir,
             )
         write_ok = not dry_run
     finally:
@@ -7936,18 +7937,23 @@ def _identify_browser_id_from_exec_or_app(exec_or_app_path: str) -> Optional[str
 _SYS_DEFAULT_BROWSER_CACHE: Tuple[float, Optional[str]] = (0.0, None)
 _RUNNING_BROWSERS_CACHE: Tuple[float, Set[str]] = (0.0, set())
 _EXT_STORAGE_SUMMARY_CACHE: Dict[str, Tuple[Any, ...]] = {}
+_EXT_DOM_LS_CACHE: Dict[str, Tuple[Any, Dict[str, Dict[str, str]]]] = {}
 _LOCAL_PEER_EXT_INDEX_CACHE: Tuple[float, Dict[str, Any]] = (0.0, {})
 _AMO_LOOKUP_CACHE: Dict[str, Optional[Dict[str, Any]]] = {}
+_AMO_CHROME_MAPPINGS_CACHE: Tuple[float, Optional[Dict[str, str]]] = (0.0, None)
 
 
 def clear_runtime_caches(*, running_only: bool = False) -> None:
-    global _SYS_DEFAULT_BROWSER_CACHE, _RUNNING_BROWSERS_CACHE, _LOCAL_PEER_EXT_INDEX_CACHE
+    global _SYS_DEFAULT_BROWSER_CACHE, _RUNNING_BROWSERS_CACHE, _LOCAL_PEER_EXT_INDEX_CACHE, _AMO_CHROME_MAPPINGS_CACHE
     with _CACHE_LOCK:
         _RUNNING_BROWSERS_CACHE = (0.0, set())
         if not running_only:
             _SYS_DEFAULT_BROWSER_CACHE = (0.0, None)
             _LOCAL_PEER_EXT_INDEX_CACHE = (0.0, {})
+            _AMO_CHROME_MAPPINGS_CACHE = (0.0, None)
+            _AMO_LOOKUP_CACHE.clear()
             _EXT_STORAGE_SUMMARY_CACHE.clear()
+            _EXT_DOM_LS_CACHE.clear()
             _ENDPOINT_RICHNESS_CACHE.clear()
             _LS_CACHE.clear()
             _FIREBASE_IDB_CACHE.clear()
@@ -8835,17 +8841,25 @@ KNOWN_CROSS_BROWSER_EXTENSIONS: Tuple[Tuple[str, Tuple[str, ...], Optional[str],
     ("Kagi Translate", ("alblebhaoakdgapamjdifdfnaicpnklm",), "{bd6be57d-91d7-41d2-b61d-3ba20f7942e5}", "kagi-translate"),
     ("DeepL Translate", ("cofdbpoegempjloogbagkncekinflcnj",), None, "deepl-translate"),
     ("欧路翻译", ("djbfechcnkppbknmlhfcaoifgnicolin",), "{20c4c749-556c-4659-8827-16dfaf0601f9}", None),
-    ("Read Frog", ("modkelfkcfjpgbfmnbnllalkiogfofhb",), "{bd311a81-4530-4fcc-9178-74006155461b}", None),
+    ("Read Frog", ("modkelfkcfjpgbfmnbnllalkiogfofhb",), "{bd311a81-4530-4fcc-9178-74006155461b}", "read-frog-open-ai-translator"),
+    ("Saladict", ("cdonnmffkdaoajfknoeeecmchibpmkmg",), "ext-saladict@crimx.com", "ext-saladict"),
     ("SponsorBlock", ("mnjggcdmjocbbbhaepdhchncahnbgone",), "sponsorBlocker@ajay.app", "sponsorblock"),
+    ("小电视空降助手", ("eaoelafamejbnggahofapllmfhlhajdd",), "{a5d2d894-e83a-4cee-b842-0a5f1cb85ee9}", "小电视空降助手"),
     ("DeArrow", ("enamippconapkdmgfgjchkhakpfinmaj",), "deArrow@ajay.app", "dearrow"),
     ("Return YouTube Dislike", ("gebbhagfogifgggkldgodflihgfeippi",), "{762f9885-5a13-4abd-9c77-433dcd38b8fd}", "return-youtube-dislikes"),
     ("Thumbnail Rating Bar for YouTube", ("cmlddjbnoehmihdmfhaacemlpgfbpoeb",), "{75ae8986-4c3e-4a52-a256-f8496f6a1fa8}", "youtube-thumbnail-rating-bar"),
     ("Enhancer for YouTube", ("ponfpcnoihfmfllpaingbgckeeldkhle",), "enhancerforyoutube@maximerf.addons.mozilla.org", "enhancer-for-youtube"),
-    ("UnTrap for YouTube", ("enboaomnljigfhfjfoalacienlhjlfil",), "{2662ff67-b302-4363-95f3-b050218bd72c}", None),
-    ("YouTube Anti Translate", ("ndpmhjnlfkgfalaieeneneenijondgag",), "youtube-anti-translate-mv3@namakeingo.co.uk", None),
+    ("UnTrap for YouTube", ("enboaomnljigfhfjfoalacienlhjlfil",), "{2662ff67-b302-4363-95f3-b050218bd72c}", "untrap-for-youtube"),
+    ("YouTube Anti Translate", ("ndpmhjnlfkgfalaieeneneenijondgag",), "youtube-anti-translate-mv3@namakeingo.co.uk", "youtube-anti-translate"),
     ("BiliScope", ("ekmbchepcdggpcbdpjpijphjiiiimfga",), "{7da5011d-0496-4632-8408-e0da16b8c59f}", None),
     ("pakku", ("jklfcpboamajpiikgkbjcnnnnooefbhh",), "{646d57f4-d65c-4f0d-8e80-5800b92cfdaa}", "pakkujs"),
+    ("BewlyBewly", ("bbbiejemhfihiooipfcjmjmbfdmobobp",), None, "bewlybewly"),
+    ("BewlyCat", ("oopkfefbgecikmfbbapnlpjidoomhjpl",), None, "bewlycat"),
     ("LinuxDo Scripts", ("fbgblmjbeebanackldpbmpacppflgmlj",), "{d4088d49-04d5-4f7c-aa50-a1b10aa5b07f}", None),
+    ("Voyager", ("iifacdnjakkhjjiengaffnegbndgingi",), "gemini-voyager@nagi-ovo", "gemini-voyager"),
+    ("Anything Copilot", ("lilckelmopbcffmglfmfhelaajhjpcff",), "@anythingcopilot", "anything-copilot"),
+    ("ZeroOmega", ("pfnededegaaopdmhkdmcofjmoldfiped",), "suziwen1@gmail.com", "zeroomega"),
+    ("Header Editor", ("eningockdidmgiojffjmkdblpjocbhgh",), "headereditor-amo@addon.firefoxcn.net", "header-editor"),
     ("Refined GitHub", ("hlepfoohegkhhmjieoechaddaejaokhf",), "{a4c4eda4-fb84-4a84-b4a1-f7c1cbf2a1ad}", "refined-github-"),
     ("SingleFile", ("mpiodijhokgodhhofbcjdecpffjipkle",), "{531906d3-e22f-4a6c-a102-8057b88a1a63}", "single-file"),
     ("Privacy Badger", ("pkehgijcmpdhfbdbbnkijodmdjhbjlgp",), "jid1-MnnxcxisBPnSXQ@jetpack", "privacy-badger17"),
@@ -9878,7 +9892,11 @@ def scan_any_extension_catalog(
                 can_mig = True
             elif item.get("is_unpacked") and gecko_allows_unsigned:
                 inst_mode = "unpacked_repack"
-                inst_label = "未打包拓展打包 .xpi 直装 + 配置"
+                inst_label = "未打包拓展转码 MV3 .xpi 直装 + 配置"
+                can_mig = True
+            elif gecko_allows_unsigned and _can_repack_chromium_ext_for_gecko(item.get("ext_dir")):
+                inst_mode = "amo_auto"
+                inst_label = "导入时 AMO 检索（无则本地 MV3 转码 .xpi 直装）"
                 can_mig = True
             else:
                 inst_mode = "amo_auto"
@@ -9983,6 +10001,49 @@ def _unwrap_chromium_blink_idb_value(
     return None if dec is _V8_UNDEF else dec
 
 
+def _get_chromium_profile_ext_dom_storage(profile_dir: Path) -> Dict[str, Dict[str, str]]:
+    """Read all `_chrome-extension://<crx_id>` DOM Local Storage entries once per profile (cached by mtime/size)."""
+    ls_dir = profile_dir / "Local Storage" / "leveldb"
+    if not ls_dir.is_dir():
+        return {}
+    sig_parts: List[Tuple[str, int, int]] = []
+    try:
+        for f in sorted(ls_dir.iterdir()):
+            if f.is_file() and f.suffix in (".ldb", ".sst", ".log", ""):
+                st = f.stat()
+                sig_parts.append((f.name, int(st.st_mtime_ns), int(st.st_size)))
+    except OSError:
+        return {}
+    cache_k = str(ls_dir)
+    sig = tuple(sig_parts)
+    with _CACHE_LOCK:
+        cached = _EXT_DOM_LS_CACHE.get(cache_k)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+
+    by_ext: Dict[str, Dict[str, str]] = {}
+    pfx = b"_chrome-extension://"
+    for k_b, v_b in _read_all_leveldb_live_entries(ls_dir).items():
+        if not k_b.startswith(pfx):
+            continue
+        nul = k_b.find(b"\x00", len(pfx))
+        if nul <= len(pfx):
+            continue
+        cid = k_b[len(pfx) : nul].decode("ascii", errors="ignore").lower()
+        if not cid:
+            continue
+        ks = decode_chromium_domstorage_string(k_b[nul + 1 :])
+        vs = decode_chromium_domstorage_string(v_b)
+        if ks is not None and vs is not None:
+            by_ext.setdefault(cid, {})[ks] = vs
+
+    with _CACHE_LOCK:
+        if len(_EXT_DOM_LS_CACHE) >= 32:
+            _EXT_DOM_LS_CACHE.clear()
+        _EXT_DOM_LS_CACHE[cache_k] = (sig, by_ext)
+    return by_ext
+
+
 def read_chromium_extension_config(
     profile_dir: Path,
     crx_id: str,
@@ -10014,16 +10075,8 @@ def read_chromium_extension_config(
             except Exception:
                 continue
 
-    # Read chrome-extension://<crx_id> keys from Local Storage/leveldb if any
-    ls_dir = profile_dir / "Local Storage" / "leveldb"
-    if ls_dir.is_dir():
-        ext_prefix = f"_chrome-extension://{crx_id}\x00".encode("utf-8")
-        for k_b, v_b in _read_all_leveldb_live_entries(ls_dir).items():
-            if k_b.startswith(ext_prefix):
-                ks = decode_chromium_domstorage_string(k_b[len(ext_prefix) :])
-                vs = decode_chromium_domstorage_string(v_b)
-                if ks is not None and vs is not None:
-                    ext_ls[ks] = vs
+    # Read chrome-extension://<crx_id> keys from cached per-profile Local Storage/leveldb index
+    ext_ls = dict(_get_chromium_profile_ext_dom_storage(profile_dir).get(crx_id.lower()) or {})
 
     # Extract Stylus `stylish` IndexedDB userstyles if present
     idb_ldb = profile_dir / "IndexedDB" / f"chrome-extension_{crx_id}_0.indexeddb.leveldb"
@@ -10179,27 +10232,83 @@ def _bridge_stylus_styles_into_storage_local(storage_local: Dict[str, Any], styl
     return bridged
 
 
+def _fetch_amo_json(url: str, headers: Dict[str, str], *, timeout: float = 8.0, retries: int = 2) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Return `(json_obj_or_None, had_transient_network_error)`."""
+    import urllib.error
+
+    last_transient = False
+    for attempt in range(max(1, retries)):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8")), False
+        except urllib.error.HTTPError as he:
+            if he.code in (400, 401, 403, 404, 410):
+                return None, False
+            last_transient = True
+        except Exception:
+            last_transient = True
+        if attempt + 1 < retries:
+            time.sleep(0.25)
+    return None, last_transient
+
+
+def _get_amo_chrome_browser_mappings(headers: Dict[str, str]) -> Dict[str, str]:
+    """Fetch AMO official `browser-mappings/?browser=chrome` (`crx_id -> gecko_guid`), cached 10 minutes."""
+    global _AMO_CHROME_MAPPINGS_CACHE
+    now_m = time.monotonic()
+    with _CACHE_LOCK:
+        if _AMO_CHROME_MAPPINGS_CACHE[1] is not None and (now_m - _AMO_CHROME_MAPPINGS_CACHE[0]) < 600.0:
+            return _AMO_CHROME_MAPPINGS_CACHE[1]
+
+    mapping: Dict[str, str] = {}
+    next_url: Optional[str] = "https://addons.mozilla.org/api/v5/addons/browser-mappings/?browser=chrome&page_size=100"
+    had_err = False
+    pages = 0
+    while next_url and pages < 5:
+        pages += 1
+        data, net_err = _fetch_amo_json(next_url, headers, timeout=6.0, retries=2)
+        if data is None:
+            had_err = net_err
+            break
+        for row in (data.get("results") or []):
+            if isinstance(row, dict) and row.get("extension_id") and row.get("addon_guid"):
+                mapping[str(row["extension_id"]).strip().lower()] = str(row["addon_guid"]).strip()
+        nxt = data.get("next")
+        next_url = str(nxt) if (isinstance(nxt, str) and nxt.startswith("https://addons.mozilla.org/")) else None
+
+    if not had_err or mapping:
+        with _CACHE_LOCK:
+            _AMO_CHROME_MAPPINGS_CACHE = (now_m, mapping)
+    return mapping
+
+
 def _lookup_amo_addon(
     *,
     slug_or_guid: Optional[str] = None,
     search_name: Optional[str] = None,
     homepage_url: str = "",
+    crx_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    cache_k = f"{slug_or_guid or ''}||{search_name or ''}"
+    cache_k = f"{slug_or_guid or ''}||{search_name or ''}||{crx_id or ''}"
     with _CACHE_LOCK:
         if cache_k in _AMO_LOOKUP_CACHE:
             return _AMO_LOOKUP_CACHE[cache_k]
 
     headers = {"User-Agent": f"browser-sessions/{TOOL_VERSION} (Extension-Migrator)", "Accept": "application/json"}
     result: Optional[Dict[str, Any]] = None
+    had_transient_err = False
 
-    if slug_or_guid:
-        enc_k = urllib.parse.quote(slug_or_guid, safe="")
+    eff_slug_or_guid = slug_or_guid
+    if not eff_slug_or_guid and crx_id:
+        eff_slug_or_guid = _get_amo_chrome_browser_mappings(headers).get(crx_id.strip().lower())
+
+    if eff_slug_or_guid:
+        enc_k = urllib.parse.quote(eff_slug_or_guid, safe="")
         url = f"https://addons.mozilla.org/api/v5/addons/addon/{enc_k}/"
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+        data, net_err = _fetch_amo_json(url, headers, timeout=8.0, retries=2)
+        had_transient_err = had_transient_err or net_err
+        if isinstance(data, dict):
             f_obj = ((data.get("current_version") or {}).get("file") or {})
             if data.get("guid") and f_obj.get("url"):
                 result = {
@@ -10209,18 +10318,15 @@ def _lookup_amo_addon(
                     "url": str(f_obj["url"]),
                     "hash": str(f_obj.get("hash") or ""),
                 }
-        except Exception:
-            result = None
 
     if result is None and search_name:
         q = urllib.parse.quote(search_name.strip())
         s_url = f"https://addons.mozilla.org/api/v5/addons/search/?q={q}&app=firefox&type=extension&page_size=6"
         norm_target_nm = _normalize_ext_match_name(search_name)
         norm_target_hp = _normalize_ext_homepage(homepage_url)
-        try:
-            req = urllib.request.Request(s_url, headers=headers)
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                s_data = json.loads(resp.read().decode("utf-8"))
+        s_data, net_err = _fetch_amo_json(s_url, headers, timeout=8.0, retries=2)
+        had_transient_err = had_transient_err or net_err
+        if isinstance(s_data, dict):
             for cand in (s_data.get("results") or []):
                 if not isinstance(cand, dict):
                     continue
@@ -10248,11 +10354,10 @@ def _lookup_amo_addon(
                         "hash": str(f_obj.get("hash") or ""),
                     }
                     break
-        except Exception:
-            result = None
 
-    with _CACHE_LOCK:
-        _AMO_LOOKUP_CACHE[cache_k] = result
+    if result is not None or not had_transient_err:
+        with _CACHE_LOCK:
+            _AMO_LOOKUP_CACHE[cache_k] = result
     return result
 
 
@@ -10279,26 +10384,246 @@ def _download_verified_amo_xpi(amo_meta: Dict[str, Any], dest_xpi: Path) -> bool
     return True
 
 
-def _package_unpacked_dir_as_xpi(src_dir: Path, gecko_id: str, dest_xpi: Path) -> bool:
-    mf_path = src_dir / "manifest.json"
-    if not mf_path.is_file():
+_CHROMIUM_ONLY_MANIFEST_KEYS: Tuple[str, ...] = (
+    "key",
+    "update_url",
+    "differential_fingerprint",
+    "minimum_chrome_version",
+    "version_name",
+    "externally_connectable",
+    "tts_engine",
+    "file_browser_handlers",
+    "nacl_modules",
+    "platforms",
+    "requirements",
+    "offscreen",
+    "storage",
+)
+
+_CHROMIUM_ONLY_PERMISSIONS: Set[str] = {
+    "contentSettings",
+    "debugger",
+    "sidePanel",
+    "offscreen",
+    "background",
+    "system.cpu",
+    "system.memory",
+    "system.storage",
+    "system.display",
+    "favicon",
+    "gcm",
+    "tabCapture",
+    "desktopCapture",
+    "pageCapture",
+    "printing",
+    "printingMetrics",
+    "processes",
+    "ttsEngine",
+    "vpnProvider",
+    "wallpaper",
+    "certificateProvider",
+    "documentScan",
+    "fileBrowserHandler",
+    "fileSystemProvider",
+    "loginState",
+    "platformKeys",
+    "power",
+    "serial",
+    "hid",
+    "usb",
+    "bluetooth",
+}
+
+
+def _norm_zip_rel_path(val: Any) -> Any:
+    if not isinstance(val, str):
+        return val
+    s = val.strip()
+    if s.startswith(("http://", "https://", "data:", "moz-extension://", "chrome-extension://")):
+        return s
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.lstrip("/")
+    return s or val
+
+
+def _can_repack_chromium_ext_for_gecko(src_dir: Any) -> bool:
+    if not src_dir:
         return False
-    mf = json.loads(mf_path.read_text(encoding="utf-8", errors="replace"))
+    p = Path(src_dir)
+    mf_p = p / "manifest.json"
+    if not mf_p.is_file():
+        return False
+    try:
+        mf = json.loads(mf_p.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(mf, dict):
+            return False
+        if mf.get("nacl_modules") or mf.get("tts_engine") or (mf.get("devtools_page") and not (
+            mf.get("action") or mf.get("browser_action") or mf.get("content_scripts") or mf.get("background")
+        )):
+            return False
+        perms = {str(x) for x in (mf.get("permissions") or []) if isinstance(x, str)}
+        if ("debugger" in perms or "offscreen" in perms or "tabCapture" in perms or "desktopCapture" in perms) and not (
+            (p / "background.js").is_file() and "globalThis.browser" in (p / "background.js").read_text(encoding="utf-8", errors="ignore")[:2048]
+        ):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _transcode_chromium_manifest_for_gecko(
+    raw_mf: Dict[str, Any],
+    gecko_id: str,
+    src_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Transcode a Chromium MV2/MV3 `manifest.json` into a valid Firefox/Gecko WebExtension manifest."""
+    mf = json.loads(json.dumps(raw_mf))
+
+    if isinstance(mf.get("side_panel"), dict) and mf["side_panel"].get("default_path") and "sidebar_action" not in mf:
+        sp_path = _norm_zip_rel_path(mf["side_panel"]["default_path"])
+        if isinstance(sp_path, str) and sp_path:
+            mf["sidebar_action"] = {
+                "default_panel": sp_path,
+                "default_title": str(mf.get("name") or ""),
+            }
+    mf.pop("side_panel", None)
+
+    for ck in _CHROMIUM_ONLY_MANIFEST_KEYS:
+        mf.pop(ck, None)
+
+    if mf.get("incognito") == "split":
+        mf.pop("incognito", None)
+
+    bg = mf.get("background")
+    if isinstance(bg, dict):
+        bg = dict(bg)
+        sw = bg.pop("service_worker", None)
+        if isinstance(sw, str) and sw.strip():
+            sw_rel = _norm_zip_rel_path(sw)
+            if not bg.get("scripts"):
+                bg["scripts"] = [sw_rel]
+            if "type" not in bg and src_dir is not None and (src_dir / sw_rel).is_file():
+                try:
+                    sw_head = (src_dir / sw_rel).read_text(encoding="utf-8", errors="ignore")[:16384]
+                    if re.search(r"^\s*(?:import\s+(?:[\w*{]|['\"])|export\s+)", sw_head, re.MULTILINE):
+                        bg["type"] = "module"
+                except Exception:
+                    pass
+        if isinstance(bg.get("scripts"), list):
+            bg["scripts"] = [_norm_zip_rel_path(x) for x in bg["scripts"] if isinstance(x, str) and x.strip()]
+        if isinstance(bg.get("page"), str):
+            bg["page"] = _norm_zip_rel_path(bg["page"])
+        if int(mf.get("manifest_version") or 2) >= 3:
+            bg.pop("persistent", None)
+        mf["background"] = bg
+
+    if isinstance(mf.get("icons"), dict):
+        mf["icons"] = {str(k): _norm_zip_rel_path(v) for k, v in mf["icons"].items()}
+
+    for act_key in ("action", "browser_action", "page_action", "sidebar_action"):
+        act = mf.get(act_key)
+        if isinstance(act, dict):
+            act = dict(act)
+            for p_field in ("default_popup", "default_panel"):
+                if isinstance(act.get(p_field), str):
+                    act[p_field] = _norm_zip_rel_path(act[p_field])
+            di = act.get("default_icon")
+            if isinstance(di, str):
+                act["default_icon"] = _norm_zip_rel_path(di)
+            elif isinstance(di, dict):
+                act["default_icon"] = {str(k): _norm_zip_rel_path(v) for k, v in di.items()}
+            ti = act.get("theme_icons")
+            if isinstance(ti, list):
+                new_ti = []
+                for elem in ti:
+                    if isinstance(elem, dict):
+                        ec = dict(elem)
+                        for tk in ("light", "dark"):
+                            if isinstance(ec.get(tk), str):
+                                ec[tk] = _norm_zip_rel_path(ec[tk])
+                        new_ti.append(ec)
+                act["theme_icons"] = new_ti
+            mf[act_key] = act
+
+    for p_top in ("options_page", "devtools_page"):
+        if isinstance(mf.get(p_top), str):
+            mf[p_top] = _norm_zip_rel_path(mf[p_top])
+    if isinstance(mf.get("options_ui"), dict):
+        oui = dict(mf["options_ui"])
+        if isinstance(oui.get("page"), str):
+            oui["page"] = _norm_zip_rel_path(oui["page"])
+        oui.pop("chrome_style", None)
+        mf["options_ui"] = oui
+
+    if isinstance(mf.get("content_scripts"), list):
+        new_cs = []
+        for cs in mf["content_scripts"]:
+            if not isinstance(cs, dict):
+                continue
+            csc = dict(cs)
+            for arr_k in ("js", "css"):
+                if isinstance(csc.get(arr_k), list):
+                    csc[arr_k] = [_norm_zip_rel_path(x) for x in csc[arr_k] if isinstance(x, str)]
+            new_cs.append(csc)
+        mf["content_scripts"] = new_cs
+
+    if isinstance(mf.get("web_accessible_resources"), list):
+        new_war = []
+        for entry in mf["web_accessible_resources"]:
+            if isinstance(entry, str):
+                new_war.append(_norm_zip_rel_path(entry))
+            elif isinstance(entry, dict):
+                ec = dict(entry)
+                if isinstance(ec.get("resources"), list):
+                    ec["resources"] = [_norm_zip_rel_path(x) for x in ec["resources"] if isinstance(x, str)]
+                ec.pop("use_dynamic_url", None)
+                new_war.append(ec)
+        mf["web_accessible_resources"] = new_war
+
+    for perm_field in ("permissions", "optional_permissions"):
+        plist = mf.get(perm_field)
+        if isinstance(plist, list):
+            cleaned_p = [
+                p for p in plist
+                if isinstance(p, str)
+                and p not in _CHROMIUM_ONLY_PERMISSIONS
+                and not p.startswith("enterprise.")
+            ]
+            mf[perm_field] = cleaned_p
+
     bss = dict(mf.get("browser_specific_settings") or {})
     g_sub = dict(bss.get("gecko") or {})
     g_sub["id"] = gecko_id
     bss["gecko"] = g_sub
     mf["browser_specific_settings"] = bss
+    return mf
+
+
+def _synthesize_local_gecko_id(item: Dict[str, Any]) -> str:
+    slug_base = re.sub(r"[^a-z0-9]+", "-", str(item.get("name") or "").lower()).strip("-")
+    if not slug_base:
+        sid = re.sub(r"[^a-z0-9]+", "", str(item.get("source_id") or "").lower())[:12] or "unpacked"
+        slug_base = f"crx-{sid}"
+    return f"{slug_base}@migrated.local"
+
+
+def _package_unpacked_dir_as_xpi(src_dir: Path, gecko_id: str, dest_xpi: Path) -> bool:
+    mf_path = src_dir / "manifest.json"
+    if not mf_path.is_file():
+        return False
+    raw_mf = json.loads(mf_path.read_text(encoding="utf-8", errors="replace"))
+    mf = _transcode_chromium_manifest_for_gecko(raw_mf, gecko_id, src_dir=src_dir)
     dest_xpi.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = dest_xpi.parent / f".{dest_xpi.name}.tmp-{os.getpid()}"
     with zipfile.ZipFile(tmp_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("manifest.json", json.dumps(mf, indent=2, ensure_ascii=False).encode("utf-8"))
         for rp, dnames, fnames in os.walk(src_dir):
-            dnames[:] = [d for d in dnames if d != "_metadata" and not d.startswith(".")]
+            dnames[:] = [d for d in dnames if d not in ("_metadata", "META-INF") and not d.startswith(".")]
             for fn in sorted(fnames):
                 fp = Path(rp) / fn
                 rel = fp.relative_to(src_dir).as_posix()
-                if rel == "manifest.json" or fn.startswith("."):
+                if rel in ("manifest.json", "manifest.fingerprint") or fn.startswith("."):
                     continue
                 zf.write(fp, rel)
     if os.name != "nt":
@@ -10343,6 +10668,8 @@ def plan_gecko_extension_backup_targets(
     touched_xpis: List[str] = []
     for item in raw_items:
         gid, _, _, _ = _match_extension_to_target(item, "gecko", peer_idx)
+        if not gid and (item.get("is_unpacked") or _can_repack_chromium_ext_for_gecko(item.get("ext_dir"))):
+            gid = _synthesize_local_gecko_id(item)
         if gid:
             touched_xpis.append(f"{gid}.xpi")
             uid = existing_uuids.get(gid)
@@ -10525,6 +10852,46 @@ def _upsert_gecko_storage_sync(zen_prof: ZenProfileInfo, sync_entries: Dict[str,
     return written_keys
 
 
+def _record_dynamic_gecko_backup_creations(
+    backup_dir: Optional[Path],
+    created_rel_files: Sequence[str],
+    created_ls_dirs: Sequence[str],
+) -> None:
+    """Append newly created `.xpi` or `moz-extension+++<uuid>` storage dirs (discovered dynamically via AMO/repack) to `backup_dir/manifest.json` so rollback removes them cleanly."""
+    if backup_dir is None:
+        return
+    mf_p = backup_dir / "manifest.json"
+    if not mf_p.is_file():
+        return
+    try:
+        manifest = json.loads(mf_p.read_text(encoding="utf-8"))
+        files_list = list(manifest.get("files") or [])
+        known_files = {str(e.get("name")) for e in files_list if isinstance(e, dict)}
+        changed = False
+        for rel in sorted(set(created_rel_files)):
+            if rel and rel not in known_files:
+                files_list.append({"name": rel, "existed": False})
+                known_files.add(rel)
+                changed = True
+        ls_list = list(manifest.get("ls_origins") or [])
+        known_ls = {str(e.get("dir_name")) for e in ls_list if isinstance(e, dict)}
+        for dn in sorted(set(created_ls_dirs)):
+            if dn and dn not in known_ls:
+                ls_list.append({"dir_name": dn, "existed": False})
+                known_ls.add(dn)
+                changed = True
+        if changed:
+            manifest["files"] = files_list
+            manifest["ls_origins"] = ls_list
+            tmp_m = backup_dir / f".manifest.json.tmp-{os.getpid()}"
+            tmp_m.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+            if os.name != "nt":
+                tmp_m.chmod(0o600)
+            os.replace(tmp_m, mf_p)
+    except Exception:
+        pass
+
+
 def apply_extensions_to_gecko(
     src_ep: Optional[ResolvedEndpoint],
     zen_prof: ZenProfileInfo,
@@ -10537,6 +10904,7 @@ def apply_extensions_to_gecko(
     conflict_policy: str = "overwrite",
     now_us: int,
     dry_run: bool = False,
+    backup_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     raw_items = _filter_selected_raw_extensions(
         _collect_source_extensions_raw(src_ep, source_profile_filters=source_profile_filters, bundle_data=bundle_data),
@@ -10547,6 +10915,7 @@ def apply_extensions_to_gecko(
 
     peer_idx = _get_local_peer_extension_index()
     uuids_map = _parse_gecko_uuids_from_prefs(zen_prof.path)
+    preexisting_uuids = set(uuids_map.values())
     idb_ver = _detect_zen_idb_user_version(zen_prof)
 
     existing_addons_by_id: Dict[str, Dict[str, Any]] = {}
@@ -10567,6 +10936,8 @@ def apply_extensions_to_gecko(
 
     sync_batch: Dict[str, Dict[str, Any]] = {}
     migrated_Ids: List[str] = []
+    dyn_created_files: List[str] = []
+    dyn_created_dirs: List[str] = []
     did_touch_xpis_or_state = False
     did_touch_storage = False
     results: List[Dict[str, Any]] = []
@@ -10576,22 +10947,29 @@ def apply_extensions_to_gecko(
         amo_meta: Optional[Dict[str, Any]] = None
         if not gid or (install_missing and (gid.lower() not in existing_addons_by_id) and not (local_xpi and local_xpi.is_file())):
             if not dry_run:
+                src_cid = str(item.get("source_id") or "") if item.get("source_engine") == "chromium" else None
                 amo_meta = _lookup_amo_addon(
                     slug_or_guid=(amo_slug or gid),
                     search_name=str(item.get("name") or ""),
                     homepage_url=str(item.get("homepage_url") or ""),
+                    crx_id=src_cid,
                 )
                 if amo_meta and not gid:
                     gid = amo_meta["guid"]
                     match_src = "amo_search"
 
-        if not gid and item.get("is_unpacked") and allows_unsigned:
-            slug_base = re.sub(r"[^a-z0-9]+", "-", str(item.get("name") or "ext").lower()).strip("-") or "unpacked"
-            gid = f"{slug_base}@migrated.local"
+        can_local_repack = bool(
+            allows_unsigned
+            and item.get("ext_dir")
+            and (item.get("is_unpacked") or _can_repack_chromium_ext_for_gecko(item.get("ext_dir")))
+        )
+        if not gid and can_local_repack:
+            gid = _synthesize_local_gecko_id(item)
+            match_src = "unpacked_repack" if item.get("is_unpacked") else "cws_mv3_repack"
 
         if not gid:
             stats.extensions_skipped += 1
-            results.append({"name": item["name"], "status": "skipped", "reason": "未在 Mozilla AMO 找到对应拓展 ID"})
+            results.append({"name": item["name"], "status": "skipped", "reason": "未在 Mozilla AMO 找到对应 Firefox 拓展"})
             continue
 
         already_rec = existing_addons_by_id.get(gid.lower())
@@ -10599,6 +10977,7 @@ def apply_extensions_to_gecko(
         already_installed = already_rec is not None or xpi_dst.is_file()
 
         uid = uuids_map.get(gid) or str(uuid.uuid4())
+        is_new_uid = uid not in preexisting_uuids
         uuids_map[gid] = uid
 
         action_status = "updated" if already_installed else "installed"
@@ -10621,13 +11000,14 @@ def apply_extensions_to_gecko(
                         installed_ok = _download_verified_amo_xpi(amo_meta, xpi_dst)
                     except Exception as dl_exc:
                         stats.warnings.append(f"下载 {item['name']} (.xpi) 失败: {dl_exc}")
-                elif item.get("is_unpacked") and item.get("ext_dir") and allows_unsigned:
+                elif can_local_repack:
                     installed_ok = _package_unpacked_dir_as_xpi(Path(item["ext_dir"]), gid, xpi_dst)
 
                 if not installed_ok:
                     stats.extensions_skipped += 1
                     results.append({"name": item["name"], "target_id": gid, "status": "skipped", "reason": "无法获取官方签名 .xpi 安装包"})
                     continue
+                dyn_created_files.append(f"extensions/{gid}.xpi")
                 did_touch_xpis_or_state = True
             stats.extensions_installed += 1
         else:
@@ -10724,9 +11104,15 @@ def apply_extensions_to_gecko(
                     keys_written_this += w_cnt
                     idb_written_this += bridged_sty
                     did_touch_storage = True
+                    if is_new_uid:
+                        dyn_created_dirs.append(f"moz-extension+++{uid}^userContextId=4294967295")
                 if s_syn:
                     sync_batch[gid] = s_syn
                 migrated_Ids.append(gid)
+
+        if not dry_run and is_new_uid:
+            dyn_created_dirs.append(f"moz-extension+++{uid}")
+            dyn_created_dirs.append(f"moz-extension+++{uid}^userContextId=4294967295")
 
         stats.ext_storage_keys_written += keys_written_this
         stats.ext_idb_items_written += idb_written_this
@@ -10777,6 +11163,8 @@ def apply_extensions_to_gecko(
             (zen_prof.path / "addonStartup.json.lz4").unlink(missing_ok=True)
         if did_touch_storage:
             _invalidate_zen_storage_sqlite_cache(zen_prof)
+        if dyn_created_files or dyn_created_dirs:
+            _record_dynamic_gecko_backup_creations(backup_dir, dyn_created_files, dyn_created_dirs)
 
     return results
 
@@ -11605,6 +11993,8 @@ def run_universal_session_migration(
                     if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
                         fb_m[ou] = dict(recs)
             src_units.append((pid, plabel, None, cks, st, ls_m, {}, fb_m, {}))
+        if not src_units:
+            src_units.append(("Default", "Bundle", None, [], ProfileImportStats("Default", "Bundle", 0, "Default"), {}, {}, {}, {}))
 
     elif src_ep is not None and src_ep.engine == "chromium":
         c_profs = src_ep.chromium_profiles
@@ -11925,6 +12315,7 @@ def run_universal_session_migration(
                 conflict_policy=conflict_policy,
                 now_us=now_us,
                 dry_run=dry_run,
+                backup_dir=bk_dir,
             )
         write_ok = not dry_run
     finally:

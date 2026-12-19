@@ -663,8 +663,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.0")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.0")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.1")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.1")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -714,7 +714,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.0", html)
+            self.assertIn("v0.2.1", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('id="openTargetBtn"', html)
@@ -745,8 +745,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.0")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.0")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.1")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.1")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -1362,7 +1362,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         self.assertTrue(sty_target_local["dbInChromeStorage"])
         self.assertEqual(sty_target_local["style-7"]["name"], "Dark GitHub")
 
-        def _fake_amo_lookup(*, slug_or_guid=None, search_name=None, homepage_url=""):
+        def _fake_amo_lookup(*, slug_or_guid=None, search_name=None, homepage_url="", crx_id=None):
             key = str(slug_or_guid or search_name or "").lower()
             if "violentmonkey" in key or "aecec67f" in key:
                 return {"guid": vm_gid, "slug": "violentmonkey", "version": "2.21.0", "url": "https://amo.test/vm.xpi", "hash": ""}
@@ -1507,6 +1507,180 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertFalse((self.zen_prof_dir / "extensions" / f"{vm_gid}.xpi").exists())
             self.assertFalse((self.zen_prof_dir / "extensions" / f"{dr_gid}.xpi").exists())
             self.assertFalse((self.zen_prof_dir / "storage-sync-v2.sqlite").exists())
+
+    def test_10_v021_mv3_unpacked_and_cws_gecko_transcode_amo_resilience_and_rollback(self) -> None:
+        import unittest.mock
+        import zipfile
+
+        chr_prof = self.arc_root / "User Data" / "Default"
+        # 1. Create an unpacked Chromium MV3 extension modeled on Registor (`service_worker`, `incognito: "split"`, `/icon-16.png`, `contentSettings`)
+        unpacked_dir = self.root / "RegistorUnpacked"
+        (unpacked_dir / "content-scripts").mkdir(parents=True, exist_ok=True)
+        (unpacked_dir / "icon-16.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (unpacked_dir / "background.js").write_text(
+            'const api = globalThis.browser?.runtime?.id ? globalThis.browser : globalThis.chrome;\nconsole.log(api);\n',
+            encoding="utf-8",
+        )
+        (unpacked_dir / "content-scripts" / "main.js").write_text("console.log('world main');\n", encoding="utf-8")
+        (unpacked_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "manifest_version": 3,
+                    "name": "Registor",
+                    "version": "2026.12.8.1209",
+                    "version_name": "2026-12-08",
+                    "minimum_chrome_version": "120",
+                    "incognito": "split",
+                    "icons": {"16": "/icon-16.png"},
+                    "action": {"default_title": "Open Registor", "default_icon": {"16": "/icon-16.png"}},
+                    "permissions": ["storage", "cookies", "contentSettings", "scripting", "alarms"],
+                    "background": {"service_worker": "/background.js"},
+                    "content_scripts": [{"matches": ["https://example.com/*"], "js": ["/content-scripts/main.js"], "world": "MAIN"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 2. Create a CWS-only MV3 popup extension (`Get Favicon`) + BilibiliSponsorBlock (`小电视空降助手`)
+        reg_id = "fhphdhedaflphciacbkafpfdnpmpbhol"
+        gf_id = "gpipahagclehninhhjkhbkliinfofnhe"
+        bili_id = "eaoelafamejbnggahofapllmfhlhajdd"
+        bili_gid = "{a5d2d894-e83a-4cee-b842-0a5f1cb85ee9}"
+
+        gf_dir = chr_prof / "Extensions" / gf_id / "2.0_0"
+        (gf_dir / "_metadata").mkdir(parents=True, exist_ok=True)
+        (gf_dir / "_metadata" / "verified_contents.json").write_text("{}", encoding="utf-8")
+        (gf_dir / "manifest.fingerprint").write_text("fp", encoding="utf-8")
+        (gf_dir / "popup.html").write_text("<!doctype html><script src='popup.js'></script>", encoding="utf-8")
+        (gf_dir / "popup.js").write_text("chrome.tabs.query({active:true,currentWindow:true},()=>{});", encoding="utf-8")
+        (gf_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "manifest_version": 3,
+                    "name": "Get Favicon",
+                    "version": "2.0",
+                    "key": "MIIBIjANBgkqh",
+                    "differential_fingerprint": "1.abc",
+                    "update_url": "https://clients2.google.com/service/update2/crx",
+                    "permissions": ["activeTab"],
+                    "action": {"default_popup": "/popup.html"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        bili_dir = chr_prof / "Extensions" / bili_id / "0.18.0_0"
+        bili_dir.mkdir(parents=True, exist_ok=True)
+        (bili_dir / "manifest.json").write_text(
+            json.dumps({"manifest_version": 3, "name": "小电视空降助手", "version": "0.18.0", "permissions": ["storage"]}),
+            encoding="utf-8",
+        )
+
+        (chr_prof / "Secure Preferences").write_text(
+            json.dumps(
+                {
+                    "extensions": {
+                        "settings": {
+                            reg_id: {"state": 1, "location": 4, "path": str(unpacked_dir)},
+                            gf_id: {"state": 1, "location": 1, "path": f"{gf_id}/2.0_0"},
+                            bili_id: {"state": 1, "location": 1, "path": f"{bili_id}/0.18.0_0"},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        mod._write_chromium_json_leveldb_dir(
+            chr_prof / "Local Extension Settings" / reg_id,
+            {"step": "completed", "kagi_ref": "ok"},
+            conflict_policy="overwrite",
+        )
+        mod._write_chromium_json_leveldb_dir(
+            chr_prof / "Sync Extension Settings" / bili_id,
+            {"skipCategories": ["sponsor", "selfpromo"]},
+            conflict_policy="overwrite",
+        )
+
+        # Enable unsigned extensions in Zen prefs.js (`xpinstall.signatures.required = false`)
+        (self.zen_prof_dir / "prefs.js").write_text('user_pref("xpinstall.signatures.required", false);\n', encoding="utf-8")
+
+        # 3. Verify transient network error does NOT poison `_AMO_LOOKUP_CACHE`
+        mod.clear_runtime_caches()
+        with unittest.mock.patch("urllib.request.urlopen", side_effect=TimeoutError("transient amo timeout")):
+            res_err = mod._lookup_amo_addon(search_name="小电视空降助手")
+            self.assertIsNone(res_err)
+        self.assertEqual(len(mod._AMO_LOOKUP_CACHE), 0)
+
+        # 4. Migrate all 3 extensions (`小电视空降助手` via registry+AMO, `Registor` via MV3 unpacked transcode, `Get Favicon` via CWS MV3 repack fallback)
+        def _fake_amo_lookup(*, slug_or_guid=None, search_name=None, homepage_url="", crx_id=None):
+            if slug_or_guid in (bili_gid, "小电视空降助手") or search_name == "小电视空降助手":
+                return {"guid": bili_gid, "slug": "小电视空降助手", "version": "0.18.0", "url": "https://amo.test/bili.xpi", "hash": ""}
+            return None
+
+        def _fake_amo_dl(amo_meta, dest_xpi: Path) -> bool:
+            dest_xpi.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(dest_xpi, "w") as zf:
+                zf.writestr("manifest.json", json.dumps({"manifest_version": 3, "name": "小电视空降助手", "version": "0.18.0", "browser_specific_settings": {"gecko": {"id": bili_gid}}}))
+            return True
+
+        empty_peer = {"gecko_by_id": {}, "gecko_by_name": {}, "gecko_by_hp": {}, "crx_by_id": {}, "crx_by_name": {}, "crx_by_hp": {}}
+        with unittest.mock.patch.object(mod, "_get_local_peer_extension_index", return_value=empty_peer), \
+             unittest.mock.patch.object(mod, "_lookup_amo_addon", side_effect=_fake_amo_lookup), \
+             unittest.mock.patch.object(mod, "_download_verified_amo_xpi", side_effect=_fake_amo_dl):
+            rep = mod.run_universal_session_migration(
+                source_selector=str(self.arc_root),
+                target_selector=str(self.zen_root),
+                selected_base_domains=[],
+                include_cookies=False,
+                include_local_storage=False,
+                include_extensions=True,
+                selected_extension_ids=[reg_id, gf_id, bili_id],
+                install_missing_extensions=True,
+                dry_run=False,
+            )
+            self.assertEqual(rep.summary_totals()["extensions_installed"], 3)
+
+        # Verify transcoded Registor XPI manifest complies with Gecko MV3 rules
+        reg_xpi = self.zen_prof_dir / "extensions" / "registor@migrated.local.xpi"
+        gf_xpi = self.zen_prof_dir / "extensions" / "get-favicon@migrated.local.xpi"
+        bili_xpi = self.zen_prof_dir / "extensions" / f"{bili_gid}.xpi"
+        self.assertTrue(reg_xpi.is_file())
+        self.assertTrue(gf_xpi.is_file())
+        self.assertTrue(bili_xpi.is_file())
+
+        with zipfile.ZipFile(reg_xpi, "r") as zf:
+            rmf = json.loads(zf.read("manifest.json").decode("utf-8"))
+            self.assertEqual(rmf["browser_specific_settings"]["gecko"]["id"], "registor@migrated.local")
+            self.assertEqual(rmf["background"], {"scripts": ["background.js"]})
+            self.assertNotIn("incognito", rmf)
+            self.assertNotIn("minimum_chrome_version", rmf)
+            self.assertNotIn("version_name", rmf)
+            self.assertNotIn("contentSettings", rmf["permissions"])
+            self.assertEqual(rmf["icons"]["16"], "icon-16.png")
+            self.assertEqual(rmf["action"]["default_icon"]["16"], "icon-16.png")
+            self.assertEqual(rmf["content_scripts"][0]["js"], ["content-scripts/main.js"])
+            self.assertEqual(rmf["content_scripts"][0]["world"], "MAIN")
+
+        with zipfile.ZipFile(gf_xpi, "r") as zf:
+            self.assertNotIn("manifest.fingerprint", zf.namelist())
+            self.assertFalse(any(n.startswith("_metadata/") for n in zf.namelist()))
+            gmf = json.loads(zf.read("manifest.json").decode("utf-8"))
+            self.assertNotIn("key", gmf)
+            self.assertNotIn("differential_fingerprint", gmf)
+            self.assertNotIn("update_url", gmf)
+            self.assertEqual(gmf["action"]["default_popup"], "popup.html")
+
+        # Verify configs persisted & rollback removes all 3 dynamically created XPIs and UUID storage dirs
+        reg_cfg = mod.read_gecko_extension_config(self.zen_prof_dir, "registor@migrated.local")
+        self.assertEqual(reg_cfg["storage_local"]["step"], "completed")
+        bili_cfg = mod.read_gecko_extension_config(self.zen_prof_dir, bili_gid)
+        self.assertEqual(bili_cfg["storage_sync"]["skipCategories"], ["sponsor", "selfpromo"])
+
+        zp_info = mod.discover_zen_profiles(str(self.zen_root))[0]
+        mod.rollback_zen_backup(zp_info)
+        self.assertFalse(reg_xpi.exists())
+        self.assertFalse(gf_xpi.exists())
+        self.assertFalse(bili_xpi.exists())
 
 
 if __name__ == "__main__":
