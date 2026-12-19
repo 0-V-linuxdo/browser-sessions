@@ -1,0 +1,6942 @@
+#!/usr/bin/env python3
+"""
+chromium2firefox_sessions.py — Cross-Engine Chromium -> Firefox/Gecko Session Migrator (v2.0.0)
+Supports Google Chrome, Arc, Brave, Microsoft Edge, Helium, Dia, Vivaldi & Chromium
+  -> Mozilla Firefox, Zen Browser, Floorp, LibreWolf & Waterfox.
+Modeled after Ardia Browser's open-source Rust migration pipeline (ardia-browser/ardia).
+
+Zero third-party dependencies (runs directly on macOS /usr/bin/python3, Linux, and Windows).
+
+Pipeline stages (aligned with Ardia's crates/ardia-import-readers & crates/ardia-app/src/import*):
+  1. Discovery, Space/Container Correlation & Keychain-Free Site Catalog:
+     - Locates Arc User Data profiles (Default, Profile 1, ...), Local State display names,
+       and StorableSidebar.json Space -> Profile bindings (excluding littleBrowser).
+     - Locates Zen Browser profiles (installs.ini + profiles.ini), Firefox Containers
+       (containers.json, honoring zen.containers.create-default-identities=false and internal
+       non-public IDs), and Zen Workspaces (pure-Python mozLz4 reader for zen-sessions.jsonlz4)
+       to map each Arc Profile to its exact Zen userContextId container.
+     - Scans all sites (grouped by eTLD+1 baseDomain) without touching Keychain, detecting
+       login/auth cookie signatures, ad/tracker domains, last-active timestamps, and live
+       comparison against Zen's existing cookies.sqlite.
+  2. Isolated Read-Only SQLite Snapshot (Ardia Snapshot::copying):
+     - Copies Arc's Cookies + -wal + -journal (omitting live -shm) into a 0700 temp directory
+       and opens via read-only URI (mode=ro) so SQLite reconstructs WAL state privately without
+       touching Arc's live files or shared-memory index.
+  3. Ephemeral Key Unlock & Domain-Bound Decryption (Ardia chromium_secrets.rs):
+     - Unlocks ("Arc Safe Storage", "Arc") from macOS Keychain (or Windows DPAPI Local State)
+       lazily in memory only; zeroes derived key buffers immediately on exit.
+     - Decrypts Chromium v10 AES-128-CBC via macOS native CommonCrypto (ctypes CCCrypt, zero pip
+       deps, zero key exposure in process argv), Python cryptography, or OpenSSL fallback
+       (plus Windows AES-256-GCM and legacy DPAPI blobs).
+     - Enforces Chromium meta version >= 24 SHA-256(host_key) 32-byte prefix verification and
+       rejects ambiguous rows with both plaintext value and encrypted_value set.
+  4. Schema-Aware Chromium -> Gecko Conversion (Gecko CookiePersistentStorage.cpp):
+     - Inspects PRAGMA user_version & PRAGMA table_info(moz_cookies) on Zen's cookies.sqlite.
+     - Writes Unix milliseconds for Gecko Schema >= 16 (Firefox 142+ / Zen 1.24b+) and Unix
+       seconds for legacy Schema <= 15 so imported login sessions never expire as 1970 on launch.
+     - Supports Schema 15+ SAMESITE_UNSET (256), monotonically unique creationTime (µs),
+       updateTime (µs), multi-profile isolation (^userContextId=N), and CHIPS partitioned cookies
+       (^userContextId=N&partitionKey=%28scheme%2CbaseDomain%29 + isPartitionedAttributeSet=1).
+  5. Process Guard, Atomic SHA-256 Backup & Transactional Write:
+     - Checks whether Zen is running (with optional --quit-zen via clean POSIX SIGTERM, no osascript),
+       creates timestamped backups with a SHA-256 manifest, commits inside BEGIN IMMEDIATE, and
+       checkpoints WAL.
+  6. Read-Back Target Verification & Interactive Visual Site Picker (--gui / sites):
+     - Verifies persisted counts and SQLite quick_check directly in Zen's cookies.sqlite after
+       commit, and provides both a CLI (`sites`, `scan`, `import`, `rollback`) and an interactive
+       local Web UI (`--gui`) with search, auth-site auto-detection, Zen diffing, and Shift+Click
+       site-level filtering.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import ctypes
+import ctypes.util
+import dataclasses
+import datetime as dt
+import hashlib
+import hmac
+import http.server
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import webbrowser
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+
+TOOL_VERSION = "2.0.0"
+CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
+MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
+MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
+MAX_SECRET_FIELD_BYTES = 1024 * 1024  # 1 MiB (matches Ardia MAX_SECRET_FIELD_BYTES)
+MAX_SIDEBAR_BYTES = 64 * 1024 * 1024  # 64 MiB (matches Ardia SIDEBAR_BYTES)
+GECKO_SAMESITE_UNSET = 256
+DPAPI_RAW_HEADER = b"\x01\x00\x00\x00\xd0\x8c\x9d\xdf"
+
+CHROME_PBKDF2_SALT = b"saltysalt"
+CHROME_PBKDF2_ITERATIONS_MACOS = 1003
+CHROME_AES128_KEY_LEN = 16
+CHROME_CBC_IV = b" " * 16
+
+CONTAINER_PALETTE: List[Tuple[str, str]] = [
+    ("briefcase", "blue"),
+    ("circle", "turquoise"),
+    ("chill", "green"),
+    ("fruit", "orange"),
+    ("pet", "purple"),
+    ("tree", "pink"),
+    ("vacation", "yellow"),
+    ("fence", "red"),
+]
+
+COMMON_TWO_LEVEL_PUBLIC_SUFFIXES: Set[str] = {
+    "co.uk", "org.uk", "me.uk", "ac.uk", "gov.uk", "net.uk",
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+    "com.hk", "edu.hk", "gov.hk", "net.hk", "org.hk",
+    "com.tw", "edu.tw", "gov.tw", "net.tw", "org.tw",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp", "lg.jp",
+    "co.kr", "or.kr", "ne.kr", "re.kr", "pe.kr", "go.kr", "ac.kr",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
+    "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz",
+    "com.sg", "edu.sg", "gov.sg", "net.sg", "org.sg",
+    "com.my", "net.my", "org.my", "edu.my", "gov.my",
+    "co.in", "net.in", "org.in", "gen.in", "firm.in", "ind.in", "ac.in", "gov.in",
+    "com.br", "net.br", "org.br", "gov.br", "edu.br",
+    "com.mx", "org.mx", "gob.mx", "edu.mx",
+    "com.ar", "org.ar", "gob.ar", "edu.ar",
+    "co.za", "org.za", "net.za", "gov.za", "ac.za",
+    "co.il", "org.il", "ac.il", "gov.il",
+    "com.tr", "org.tr", "edu.tr",
+    "com.ua", "org.ua", "net.ua", "edu.ua", "gov.ua",
+    "com.pl", "net.pl", "org.pl", "edu.pl", "gov.pl",
+    "eu.org", "github.io", "gitlab.io", "vercel.app", "netlify.app",
+    "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "appspot.com",
+}
+
+# Pure ad-tech / telemetry third-party domains (never user-facing login portals)
+PURE_TRACKER_BASE_DOMAINS: Set[str] = {
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+    "google-analytics.com", "googletagmanager.com", "googletagservices.com",
+    "clarity.ms", "hotjar.com", "criteo.com", "criteo.net", "taboola.com",
+    "outbrain.com", "rubiconproject.com", "pubmatic.com", "adnxs.com",
+    "adsrvr.org", "casalemedia.com", "demdex.net", "omtrdc.net",
+    "scorecardresearch.com", "quantserve.com", "rlcdn.com", "bluekai.com",
+    "krxd.net", "liadm.com", "bidswitch.net", "openx.net", "3lift.com",
+    "sharethrough.com", "indexww.com", "smartadserver.com", "adsafeprotected.com",
+    "moatads.com", "chartbeat.net", "segment.io", "mixpanel.com", "amplitude.com",
+    "appsflyer.com", "adjust.com", "branch.io", "nr-data.net", "bugsnag.com",
+}
+
+EXACT_AUTH_COOKIE_NAMES_LOWER: Set[str] = {
+    # GitHub / GitLab
+    "user_session", "dotcom_user", "logged_in", "__host-user_session_same_site", "_gitlab_session",
+    # Google / YouTube
+    "sid", "hsid", "ssid", "apisid", "sapisid", "__secure-1psid", "__secure-3psid",
+    "__secure-1papisid", "__secure-3papisid", "lsid", "__host-gaps",
+    # X (Twitter) / Reddit / Discord / Telegram
+    "auth_token", "ct0", "twid", "reddit_session", "token_v2",
+    # Discourse / Linux.do / NodeSeek / V2EX
+    "_t", "_forum_session", "a2",
+    # Bilibili / Zhihu / Weibo / Taobao / JD / Baidu / Douyin
+    "sessdata", "bili_jct", "dedeuserid", "z_c0", "sub", "subp", "cookie2", "_tb_token_",
+    "bduss", "bduss_bfess", "stoken", "sessionid_ss", "sid_tt", "uid_tt",
+    # LinkedIn / Notion / Linear / Figma / Vercel / OpenAI / Anthropic / Cursor
+    "li_at", "token_v2", "__secure-next-auth.session-token", "next-auth.session-token",
+    "__host-next-auth.csrf-token", "authjs.session-token", "__secure-authjs.session-token",
+    "__session", "__client", "__clerk_db_jwt", "workos-session",
+    # Standard web frameworks
+    "session", "sessionid", "session_id", "jsessionid", "phpsessid", "connect.sid",
+    "asp.net_sessionid", "laravel_session", "rack.session", "_session_id",
+    "access_token", "refresh_token", "id_token", "jwt", "authtoken", "remember_token",
+    "remember_user_token",
+}
+
+ANALYTICS_COOKIE_PREFIXES_LOWER: Tuple[str, ...] = (
+    "_ga", "_gid", "_gat", "_gcl_", "_fbp", "_fbc", "_uet", "_clck", "_clsk",
+    "hm_lvt", "hm_lpvt", "__utm", "_pk_", "mp_", "ajs_", "optimizely",
+    "_ym_", " intercom-", "intercom-", "amplitude_", "_hj",
+)
+
+AUTH_NAME_TOKEN_RE = re.compile(
+    r"(?:^|[_.-])(sess(?:ion)?|auth|token|jwt|oauth|login|sso|userid|uid|psid|ssid|hsid|remember)(?:$|[_.-]|[0-9])",
+    re.IGNORECASE,
+)
+
+
+def is_likely_auth_cookie_name(name: str, is_httponly: int = 0, is_secure: int = 0) -> bool:
+    """Heuristically identify login/session cookies from unencrypted cookie names & flags."""
+    n = (name or "").strip()
+    if not n:
+        return False
+    low = n.lower()
+    if low.startswith(ANALYTICS_COOKIE_PREFIXES_LOWER) or low in {"ide", "test_cookie", "nid", "1p_jar", "aec"}:
+        return False
+    if low in EXACT_AUTH_COOKIE_NAMES_LOWER:
+        return True
+    if (low.startswith("__host-") or low.startswith("__secure-")) and (is_httponly or is_secure):
+        if any(k in low for k in ("sess", "auth", "token", "sid", "psid", "user", "login", "jwt")):
+            return True
+    if AUTH_NAME_TOKEN_RE.search(low):
+        return True
+    return False
+
+
+EXACT_AUTH_LS_KEYS_LOWER: Set[str] = {
+    "token", "tokens", "multiaccountstore", "user_id_cache", "email_cache",
+    "user_auth", "auth_key_fingerprint", "tt-global-state",
+    "account1", "account2", "account3", "account4",
+    "access_token", "accesstoken", "refresh_token", "refreshtoken",
+    "id_token", "idtoken", "auth_token", "authtoken", "jwt",
+    "session", "session_token", "user_session", "clerk-db-jwt",
+    "supabase.auth.token", "reduxpersist:auth", "persist:auth",
+}
+
+NOISY_LS_KEY_PREFIXES_LOWER: Tuple[str, ...] = (
+    "loglevel:", "debug", "theme", "lang", "locale", "i18n", "font",
+    "amplitude", "mixpanel", "intercom", "sentry", "statsig", "growthbook",
+    "apexexperiment", "experiment", "featureflag", "flcache__", "stylebot",
+)
+
+AUTH_LS_KEY_RE = re.compile(
+    r"(?:^dc[1-9]_auth_key$|^firebase:authuser:|^@@auth0spajs@@|^msal\..*token|"
+    r"cognitoidentityserviceprovider\..*\.(?:idtoken|accesstoken|refreshtoken)$|"
+    r"(?:^|[_.:-])(auth_?token|access_?token|refresh_?token|id_?token|session_?token|jwt|sso_?token)(?:$|[_.:-]))",
+    re.IGNORECASE,
+)
+
+
+def is_likely_auth_local_storage_key(key: str) -> bool:
+    """Heuristically detect SPA / WebSocket auth tokens stored in DOM Local Storage."""
+    k = (key or "").strip()
+    if not k:
+        return False
+    low = k.lower()
+    if low in EXACT_AUTH_LS_KEYS_LOWER:
+        return True
+    if low.startswith(NOISY_LS_KEY_PREFIXES_LOWER):
+        return False
+    return bool(AUTH_LS_KEY_RE.search(low))
+
+
+class MigrationError(Exception):
+    def __init__(self, message: str, code: str = "migration_error") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+# Zero-false-positive transient WAF / bot-defense fingerprint cookies bound to Chromium UA/TLS/H2
+WAF_TRANSIENT_EXACT_NAMES: Set[str] = {
+    "cf_clearance",
+    "__cf_bm",
+    "__cfseq",
+    "_cfuvid",
+    "__cfruid",
+    "cf_ob_info",
+    "cf_use_ob",
+    "_abck",
+    "ak_bmsc",
+    "bm_sz",
+    "bm_sv",
+    "bm_mi",
+    "bm_so",
+    "bm_s",
+    "bm_sc",
+    "acw_sc__v2",
+    "acw_sc__v3",
+    "acw_tc",
+    "ssxmod_itna",
+    "ssxmod_itna2",
+    "ssxmod_itna3",
+    "aws-waf-token",
+    "datadome",
+    "_px",
+    "_px2",
+    "_px3",
+    "_pxde",
+    "_pxvid",
+    "_pxhd",
+    "pxcts",
+    "KP_UIDz",
+    "KP_UIDz-ssn",
+    "reese84",
+    "___utmvc",
+    "___utmva",
+    "___utmvb",
+    "TSPD_101",
+    "TSPD_101_DID",
+}
+WAF_TRANSIENT_LOWER_NAMES: Set[str] = {x.lower() for x in WAF_TRANSIENT_EXACT_NAMES}
+WAF_TRANSIENT_PREFIXES: Tuple[str, ...] = (
+    "cf_chl_",
+    "__cfseq_",
+    "incap_ses_",
+    "visid_incap_",
+)
+
+SSO_TIER1_COHORT_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("chatgpt.com", "openai.com"),
+    ("claude.ai", "anthropic.com", "claude.com"),
+    ("google.com", "youtube.com"),
+    ("live.com", "outlook.com", "microsoft.com"),
+    ("microsoftonline.com", "office.com", "sharepoint.com"),
+    ("x.com", "twitter.com"),
+    ("kimi.com", "kimi.ai", "moonshot.cn"),
+    ("icloud.com", "apple.com"),
+    ("taobao.com", "tmall.com"),
+    ("qq.com", "weiyun.com"),
+    ("atlassian.com", "atlassian.net", "trello.com", "bitbucket.org"),
+    ("steampowered.com", "steamcommunity.com"),
+    ("stackoverflow.com", "stackexchange.com"),
+    ("jd.com", "jd.hk", "3.cn"),
+    ("weibo.com", "weibo.cn", "sina.com.cn"),
+    ("proton.me", "protonmail.com"),
+    ("wikipedia.org", "wikimedia.org", "wikidata.org"),
+    ("facebook.com", "messenger.com"),
+    ("instagram.com", "threads.net", "threads.com"),
+)
+
+SSO_TIER2_COHORT_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("feishu.cn", "larksuite.com", "larkoffice.com"),
+    ("taobao.com", "tmall.com", "aliyun.com", "1688.com"),
+    ("qq.com", "tencent.com"),
+)
+
+
+def is_transient_waf_cookie(name: str) -> bool:
+    if not name:
+        return False
+    if name in WAF_TRANSIENT_EXACT_NAMES:
+        return True
+    low = name.strip().lower()
+    if low in ("cf_authorization", "cf_appsession"):
+        return False
+    if low in WAF_TRANSIENT_LOWER_NAMES:
+        return True
+    return low.startswith(WAF_TRANSIENT_PREFIXES)
+
+
+def get_sso_companion_domains(base_domain: str) -> Tuple[List[str], List[str]]:
+    bd = strip_brackets_and_dots(base_domain)
+    t1: Set[str] = set()
+    t2: Set[str] = set()
+    for grp in SSO_TIER1_COHORT_GROUPS:
+        if bd in grp:
+            t1.update(d for d in grp if d != bd)
+    for grp in SSO_TIER2_COHORT_GROUPS:
+        if bd in grp:
+            t2.update(d for d in grp if d != bd and d not in t1)
+    return sorted(t1), sorted(t2)
+
+
+def expand_domain_filters_with_sso(domains: Sequence[str]) -> List[str]:
+    if not domains:
+        return []
+    out: List[str] = []
+    seen: Set[str] = set()
+    for raw_d in domains:
+        clean = raw_d.strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(clean)
+        bd = compute_base_domain(low)
+        if bd:
+            t1, _ = get_sso_companion_domains(bd)
+            for peer in t1:
+                if peer not in seen:
+                    seen.add(peer)
+                    out.append(peer)
+    return out
+
+
+@dataclasses.dataclass
+class ArcProfileInfo:
+    dir_name: str
+    display_name: str
+    account_email: str
+    profile_dir: Path
+    cookies_db_path: Path
+    space_names: List[str] = dataclasses.field(default_factory=list)
+    total_rows: int = 0
+    encrypted_rows: int = 0
+    ls_origins_count: int = 0
+    ls_keys_count: int = 0
+    firebase_idb_origins_count: int = 0
+
+
+@dataclasses.dataclass
+class ZenContainerInfo:
+    user_context_id: int
+    name: str
+    icon: str = "circle"
+    color: str = "blue"
+    public: bool = True
+
+
+@dataclasses.dataclass
+class ZenWorkspaceInfo:
+    uuid: str
+    name: str
+    container_tab_id: int
+
+
+@dataclasses.dataclass
+class ZenProfileInfo:
+    name: str
+    path: Path
+    is_default: bool
+    cookies_db_path: Path
+    containers_path: Path
+    sessions_path: Path
+    schema_version: int
+    containers: List[ZenContainerInfo] = dataclasses.field(default_factory=list)
+    all_reserved_context_ids: Set[int] = dataclasses.field(default_factory=set)
+    last_user_context_id: int = 0
+    workspaces: List[ZenWorkspaceInfo] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class ProfileMapping:
+    arc_dir_name: str
+    arc_display_name: str
+    arc_spaces: List[str]
+    user_context_id: int
+    container_name: str
+    match_reason: str
+    needs_container_creation: bool = False
+
+
+@dataclasses.dataclass
+class SiteCatalogEntry:
+    base_domain: str
+    hosts: List[str]
+    arc_profiles: List[str]
+    persistent_count: int
+    session_count: int
+    partitioned_count: int
+    expired_count: int
+    cookie_names: List[str]
+    auth_cookie_names: List[str]
+    has_auth_signal: bool
+    is_tracker_domain: bool
+    last_active_ms: int
+    zen_existing_count: int
+    arc_has_newer: bool
+    ls_origins: List[str] = dataclasses.field(default_factory=list)
+    ls_key_count: int = 0
+    ls_auth_keys: List[str] = dataclasses.field(default_factory=list)
+    zen_ls_key_count: int = 0
+    is_dbsc_risk: bool = False
+    waf_cookie_count: int = 0
+    idb_auth_keys: List[str] = dataclasses.field(default_factory=list)
+    zen_idb_exists: bool = False
+    sso_linked_domains: List[str] = dataclasses.field(default_factory=list)
+    sso_optional_domains: List[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class ConvertedCookie:
+    origin_attributes: str
+    name: str
+    value: str
+    host: str
+    base_domain: str
+    path: str
+    expiry_sec: int
+    expiry_ms: int
+    last_accessed_us: int
+    creation_time_us: int
+    update_time_us: int
+    is_secure: int
+    is_httponly: int
+    same_site_modern: int
+    same_site_legacy: int
+    raw_same_site: int
+    scheme_map: int
+    is_partitioned: int
+    source_profile: str
+
+
+@dataclasses.dataclass
+class ProfileImportStats:
+    arc_profile: str
+    arc_display_name: str
+    user_context_id: int
+    container_name: str
+    read_total: int = 0
+    added: int = 0
+    updated: int = 0
+    skipped_existing: int = 0
+    skipped_expired: int = 0
+    skipped_session: int = 0
+    skipped_partitioned: int = 0
+    skipped_domain_filter: int = 0
+    skipped_invalid: int = 0
+    decrypt_failed: int = 0
+    v20_unsupported: int = 0
+    purged_stale: int = 0
+    skipped_waf: int = 0
+    purged_waf: int = 0
+    ls_origins_written: int = 0
+    ls_keys_added: int = 0
+    ls_keys_updated: int = 0
+    ls_keys_skipped: int = 0
+    idb_origins_written: int = 0
+    idb_records_written: int = 0
+    telegram_idb_cleaned: int = 0
+    warnings: List[str] = dataclasses.field(default_factory=list)
+    domain_counts: Dict[str, int] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class ImportRunReport:
+    dry_run: bool
+    arc_root: str
+    zen_profile: str
+    zen_schema_version: int
+    expiry_unit: str
+    backup_dir: Optional[str]
+    created_containers: List[ZenContainerInfo]
+    profile_stats: List[ProfileImportStats]
+    verified_target_total: Optional[int] = None
+
+    def summary_totals(self) -> Dict[str, int]:
+        keys = (
+            "read_total",
+            "added",
+            "updated",
+            "skipped_existing",
+            "skipped_expired",
+            "skipped_session",
+            "skipped_partitioned",
+            "skipped_domain_filter",
+            "skipped_invalid",
+            "decrypt_failed",
+            "v20_unsupported",
+            "purged_stale",
+            "skipped_waf",
+            "purged_waf",
+            "ls_origins_written",
+            "ls_keys_added",
+            "ls_keys_updated",
+            "ls_keys_skipped",
+            "idb_origins_written",
+            "idb_records_written",
+            "telegram_idb_cleaned",
+        )
+        return {k: sum(getattr(s, k) for s in self.profile_stats) for k in keys}
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Mozilla mozLz4 Decompressor
+# ---------------------------------------------------------------------------
+
+def decompress_mozlz4(data: bytes) -> bytes:
+    if len(data) < 12 or data[:8] != b"mozLz40\x00":
+        raise ValueError("Invalid mozLz4 magic header")
+    expected_size = struct.unpack_from("<I", data, 8)[0]
+    if expected_size == 0:
+        return b""
+    if expected_size > 256 * 1024 * 1024:
+        raise ValueError(f"Refusing oversized mozLz4 payload ({expected_size} bytes)")
+
+    out = bytearray()
+    pos = 12
+    end = len(data)
+
+    while pos < end:
+        token = data[pos]
+        pos += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while True:
+                if pos >= end:
+                    raise ValueError("Truncated mozLz4 literal length")
+                extra = data[pos]
+                pos += 1
+                lit_len += extra
+                if extra != 255:
+                    break
+        if pos + lit_len > end:
+            raise ValueError("Truncated mozLz4 literal bytes")
+        out.extend(data[pos : pos + lit_len])
+        pos += lit_len
+        if pos >= end:
+            break
+        if pos + 2 > end:
+            raise ValueError("Truncated mozLz4 match offset")
+        offset = data[pos] | (data[pos + 1] << 8)
+        pos += 2
+        if offset == 0 or offset > len(out):
+            raise ValueError(f"Invalid mozLz4 back-reference offset {offset}")
+        match_len = (token & 0x0F) + 4
+        if (token & 0x0F) == 15:
+            while True:
+                if pos >= end:
+                    raise ValueError("Truncated mozLz4 match length")
+                extra = data[pos]
+                pos += 1
+                match_len += extra
+                if extra != 255:
+                    break
+        start = len(out) - offset
+        if offset >= match_len:
+            out.extend(out[start : start + match_len])
+        else:
+            for i in range(match_len):
+                out.append(out[start + i])
+
+    if len(out) != expected_size:
+        raise ValueError(f"mozLz4 uncompressed size mismatch: got {len(out)}, expected {expected_size}")
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# Domain / eTLD+1 / CHIPS OriginAttributes Helpers
+# ---------------------------------------------------------------------------
+
+def strip_brackets_and_dots(host: str) -> str:
+    h = host.strip().lower()
+    if h.startswith("."):
+        h = h.lstrip(".")
+    if h.endswith("."):
+        h = h.rstrip(".")
+    return h
+
+
+def is_ip_host(host: str) -> bool:
+    candidate = host.strip()
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    try:
+        ipaddress.ip_address(candidate)
+        return True
+    except ValueError:
+        return False
+
+
+def compute_base_domain(raw_host: str) -> str:
+    h = raw_host.strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        return h[1:-1]
+    h = strip_brackets_and_dots(h)
+    if not h:
+        return ""
+    if is_ip_host(h) or "." not in h:
+        return h
+    labels = [lbl for lbl in h.split(".") if lbl]
+    if len(labels) <= 2:
+        return ".".join(labels)
+    last_two = ".".join(labels[-2:])
+    if last_two in COMMON_TWO_LEVEL_PUBLIC_SUFFIXES and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    if len(labels[-1]) == 2 and labels[-2] in {"co", "com", "org", "net", "gov", "edu", "ac"} and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    return last_two
+
+
+def format_gecko_partition_key(top_frame_site_key: str) -> Optional[str]:
+    raw = (top_frame_site_key or "").strip()
+    if not raw or "://" not in raw:
+        return None
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = (parsed.scheme or "").lower()
+    hostname = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not hostname:
+        return None
+    base = hostname if is_ip_host(hostname) else compute_base_domain(hostname)
+    if not base:
+        return None
+    base_sanitized = base.replace(":", "+")
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    default_port = 443 if scheme == "https" else 80
+    pk_tuple = f"({scheme},{base_sanitized},{port})" if (port is not None and port != default_port) else f"({scheme},{base_sanitized})"
+    return urllib.parse.quote(pk_tuple, safe="+")
+
+
+def build_origin_attributes(user_context_id: int, encoded_partition_key: Optional[str]) -> str:
+    parts: List[str] = []
+    if user_context_id > 0:
+        parts.append(f"userContextId={user_context_id}")
+    if encoded_partition_key:
+        parts.append(f"partitionKey={encoded_partition_key}")
+    return ("^" + "&".join(parts)) if parts else ""
+
+
+def domain_matches_filter(
+    host_key: str,
+    include_filters: Sequence[str] = (),
+    exclude_filters: Sequence[str] = (),
+) -> bool:
+    clean_host = strip_brackets_and_dots(host_key)
+    if exclude_filters:
+        for ex in exclude_filters:
+            clean_ex = strip_brackets_and_dots(ex)
+            if clean_ex and (clean_host == clean_ex or clean_host.endswith("." + clean_ex)):
+                return False
+    if not include_filters:
+        return True
+    for flt in include_filters:
+        clean_flt = strip_brackets_and_dots(flt)
+        if clean_flt and (clean_host == clean_flt or clean_host.endswith("." + clean_flt)):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Isolated SQLite Snapshot (Ardia sqlite.rs Snapshot::copying)
+# ---------------------------------------------------------------------------
+
+class SQLiteSnapshot:
+    def __init__(self, source_db: Path, prefix: str = "arc2zen-snap-") -> None:
+        self.source_db = source_db
+        self._tmp_dir: Optional[Path] = None
+        self.db_path: Optional[Path] = None
+        self._prefix = prefix
+
+    def __enter__(self) -> Path:
+        if not self.source_db.exists():
+            raise MigrationError(f"Database file not found: {self.source_db}", "db_missing")
+        real_src = self.source_db.resolve(strict=True) if self.source_db.is_symlink() else self.source_db
+        tmp_dir = Path(tempfile.mkdtemp(prefix=self._prefix))
+        if os.name != "nt":
+            tmp_dir.chmod(0o700)
+        self._tmp_dir = tmp_dir
+        dst = tmp_dir / self.source_db.name
+        try:
+            shutil.copyfile(real_src, dst)
+            if os.name != "nt":
+                dst.chmod(0o600)
+            for suffix in ("-wal", "-journal"):
+                companion = Path(str(real_src) + suffix)
+                if companion.is_file():
+                    dst_comp = Path(str(dst) + suffix)
+                    shutil.copyfile(companion, dst_comp)
+                    if os.name != "nt":
+                        dst_comp.chmod(0o600)
+        except PermissionError as exc:
+            self._cleanup()
+            raise MigrationError(
+                f"权限不足，无法读取 {self.source_db}。如被 macOS 拦截，请在系统设置中为终端授予“完全磁盘访问权限”。",
+                "db_permission",
+            ) from exc
+        except OSError as exc:
+            self._cleanup()
+            raise MigrationError(f"创建数据库快照失败 ({self.source_db}): {exc}", "db_snapshot_failed") from exc
+        self.db_path = dst
+        return dst
+
+    @staticmethod
+    def connect_readonly(snap_path: Path) -> sqlite3.Connection:
+        uri = f"file:{urllib.parse.quote(str(snap_path))}?mode=ro"
+        return sqlite3.connect(uri, uri=True, timeout=2.0)
+
+    def _cleanup(self) -> None:
+        if self._tmp_dir and self._tmp_dir.exists():
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+        self._tmp_dir = None
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._cleanup()
+
+
+# ---------------------------------------------------------------------------
+# Keychain-Free Site Catalog Scanner (Powers Visual Site Picker & `sites` CLI)
+# ---------------------------------------------------------------------------
+
+GECKO_QUOTA_REPLACE_CHARS_RE = re.compile(r'[\x00-\x1f/:*?"<>|\\]')
+
+
+@dataclasses.dataclass
+class GeckoOriginSpec:
+    canonical_origin: str
+    full_origin: str
+    suffix: str
+    group: str
+    dir_name: str
+
+
+def _read_varint(buf: bytes, pos: int, limit: Optional[int] = None) -> Tuple[int, int]:
+    end = len(buf) if limit is None else limit
+    res = 0
+    shift = 0
+    while pos < end:
+        b = buf[pos]
+        pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return res, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("Varint overflow")
+    raise ValueError("Truncated varint")
+
+
+def snappy_decompress(src: bytes) -> bytes:
+    if not src:
+        return b""
+    uncomp_len, pos = _read_varint(src, 0)
+    if uncomp_len > 32 * 1024 * 1024:
+        raise ValueError(f"Oversized Snappy block ({uncomp_len} bytes)")
+    out = bytearray()
+    n = len(src)
+    while pos < n:
+        tag = src[pos]
+        pos += 1
+        ttype = tag & 0x03
+        if ttype == 0:
+            length_code = tag >> 2
+            if length_code < 60:
+                lit_len = length_code + 1
+            else:
+                extra = length_code - 59
+                if pos + extra > n:
+                    raise ValueError("Truncated Snappy literal length")
+                lit_len = int.from_bytes(src[pos : pos + extra], "little") + 1
+                pos += extra
+            if pos + lit_len > n:
+                raise ValueError("Truncated Snappy literal payload")
+            out.extend(src[pos : pos + lit_len])
+            pos += lit_len
+        else:
+            if ttype == 1:
+                if pos >= n:
+                    raise ValueError("Truncated Snappy copy-1")
+                length = ((tag >> 2) & 0x07) + 4
+                offset = ((tag & 0xE0) << 3) | src[pos]
+                pos += 1
+            elif ttype == 2:
+                if pos + 2 > n:
+                    raise ValueError("Truncated Snappy copy-2")
+                length = (tag >> 2) + 1
+                offset = src[pos] | (src[pos + 1] << 8)
+                pos += 2
+            else:
+                if pos + 4 > n:
+                    raise ValueError("Truncated Snappy copy-4")
+                length = (tag >> 2) + 1
+                offset = int.from_bytes(src[pos : pos + 4], "little")
+                pos += 4
+            if offset <= 0 or offset > len(out):
+                raise ValueError(f"Invalid Snappy offset {offset}")
+            start = len(out) - offset
+            if length <= offset:
+                out.extend(out[start : start + length])
+            else:
+                chunk = bytes(out[start:])
+                q, r = divmod(length, offset)
+                if q:
+                    out.extend(chunk * q)
+                if r:
+                    out.extend(chunk[:r])
+    if len(out) != uncomp_len:
+        raise ValueError(f"Snappy size mismatch: {len(out)} != {uncomp_len}")
+    return bytes(out)
+
+
+def _iter_leveldb_log_records(data: bytes) -> List[bytes]:
+    block_size = 32768
+    n = len(data)
+    out: List[bytes] = []
+    frag = bytearray()
+    in_frag = False
+    for blk_start in range(0, n, block_size):
+        blk = data[blk_start : blk_start + block_size]
+        pos = 0
+        blen = len(blk)
+        while blen - pos >= 7:
+            _, length, rtype = struct.unpack_from("<IHB", blk, pos)
+            pos += 7
+            if rtype == 0 and length == 0:
+                in_frag = False
+                frag.clear()
+                break
+            if pos + length > blen:
+                in_frag = False
+                frag.clear()
+                break
+            chunk = blk[pos : pos + length]
+            pos += length
+            if rtype == 1:
+                in_frag = False
+                frag.clear()
+                out.append(chunk)
+            elif rtype == 2:
+                frag = bytearray(chunk)
+                in_frag = True
+            elif rtype == 3 and in_frag:
+                frag.extend(chunk)
+            elif rtype == 4 and in_frag:
+                frag.extend(chunk)
+                in_frag = False
+                out.append(bytes(frag))
+                frag.clear()
+    return out
+
+
+def _resolve_leveldb_active_files(leveldb_dir: Path) -> Optional[Tuple[Set[int], Set[int]]]:
+    current_file = leveldb_dir / "CURRENT"
+    if not current_file.is_file():
+        return None
+    try:
+        manifest_name = current_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if not manifest_name:
+            return None
+        manifest_path = leveldb_dir / manifest_name
+        if not manifest_path.is_file():
+            return None
+        live_sst: Set[int] = set()
+        log_num = 0
+        prev_log_num = -1
+        saw_edit = False
+        for rec in _iter_leveldb_log_records(manifest_path.read_bytes()):
+            p = 0
+            end = len(rec)
+            while p < end:
+                try:
+                    tag, p = _read_varint(rec, p, end)
+                    if tag == 1:
+                        slen, p = _read_varint(rec, p, end)
+                        if p + slen > end:
+                            break
+                        p += slen
+                    elif tag == 2:
+                        log_num, p = _read_varint(rec, p, end)
+                        saw_edit = True
+                    elif tag in (3, 4):
+                        _, p = _read_varint(rec, p, end)
+                    elif tag == 5:
+                        _, p = _read_varint(rec, p, end)
+                        klen, p = _read_varint(rec, p, end)
+                        if p + klen > end:
+                            break
+                        p += klen
+                    elif tag == 6:
+                        _, p = _read_varint(rec, p, end)
+                        fnum, p = _read_varint(rec, p, end)
+                        live_sst.discard(fnum)
+                        saw_edit = True
+                    elif tag == 7:
+                        _, p = _read_varint(rec, p, end)
+                        fnum, p = _read_varint(rec, p, end)
+                        _, p = _read_varint(rec, p, end)
+                        s_len, p = _read_varint(rec, p, end)
+                        p += s_len
+                        l_len, p = _read_varint(rec, p, end)
+                        p += l_len
+                        if p > end:
+                            break
+                        live_sst.add(fnum)
+                        saw_edit = True
+                    elif tag == 9:
+                        prev_log_num, p = _read_varint(rec, p, end)
+                    else:
+                        break
+                except ValueError:
+                    break
+        if not saw_edit:
+            return None
+        valid_logs = {log_num}
+        if prev_log_num >= 0:
+            valid_logs.add(prev_log_num)
+        return live_sst, valid_logs
+    except Exception:
+        return None
+
+
+def _parse_sstable_block(raw_block: bytes) -> List[Tuple[bytes, bytes]]:
+    if len(raw_block) < 4:
+        return []
+    num_restarts = struct.unpack_from("<I", raw_block, len(raw_block) - 4)[0]
+    if num_restarts > (len(raw_block) - 4) // 4:
+        return []
+    limit = len(raw_block) - 4 * (1 + num_restarts)
+    pos = 0
+    prev_key = b""
+    entries: List[Tuple[bytes, bytes]] = []
+    while pos < limit:
+        try:
+            shared, pos = _read_varint(raw_block, pos, limit)
+            non_shared, pos = _read_varint(raw_block, pos, limit)
+            val_len, pos = _read_varint(raw_block, pos, limit)
+        except ValueError:
+            break
+        if shared > len(prev_key) or pos + non_shared + val_len > limit:
+            break
+        key = prev_key[:shared] + raw_block[pos : pos + non_shared]
+        pos += non_shared
+        val = raw_block[pos : pos + val_len]
+        pos += val_len
+        prev_key = key
+        entries.append((key, val))
+    return entries
+
+
+def _read_sstable_block(data: bytes, offset: int, size: int) -> bytes:
+    if offset < 0 or size < 0 or offset + size + 5 > len(data):
+        raise ValueError("Out-of-bounds SSTable block")
+    payload = data[offset : offset + size]
+    ctype = data[offset + size]
+    if ctype == 0:
+        return payload
+    if ctype == 1:
+        return snappy_decompress(payload)
+    raise ValueError(f"Unsupported SSTable block compression type {ctype}")
+
+
+def _sstable_block_overlaps_spans(
+    prev_max_ukey: Optional[bytes],
+    curr_max_ukey: bytes,
+    spans: Sequence[Tuple[bytes, bytes]],
+) -> bool:
+    for lo, hi in spans:
+        if curr_max_ukey >= lo and (prev_max_ukey is None or prev_max_ukey < hi):
+            return True
+    return False
+
+
+def _iter_sstable_records(
+    data: bytes,
+    spans: Sequence[Tuple[bytes, bytes]],
+) -> List[Tuple[int, int, bytes, bytes]]:
+    if len(data) < 48 or data[-8:] != b"\x57\xfb\x80\x8b\x24\x75\x47\xdb":
+        return []
+    footer = data[-48:]
+    try:
+        _, p = _read_varint(footer, 0, 40)
+        _, p = _read_varint(footer, p, 40)
+        idx_off, p = _read_varint(footer, p, 40)
+        idx_sz, _ = _read_varint(footer, p, 40)
+        idx_block = _read_sstable_block(data, idx_off, idx_sz)
+    except Exception:
+        return []
+    results: List[Tuple[int, int, bytes, bytes]] = []
+    prev_max_ukey: Optional[bytes] = None
+    for idx_ikey, handle_bytes in _parse_sstable_block(idx_block):
+        curr_max_ukey = idx_ikey[:-8] if len(idx_ikey) >= 8 else idx_ikey
+        should_read = _sstable_block_overlaps_spans(prev_max_ukey, curr_max_ukey, spans)
+        prev_max_ukey = curr_max_ukey
+        if not should_read:
+            continue
+        try:
+            b_off, hp = _read_varint(handle_bytes, 0)
+            b_sz, _ = _read_varint(handle_bytes, hp)
+            d_block = _read_sstable_block(data, b_off, b_sz)
+        except Exception:
+            continue
+        for ikey, val in _parse_sstable_block(d_block):
+            if len(ikey) >= 8:
+                ukey = ikey[:-8]
+                tag = struct.unpack_from("<Q", ikey, len(ikey) - 8)[0]
+                results.append(((tag >> 8), (tag & 0xFF), ukey, val))
+    return results
+
+
+def _iter_wal_records(data: bytes) -> List[Tuple[int, int, bytes, bytes]]:
+    results: List[Tuple[int, int, bytes, bytes]] = []
+    for rec in _iter_leveldb_log_records(data):
+        if len(rec) < 12:
+            continue
+        base_seq, count = struct.unpack_from("<QI", rec, 0)
+        rp = 12
+        end = len(rec)
+        for i in range(count):
+            if rp >= end:
+                break
+            vtype = rec[rp]
+            rp += 1
+            try:
+                klen, rp = _read_varint(rec, rp, end)
+                if rp + klen > end:
+                    break
+                ukey = rec[rp : rp + klen]
+                rp += klen
+                if vtype == 1:
+                    vlen, rp = _read_varint(rec, rp, end)
+                    if rp + vlen > end:
+                        break
+                    val = rec[rp : rp + vlen]
+                    rp += vlen
+                elif vtype == 0:
+                    val = b""
+                else:
+                    break
+                results.append((base_seq + i, vtype, ukey, val))
+            except ValueError:
+                break
+    return results
+
+
+def decode_chromium_domstorage_string(raw: bytes) -> Optional[str]:
+    if not raw:
+        return None
+    tag = raw[0]
+    body = raw[1:]
+    if tag == 1:
+        return body.decode("latin-1")
+    if tag == 0:
+        if len(body) % 2 != 0:
+            return None
+        return body.decode("utf-16-le", errors="surrogatepass")
+    return None
+
+
+def canonicalize_web_origin(raw_origin: str) -> Optional[str]:
+    """Validate and normalize first-party http/https web origins (rejecting partitioned `^` StorageKeys)."""
+    if not raw_origin or "^" in raw_origin or "://" not in raw_origin:
+        return None
+    parsed = urllib.parse.urlsplit(raw_origin)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    host_fmt = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+    default_port = 443 if scheme == "https" else 80
+    if port is not None and port != default_port:
+        return f"{scheme}://{host_fmt}:{port}"
+    return f"{scheme}://{host_fmt}"
+
+
+_LS_CACHE: Dict[Tuple[str, Tuple[Tuple[str, int, int], ...]], Tuple[Dict[str, Dict[str, str]], Dict[str, int]]] = {}
+
+
+def read_arc_profile_local_storage(
+    profile_dir: Path,
+    *,
+    use_cache: bool = True,
+) -> Tuple[Dict[str, Dict[str, str]], Dict[str, int]]:
+    """
+    Snapshot & parse Chromium's `Local Storage/leveldb` directory without touching LOCK or Keychain.
+    Returns `(origin_kv_map, origin_last_modified_us)`.
+    """
+    leveldb_dir = profile_dir / "Local Storage" / "leveldb"
+    if not leveldb_dir.is_dir():
+        return {}, {}
+
+    sig_items: List[Tuple[str, int, int]] = []
+    try:
+        for entry in sorted(leveldb_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_file() and entry.name != "LOCK":
+                st = entry.stat()
+                sig_items.append((entry.name, int(st.st_size), int(st.st_mtime_ns)))
+    except OSError:
+        return {}, {}
+
+    cache_key = (str(leveldb_dir), tuple(sig_items))
+    if use_cache and cache_key in _LS_CACHE:
+        return _LS_CACHE[cache_key]
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="arc2zen-ls-snap-"))
+    if os.name != "nt":
+        tmp_dir.chmod(0o700)
+    try:
+        for entry in leveldb_dir.iterdir():
+            if entry.is_file() and entry.name != "LOCK":
+                dst = tmp_dir / entry.name
+                shutil.copyfile(entry, dst)
+                if os.name != "nt":
+                    dst.chmod(0o600)
+
+        active_info = _resolve_leveldb_active_files(tmp_dir)
+        spans = ((b"META:", b"META;"), (b"_http://", b"_http:/0"), (b"_https://", b"_https:/0"))
+        best: Dict[bytes, Tuple[int, int, bytes]] = {}
+
+        for fn in sorted(os.listdir(tmp_dir)):
+            fp = tmp_dir / fn
+            if fn.endswith((".ldb", ".sst")):
+                stem = fn.rsplit(".", 1)[0]
+                if active_info is not None and stem.isdigit() and int(stem) not in active_info[0]:
+                    continue
+                records = _iter_sstable_records(fp.read_bytes(), spans)
+            elif fn.endswith(".log"):
+                stem = fn.rsplit(".", 1)[0]
+                if active_info is not None and stem.isdigit():
+                    fnum = int(stem)
+                    min_log = min(active_info[1]) if active_info[1] else 0
+                    if fnum < min_log and fnum not in active_info[1]:
+                        continue
+                records = _iter_wal_records(fp.read_bytes())
+            else:
+                continue
+
+            for seq, vtype, ukey, val in records:
+                if not (ukey.startswith(b"_http") or ukey.startswith(b"META:http")):
+                    continue
+                prev = best.get(ukey)
+                if prev is None or seq >= prev[0]:
+                    best[ukey] = (seq, vtype, val)
+
+        origin_items: Dict[str, Dict[str, str]] = {}
+        origin_ts_us: Dict[str, int] = {}
+
+        for ukey, (_, vtype, val) in best.items():
+            if vtype != 1:
+                continue
+            if ukey.startswith(b"META:"):
+                raw_orig = ukey[5:].decode("utf-8", errors="ignore").strip()
+                norm_orig = canonicalize_web_origin(raw_orig)
+                if norm_orig and val:
+                    try:
+                        p = 0
+                        while p < len(val):
+                            ftag, p = _read_varint(val, p)
+                            wtype = ftag & 0x07
+                            fno = ftag >> 3
+                            if wtype == 0:
+                                fval, p = _read_varint(val, p)
+                                if fno == 1 and fval > CHROMIUM_EPOCH_OFFSET_US:
+                                    origin_ts_us[norm_orig] = int(fval - CHROMIUM_EPOCH_OFFSET_US)
+                            elif wtype == 1:
+                                p += 8
+                            elif wtype == 2:
+                                sl, p = _read_varint(val, p)
+                                p += sl
+                            elif wtype == 5:
+                                p += 4
+                            else:
+                                break
+                    except Exception:
+                        pass
+                continue
+
+            nul = ukey.find(b"\x00", 1)
+            if nul <= 1:
+                continue
+            raw_orig = ukey[1:nul].decode("utf-8", errors="ignore").strip()
+            norm_orig = canonicalize_web_origin(raw_orig)
+            if not norm_orig:
+                continue
+            k_str = decode_chromium_domstorage_string(ukey[nul + 1 :])
+            v_str = decode_chromium_domstorage_string(val)
+            if k_str is None or v_str is None:
+                continue
+            origin_items.setdefault(norm_orig, {})[k_str] = v_str
+
+        origin_items = {orig: kv for orig, kv in origin_items.items() if kv}
+        result = (origin_items, origin_ts_us)
+        if use_cache:
+            if len(_LS_CACHE) >= 8:
+                _LS_CACHE.clear()
+            _LS_CACHE[cache_key] = result
+        return result
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def utf16_code_unit_len(text: str) -> int:
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def encode_gecko_lsng_value(val_str: str) -> Tuple[int, int, int, bytes]:
+    u16_len = utf16_code_unit_len(val_str)
+    try:
+        utf8_bytes = val_str.encode("utf-8")
+        return u16_len, 1, 0, utf8_bytes
+    except UnicodeEncodeError:
+        u16_bytes = val_str.encode("utf-16-le", errors="surrogatepass")
+        return len(u16_bytes) // 2, 0, 0, u16_bytes
+
+
+def sanitize_gecko_origin_dir(origin_no_suffix: str, suffix: str = "") -> str:
+    return GECKO_QUOTA_REPLACE_CHARS_RE.sub("+", origin_no_suffix) + suffix
+
+
+def build_gecko_origin_spec(raw_origin: str, user_context_id: int) -> Optional[GeckoOriginSpec]:
+    canon = canonicalize_web_origin(raw_origin)
+    if not canon:
+        return None
+    parsed = urllib.parse.urlsplit(canon)
+    raw_host = (parsed.hostname or "").lower()
+    if not raw_host:
+        return None
+    if ":" in raw_host and not raw_host.startswith("["):
+        base_group = f"[{raw_host}]"
+    else:
+        base_group = compute_base_domain(raw_host)
+    if not base_group:
+        return None
+    suffix = f"^userContextId={user_context_id}" if user_context_id > 0 else ""
+    group = base_group + suffix
+    full_origin = canon + suffix
+    dir_name = sanitize_gecko_origin_dir(canon, suffix)
+    return GeckoOriginSpec(
+        canonical_origin=canon,
+        full_origin=full_origin,
+        suffix=suffix,
+        group=group,
+        dir_name=dir_name,
+    )
+
+
+def build_gecko_metadata_v2(*, timestamp_us: int, suffix: str, group: str, full_origin: str) -> bytes:
+    suf_b = suffix.encode("utf-8")
+    grp_b = group.encode("utf-8")
+    ori_b = full_origin.encode("utf-8")
+    maint_days = max(0, int(timestamp_us // 1_000_000 // 86400))
+    return (
+        struct.pack(">qBII", timestamp_us, 0, 3, maint_days)
+        + struct.pack(">I", len(suf_b)) + suf_b
+        + struct.pack(">I", len(grp_b)) + grp_b
+        + struct.pack(">I", len(ori_b)) + ori_b
+        + b"\x00"
+    )
+
+
+def strip_gecko_metadata_v2_usage_trailer(raw_mv2: bytes) -> bytes:
+    if len(raw_mv2) < 30:
+        return raw_mv2
+    try:
+        pos = 17
+        slen = struct.unpack_from(">I", raw_mv2, pos)[0]; pos += 4 + slen
+        glen = struct.unpack_from(">I", raw_mv2, pos)[0]; pos += 4 + glen
+        olen = struct.unpack_from(">I", raw_mv2, pos)[0]; pos += 4 + olen
+        pos += 1
+        if pos <= len(raw_mv2):
+            return raw_mv2[:pos]
+    except Exception:
+        pass
+    return raw_mv2
+
+
+def _ensure_gecko_lsng_db_initialized(conn: sqlite3.Connection, full_origin: str, now_us: int) -> None:
+    cur = conn.cursor()
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='data'")
+    if cur.fetchone() is None:
+        conn.executescript(
+            """
+            PRAGMA page_size = 1024;
+            PRAGMA auto_vacuum = 2;
+            PRAGMA journal_mode = DELETE;
+            PRAGMA user_version = 80;
+            CREATE TABLE database(
+                origin TEXT NOT NULL,
+                usage INTEGER NOT NULL DEFAULT 0,
+                last_vacuum_time INTEGER NOT NULL DEFAULT 0,
+                last_analyze_time INTEGER NOT NULL DEFAULT 0,
+                last_vacuum_size INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE data(
+                key TEXT PRIMARY KEY,
+                utf16_length INTEGER NOT NULL,
+                conversion_type INTEGER NOT NULL,
+                compression_type INTEGER NOT NULL,
+                last_access_time INTEGER NOT NULL DEFAULT 0,
+                value BLOB NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO database (origin, usage, last_vacuum_time, last_analyze_time, last_vacuum_size) VALUES (?, 0, ?, 0, 0)",
+            (full_origin, now_us),
+        )
+        conn.commit()
+
+
+def apply_local_storage_to_zen(
+    zen_profile: ZenProfileInfo,
+    ls_batches: Sequence[Tuple[List[Tuple[GeckoOriginSpec, Dict[str, str], int]], ProfileImportStats]],
+    *,
+    conflict_policy: str = "overwrite",
+    now_us: int,
+    dry_run: bool = False,
+) -> None:
+    wrote_any_origin = False
+    default_storage_root = zen_profile.path / "storage" / "default"
+
+    for origin_entries, stats in ls_batches:
+        for spec, kv_items, arc_origin_ts_us in origin_entries:
+            if not kv_items:
+                continue
+            origin_dir = default_storage_root / spec.dir_name
+            ls_dir = origin_dir / "ls"
+            ls_db = ls_dir / "data.sqlite"
+            mv2_path = origin_dir / ".metadata-v2"
+
+            existing_keys: Set[str] = set()
+            zen_origin_ts_us = 0
+            if mv2_path.is_file():
+                try:
+                    raw_mv2 = mv2_path.read_bytes()
+                    if len(raw_mv2) >= 8:
+                        zen_origin_ts_us = int(struct.unpack_from(">q", raw_mv2, 0)[0])
+                except Exception:
+                    zen_origin_ts_us = 0
+            if ls_db.is_file():
+                try:
+                    with SQLiteSnapshot(ls_db, prefix="arc2zen-lsro-") as snap_ls:
+                        ro_conn = SQLiteSnapshot.connect_readonly(snap_ls)
+                        try:
+                            existing_keys = {str(r[0]) for r in ro_conn.execute("SELECT key FROM data").fetchall()}
+                        finally:
+                            ro_conn.close()
+                except Exception:
+                    existing_keys = set()
+
+            if conflict_policy == "newer" and existing_keys and arc_origin_ts_us > 0 and zen_origin_ts_us > arc_origin_ts_us:
+                stats.ls_keys_skipped += len(kv_items)
+                continue
+
+            atomic_replace = conflict_policy in ("overwrite", "newer")
+            added = 0
+            updated = 0
+            skipped = 0
+            rows_to_write: List[Tuple[str, int, int, int, int, bytes]] = []
+
+            for k, v in kv_items.items():
+                if len(k) > 524288 or len(v) > 8 * 1024 * 1024:
+                    continue
+                u16_len, conv, comp, blob = encode_gecko_lsng_value(v)
+                if k in existing_keys:
+                    if conflict_policy == "skip":
+                        skipped += 1
+                        continue
+                    updated += 1
+                else:
+                    added += 1
+                rows_to_write.append((k, u16_len, conv, comp, 0, blob))
+
+            stats.ls_keys_added += added
+            stats.ls_keys_updated += updated
+            stats.ls_keys_skipped += skipped
+            if added > 0 or updated > 0:
+                stats.ls_origins_written += 1
+                bd = compute_base_domain(urllib.parse.urlsplit(spec.canonical_origin).hostname or "")
+                if bd:
+                    stats.domain_counts[bd] = stats.domain_counts.get(bd, 0) + added + updated
+
+            if dry_run or not rows_to_write:
+                continue
+
+            ls_dir.mkdir(parents=True, exist_ok=True)
+            if mv2_path.is_file():
+                cleaned_mv2 = strip_gecko_metadata_v2_usage_trailer(mv2_path.read_bytes())
+                tmp_mv2 = origin_dir / ".metadata-v2.tmp"
+                tmp_mv2.write_bytes(cleaned_mv2)
+                os.replace(tmp_mv2, mv2_path)
+            else:
+                mv2_bytes = build_gecko_metadata_v2(
+                    timestamp_us=now_us,
+                    suffix=spec.suffix,
+                    group=spec.group,
+                    full_origin=spec.full_origin,
+                )
+                tmp_mv2 = origin_dir / ".metadata-v2.tmp"
+                tmp_mv2.write_bytes(mv2_bytes)
+                os.replace(tmp_mv2, mv2_path)
+
+            conn = sqlite3.connect(str(ls_db), timeout=15.0)
+            try:
+                _ensure_gecko_lsng_db_initialized(conn, spec.full_origin, now_us)
+                cur = conn.cursor()
+                if atomic_replace:
+                    cur.execute("DELETE FROM data")
+                cur.executemany(
+                    """
+                    INSERT INTO data (key, utf16_length, conversion_type, compression_type, last_access_time, value)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        utf16_length = excluded.utf16_length,
+                        conversion_type = excluded.conversion_type,
+                        compression_type = excluded.compression_type,
+                        last_access_time = excluded.last_access_time,
+                        value = excluded.value
+                    """,
+                    rows_to_write,
+                )
+                total_usage = 0
+                for r_key, r_u16_len in cur.execute("SELECT key, utf16_length FROM data").fetchall():
+                    total_usage += utf16_code_unit_len(str(r_key)) + int(r_u16_len or 0)
+                cur.execute("SELECT COUNT(*) FROM database")
+                if cur.fetchone()[0] == 0:
+                    cur.execute(
+                        "INSERT INTO database (origin, usage, last_vacuum_time, last_analyze_time, last_vacuum_size) VALUES (?, ?, ?, 0, 0)",
+                        (spec.full_origin, total_usage, now_us),
+                    )
+                else:
+                    cur.execute("UPDATE database SET origin = ?, usage = ?", (spec.full_origin, total_usage))
+                conn.commit()
+                qc = conn.execute("PRAGMA quick_check").fetchone()
+                if not qc or str(qc[0]).lower() != "ok":
+                    raise MigrationError(f"写入后 Zen Local Storage 库自检失败 ({spec.dir_name})", "verify_failed")
+            finally:
+                conn.close()
+
+            for stale_sidecar in ("-wal", "-shm"):
+                Path(str(ls_db) + stale_sidecar).unlink(missing_ok=True)
+            if os.name != "nt" and ls_db.is_file():
+                ls_db.chmod(0o600)
+
+            if atomic_replace and (urllib.parse.urlsplit(spec.canonical_origin).hostname or "").lower() == "web.telegram.org":
+                tg_idb_dir = origin_dir / "idb"
+                if tg_idb_dir.is_dir():
+                    cleaned_cnt = 0
+                    for child in list(tg_idb_dir.iterdir()):
+                        try:
+                            if child.is_dir():
+                                shutil.rmtree(child)
+                            else:
+                                child.unlink(missing_ok=True)
+                            cleaned_cnt += 1
+                        except OSError:
+                            pass
+                    if cleaned_cnt > 0:
+                        stats.telegram_idb_cleaned += 1
+
+            wrote_any_origin = True
+
+    if wrote_any_origin and not dry_run:
+        storage_db = zen_profile.path / "storage.sqlite"
+        if storage_db.is_file():
+            sconn = sqlite3.connect(str(storage_db), timeout=10.0)
+            try:
+                scur = sconn.cursor()
+                scur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='cache'")
+                if scur.fetchone() is not None:
+                    scur.execute("UPDATE cache SET valid = 0 WHERE valid != 0")
+                    sconn.commit()
+                try:
+                    sconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+            finally:
+                sconn.close()
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Snappy Compressor, Chromium IndexedDB V8 Reader & Gecko IDB Writer
+# ---------------------------------------------------------------------------
+_FIREBASE_IDB_CACHE: Dict[Tuple[str, float], Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]] = {}
+
+SCTAG_FLOAT_MAX = 0xFFF00000
+SCTAG_HEADER = 0xFFF10000
+SCTAG_NULL = 0xFFFF0000
+SCTAG_UNDEFINED = 0xFFFF0001
+SCTAG_BOOLEAN = 0xFFFF0002
+SCTAG_INT32 = 0xFFFF0003
+SCTAG_STRING = 0xFFFF0004
+SCTAG_ARRAY_OBJECT = 0xFFFF0007
+SCTAG_OBJECT_OBJECT = 0xFFFF0008
+SCTAG_END_OF_KEYS = 0xFFFF0013
+JS_STRUCTURED_CLONE_VERSION = 9
+JS_SC_DIFFERENT_PROCESS_FOR_IDB = 3
+GECKO_IDB_DEFAULT_SCHEMA_VERSION = 432
+
+
+def _encode_varint(val: int) -> bytes:
+    if val < 0:
+        raise ValueError("varint must be non-negative")
+    out = bytearray()
+    while val >= 0x80:
+        out.append((val & 0x7F) | 0x80)
+        val >>= 7
+    out.append(val & 0x7F)
+    return bytes(out)
+
+
+def snappy_compress(data: bytes) -> bytes:
+    n = len(data)
+    out = bytearray(_encode_varint(n))
+    if n == 0:
+        return bytes(out)
+
+    def _emit_literal(lit: bytes) -> None:
+        ln = len(lit)
+        if ln == 0:
+            return
+        m1 = ln - 1
+        if m1 < 60:
+            out.append(m1 << 2)
+        elif m1 <= 0xFF:
+            out.append(60 << 2)
+            out.append(m1)
+        elif m1 <= 0xFFFF:
+            out.append(61 << 2)
+            out.extend(struct.pack("<H", m1))
+        elif m1 <= 0xFFFFFF:
+            out.append(62 << 2)
+            out.extend(struct.pack("<I", m1)[:3])
+        else:
+            out.append(63 << 2)
+            out.extend(struct.pack("<I", m1))
+        out.extend(lit)
+
+    def _emit_copy(offset: int, length: int) -> None:
+        while length > 0:
+            chunk = min(length, 64)
+            if 0 < length - chunk < 4:
+                chunk = length - 4
+            if 4 <= chunk <= 11 and offset < 2048:
+                out.append(0x01 | ((chunk - 4) << 2) | ((offset >> 8) << 5))
+                out.append(offset & 0xFF)
+            elif offset < 65536:
+                out.append(0x02 | ((chunk - 1) << 2))
+                out.extend(struct.pack("<H", offset))
+            else:
+                out.append(0x03 | ((chunk - 1) << 2))
+                out.extend(struct.pack("<I", offset))
+            length -= chunk
+
+    if n < 16:
+        _emit_literal(data)
+        return bytes(out)
+
+    table: Dict[int, int] = {}
+    lit_start = 0
+    ip = 0
+    limit = n - 4
+    while ip <= limit:
+        w = struct.unpack_from("<I", data, ip)[0]
+        h = ((w * 0x1E35A7BD) & 0xFFFFFFFF) >> 18
+        cand = table.get(h, -1)
+        table[h] = ip
+        if cand >= 0 and 0 < ip - cand <= 65535 and data[cand : cand + 4] == data[ip : ip + 4]:
+            _emit_literal(data[lit_start:ip])
+            offset = ip - cand
+            mlen = 4
+            while ip + mlen < n and data[cand + mlen] == data[ip + mlen]:
+                mlen += 1
+            _emit_copy(offset, mlen)
+            ip += mlen
+            lit_start = ip
+        else:
+            ip += 1
+    _emit_literal(data[lit_start:])
+    return bytes(out)
+
+
+def gecko_idb_sqlite_filename(dbname: str) -> str:
+    h = 0
+    raw16 = dbname.encode("utf-16-le", "surrogatepass")
+    for i in range(0, len(raw16), 2):
+        code = raw16[i] | (raw16[i + 1] << 8)
+        h = ((h << 5) | (h >> 27)) & 0xFFFFFFFF
+        h = ((h ^ code) * 0x9E3779B9) & 0xFFFFFFFF
+    enc: List[str] = []
+    for ch in dbname:
+        o = ord(ch)
+        if ch in '/:*?"<>|\\%' or o < 0x20 or o > 0x7E:
+            for b in ch.encode("utf-8", "surrogatepass"):
+                enc.append(f"%{b:02X}")
+        else:
+            enc.append(ch)
+    s = "".join(enc)
+    out: List[str] = []
+    lo, hi = 0, len(s) - 1
+    while lo <= hi and len(out) < 21:
+        out.append(s[lo])
+        lo += 1
+        if lo <= hi and len(out) < 21:
+            out.append(s[hi])
+            hi -= 1
+    return f"{h}{''.join(out)}.sqlite"
+
+
+def encode_gecko_idb_key(key: str) -> bytes:
+    buf = bytearray([0x30])
+    u16 = key.encode("utf-16-le", "surrogatepass")
+    for i in range(0, len(u16), 2):
+        val = u16[i] | (u16[i + 1] << 8)
+        if val <= 0x007E:
+            buf.append(val + 1)
+        elif val <= 0x407E:
+            c = (val - 0x7F + 0x8000) & 0xFFFF
+            buf.append((c >> 8) & 0xFF)
+            buf.append(c & 0xFF)
+        else:
+            c = ((val << 6) | 0x00C00000) & 0xFFFFFF
+            buf.append((c >> 16) & 0xFF)
+            buf.append((c >> 8) & 0xFF)
+            buf.append(c & 0xFF)
+    while buf and buf[-1] == 0:
+        buf.pop()
+    return bytes(buf)
+
+
+def encode_spidermonkey_structured_clone(val: Any) -> bytes:
+    import math
+
+    buf = bytearray()
+
+    def _pair(tag: int, data: int) -> None:
+        buf.extend(struct.pack("<II", data & 0xFFFFFFFF, tag & 0xFFFFFFFF))
+
+    def _write_str(s: str) -> None:
+        try:
+            raw_l1 = s.encode("latin-1")
+            is_l1 = True
+        except UnicodeEncodeError:
+            is_l1 = False
+        if is_l1:
+            ln = len(raw_l1)
+            _pair(SCTAG_STRING, 0x80000000 | ln)
+            buf.extend(raw_l1)
+            pad = (-ln) & 7
+            if pad:
+                buf.extend(b"\x00" * pad)
+        else:
+            raw_u16 = s.encode("utf-16-le", "surrogatepass")
+            units = len(raw_u16) // 2
+            _pair(SCTAG_STRING, units)
+            buf.extend(raw_u16)
+            pad = (-len(raw_u16)) & 7
+            if pad:
+                buf.extend(b"\x00" * pad)
+
+    def _write_double(f: float) -> None:
+        if math.isnan(f):
+            buf.extend(struct.pack("<II", 0x00000000, 0x7FF80000))
+        else:
+            raw_d = struct.pack("<d", f)
+            _, hi = struct.unpack("<II", raw_d)
+            if hi > SCTAG_FLOAT_MAX and not math.isinf(f):
+                buf.extend(struct.pack("<II", 0x00000000, 0x7FF80000))
+            else:
+                buf.extend(raw_d)
+
+    def _enc(v: Any) -> None:
+        if v is None:
+            _pair(SCTAG_NULL, 0)
+        elif v is True:
+            _pair(SCTAG_BOOLEAN, 1)
+        elif v is False:
+            _pair(SCTAG_BOOLEAN, 0)
+        elif isinstance(v, int):
+            if -2147483648 <= v <= 2147483647:
+                _pair(SCTAG_INT32, v & 0xFFFFFFFF)
+            else:
+                _write_double(float(v))
+        elif isinstance(v, float):
+            _write_double(v)
+        elif isinstance(v, str):
+            _write_str(v)
+        elif isinstance(v, (list, tuple)):
+            _pair(SCTAG_ARRAY_OBJECT, len(v))
+            for idx, item in enumerate(v):
+                _pair(SCTAG_INT32, idx)
+                _enc(item)
+            _pair(SCTAG_END_OF_KEYS, 0)
+        elif isinstance(v, dict):
+            _pair(SCTAG_OBJECT_OBJECT, 0)
+            for k, item in v.items():
+                _write_str(str(k))
+                _enc(item)
+            _pair(SCTAG_END_OF_KEYS, 0)
+        else:
+            _write_str(str(v))
+
+    _pair(SCTAG_HEADER, (JS_STRUCTURED_CLONE_VERSION << 16) | JS_SC_DIFFERENT_PROCESS_FOR_IDB)
+    _enc(val)
+    return bytes(buf)
+
+
+class _V8UndefinedSentinel:
+    pass
+
+
+_V8_UNDEF = _V8UndefinedSentinel()
+
+
+def _iter_all_sstable_records_unfiltered(raw: bytes):
+    if len(raw) < 48:
+        return
+    footer = raw[-48:]
+    if footer[40:] != b"\x57\xfb\x80\x8b\x24\x75\x47\xdb":
+        return
+    p = 0
+    _, p = _read_varint(footer, p, 40)
+    _, p = _read_varint(footer, p, 40)
+    idx_off, p = _read_varint(footer, p, 40)
+    idx_sz, p = _read_varint(footer, p, 40)
+    idx_blk = _read_sstable_block(raw, idx_off, idx_sz)
+    if not idx_blk:
+        return
+    for _, h_bytes in _parse_sstable_block(idx_blk):
+        hp = 0
+        b_off, hp = _read_varint(h_bytes, hp, len(h_bytes))
+        b_sz, hp = _read_varint(h_bytes, hp, len(h_bytes))
+        dblk = _read_sstable_block(raw, b_off, b_sz)
+        if dblk:
+            yield from _parse_sstable_block(dblk)
+
+
+def _dump_idb_leveldb_live_records(ldb_dir: Path) -> Dict[bytes, bytes]:
+    active = _resolve_leveldb_active_files(ldb_dir)
+    sst_nums = active[0] if active else set()
+    log_nums = active[1] if active else set()
+    entries: List[Tuple[int, int, bytes, bytes]] = []
+    files: List[Tuple[str, int, Path]] = []
+    for f in sorted(ldb_dir.iterdir()):
+        if not f.is_file():
+            continue
+        if f.suffix in (".ldb", ".sst") and f.stem.isdigit():
+            num = int(f.stem)
+            if not active or num in sst_nums:
+                files.append(("ldb", num, f))
+        elif f.suffix == ".log" and f.stem.isdigit():
+            num = int(f.stem)
+            if not active or num in log_nums:
+                files.append(("log", num, f))
+
+    for ftype, _, fp in files:
+        try:
+            raw = fp.read_bytes()
+        except OSError:
+            continue
+        if ftype == "ldb":
+            for ikey, val in _iter_all_sstable_records_unfiltered(raw):
+                if len(ikey) >= 8:
+                    ukey = ikey[:-8]
+                    seq_type = struct.unpack_from("<Q", ikey, len(ikey) - 8)[0]
+                    entries.append((seq_type >> 8, seq_type & 0xFF, ukey, val))
+        else:
+            for rec in _iter_leveldb_log_records(raw):
+                if len(rec) < 12:
+                    continue
+                base_seq, _ = struct.unpack_from("<QI", rec, 0)
+                pos = 12
+                idx = 0
+                end = len(rec)
+                while pos < end:
+                    try:
+                        vtype = rec[pos]
+                        pos += 1
+                        klen, pos = _read_varint(rec, pos, end)
+                        if pos + klen > end:
+                            break
+                        ukey = rec[pos : pos + klen]
+                        pos += klen
+                        if vtype == 1:
+                            vlen, pos = _read_varint(rec, pos, end)
+                            if pos + vlen > end:
+                                break
+                            val = rec[pos : pos + vlen]
+                            pos += vlen
+                        else:
+                            val = b""
+                        entries.append((base_seq + idx, vtype, ukey, val))
+                        idx += 1
+                    except ValueError:
+                        break
+
+    entries.sort(key=lambda x: x[0])
+    live: Dict[bytes, bytes] = {}
+    for _, vtype, ukey, val in entries:
+        if vtype == 1:
+            live[ukey] = val
+        elif vtype == 0:
+            live.pop(ukey, None)
+    return live
+
+
+def _decode_idb_key_prefix(buf: bytes, pos: int = 0) -> Tuple[int, int, int, int]:
+    if pos >= len(buf):
+        raise ValueError("Empty IDB KeyPrefix")
+    b0 = buf[pos]
+    pos += 1
+    db_len = ((b0 >> 5) & 0x07) + 1
+    st_len = ((b0 >> 2) & 0x07) + 1
+    ix_len = (b0 & 0x03) + 1
+    if pos + db_len + st_len + ix_len > len(buf):
+        raise ValueError("Truncated IDB KeyPrefix")
+    db_id = int.from_bytes(buf[pos : pos + db_len], "little")
+    pos += db_len
+    st_id = int.from_bytes(buf[pos : pos + st_len], "little")
+    pos += st_len
+    ix_id = int.from_bytes(buf[pos : pos + ix_len], "little")
+    pos += ix_len
+    return db_id, st_id, ix_id, pos
+
+
+def _read_idb_utf16be_with_len(buf: bytes, pos: int) -> Tuple[str, int]:
+    units, pos = _read_varint(buf, pos, len(buf))
+    blen = units * 2
+    if pos + blen > len(buf):
+        raise ValueError("Truncated IDB StringWithLength")
+    return buf[pos : pos + blen].decode("utf-16-be", errors="surrogatepass"), pos + blen
+
+
+def decode_blink_v8_serialized_value(
+    raw_leveldb_val: bytes,
+    *,
+    database_id: int = 0,
+    blob_entry_bytes: Optional[bytes] = None,
+    blob_root: Optional[Path] = None,
+    strip_record_version: bool = True,
+) -> Any:
+    n = len(raw_leveldb_val)
+    pos = 0
+    if strip_record_version and pos < n and raw_leveldb_val[pos] != 0xFF:
+        _, pos = _read_varint(raw_leveldb_val, pos, n)
+    payload = raw_leveldb_val[pos:]
+
+    if len(payload) >= 4 and payload[0] == 0xFF and payload[1] == 0x11 and payload[2] == 0x01:
+        if not blob_entry_bytes or blob_root is None:
+            raise ValueError("External IndexedDB blob required but missing")
+        _, bp = _read_varint(payload, 3, len(payload))
+        blob_idx, _ = _read_varint(payload, bp, len(payload))
+        ep = 0
+        ext_blob_nums: List[int] = []
+        while ep < len(blob_entry_bytes):
+            otype = blob_entry_bytes[ep]
+            ep += 1
+            if otype in (0, 1):
+                bnum, ep = _read_varint(blob_entry_bytes, ep, len(blob_entry_bytes))
+                _, ep = _read_idb_utf16be_with_len(blob_entry_bytes, ep)
+                _, ep = _read_varint(blob_entry_bytes, ep, len(blob_entry_bytes))
+                if otype == 1:
+                    _, ep = _read_idb_utf16be_with_len(blob_entry_bytes, ep)
+                    _, ep = _read_varint(blob_entry_bytes, ep, len(blob_entry_bytes))
+                ext_blob_nums.append(bnum)
+            elif otype == 2:
+                tlen, ep = _read_varint(blob_entry_bytes, ep, len(blob_entry_bytes))
+                ep += tlen
+                ext_blob_nums.append(-1)
+            else:
+                break
+        if blob_idx >= len(ext_blob_nums) or ext_blob_nums[blob_idx] < 0:
+            raise ValueError("Invalid external blob index")
+        bnum = ext_blob_nums[blob_idx]
+        bpath = blob_root / f"{database_id:x}" / f"{(bnum >> 8) & 0xFF:02x}" / f"{bnum:x}"
+        payload = bpath.read_bytes()
+
+    if len(payload) >= 4 and payload[0] == 0xFF and payload[1] == 0x11 and payload[2] == 0x02:
+        decomp = snappy_decompress(payload[3:])
+        if decomp is None:
+            raise ValueError("Failed to Snappy-decompress IndexedDB value")
+        payload = decomp
+
+    raw = payload
+    n = len(raw)
+    pos = 0
+    v8_ver = 15
+    if pos < n and raw[pos] == 0xFF:
+        pos += 1
+        blink_ver, pos = _read_varint(raw, pos, n)
+        if blink_ver < 16:
+            v8_ver = blink_ver
+        else:
+            if blink_ver >= 21 and pos < n and raw[pos] == 0xFE:
+                if pos + 13 > n:
+                    raise ValueError("Truncated Blink v21 trailer header")
+                trailer_off = struct.unpack_from(">Q", raw, pos + 1)[0]
+                pos += 13
+                if 0 < trailer_off <= n:
+                    n = trailer_off
+            while pos < n and raw[pos] == 0x00:
+                pos += 1
+            if pos < n and raw[pos] == 0xFF:
+                pos += 1
+                v8_ver, pos = _read_varint(raw, pos, n)
+
+    refs: List[Any] = []
+
+    def _zigzag(p: int) -> Tuple[int, int]:
+        u, p = _read_varint(raw, p, n)
+        return (u >> 1) ^ -(u & 1), p
+
+    def _parse(p: int) -> Tuple[Any, int]:
+        while p < n and raw[p] == 0x00:
+            p += 1
+        if p >= n:
+            raise ValueError("Unexpected EOF in V8 stream")
+        tag = raw[p]
+        p += 1
+        if tag == ord("?"):
+            _, p = _read_varint(raw, p, n)
+            return _parse(p)
+        if tag in (ord("_"), ord("-")):
+            return _V8_UNDEF, p
+        if tag == ord("0"):
+            return None, p
+        if tag == ord("T"):
+            return True, p
+        if tag == ord("F"):
+            return False, p
+        if tag == ord("I"):
+            return _zigzag(p)
+        if tag == ord("U"):
+            return _read_varint(raw, p, n)
+        if tag == ord("N"):
+            if p + 8 > n:
+                raise ValueError("Truncated V8 double")
+            return struct.unpack_from("<d", raw, p)[0], p + 8
+        if tag == ord("Z"):
+            bf, p = _read_varint(raw, p, n)
+            bl = bf >> 1
+            mag = int.from_bytes(raw[p : p + bl], "little")
+            return (-mag if (bf & 1) else mag), p + bl
+        if tag == ord('"'):
+            slen, p = _read_varint(raw, p, n)
+            return raw[p : p + slen].decode("latin-1"), p + slen
+        if tag == ord("S"):
+            slen, p = _read_varint(raw, p, n)
+            return raw[p : p + slen].decode("utf-8", errors="surrogatepass"), p + slen
+        if tag == ord("c"):
+            blen, p = _read_varint(raw, p, n)
+            return raw[p : p + blen].decode("utf-16-le", errors="surrogatepass"), p + blen
+        if tag == ord("^"):
+            rid, p = _read_varint(raw, p, n)
+            return refs[rid], p
+        if tag == ord("D"):
+            ms = struct.unpack_from("<d", raw, p)[0]
+            refs.append(ms)
+            return ms, p + 8
+        if tag == ord("y"):
+            refs.append(True)
+            return True, p
+        if tag == ord("x"):
+            refs.append(False)
+            return False, p
+        if tag == ord("n"):
+            dv = struct.unpack_from("<d", raw, p)[0]
+            refs.append(dv)
+            return dv, p + 8
+        if tag == ord("s"):
+            slen, p = _read_varint(raw, p, n)
+            sv = raw[p : p + slen].decode("utf-8", errors="surrogatepass")
+            refs.append(sv)
+            return sv, p + slen
+        if tag == ord("B"):
+            blen, p = _read_varint(raw, p, n)
+            ab = raw[p : p + blen]
+            p += blen
+            refs.append(ab)
+            q = p
+            while q < n and raw[q] == 0x00:
+                q += 1
+            if q < n and raw[q] == ord("V"):
+                p = q + 1
+                _, p = _read_varint(raw, p, n)
+                boff, p = _read_varint(raw, p, n)
+                vlen, p = _read_varint(raw, p, n)
+                if v8_ver >= 14:
+                    _, p = _read_varint(raw, p, n)
+                view = list(ab[boff : boff + vlen])
+                refs.append(view)
+                return view, p
+            return list(ab), p
+        if tag == ord("o"):
+            obj: Dict[str, Any] = {}
+            refs.append(obj)
+            while True:
+                while p < n and raw[p] == 0x00:
+                    p += 1
+                if raw[p] == ord("{"):
+                    p += 1
+                    _, p = _read_varint(raw, p, n)
+                    return obj, p
+                k, p = _parse(p)
+                v, p = _parse(p)
+                if v is not _V8_UNDEF:
+                    obj[str(k)] = v
+        if tag == ord("A"):
+            length, p = _read_varint(raw, p, n)
+            arr: List[Any] = []
+            refs.append(arr)
+            for _ in range(length):
+                item, p = _parse(p)
+                arr.append(None if item is _V8_UNDEF else item)
+            while True:
+                while p < n and raw[p] == 0x00:
+                    p += 1
+                if raw[p] == ord("$"):
+                    p += 1
+                    _, p = _read_varint(raw, p, n)
+                    _, p = _read_varint(raw, p, n)
+                    return arr, p
+                _, p = _parse(p)
+                _, p = _parse(p)
+        if tag == ord("a"):
+            length, p = _read_varint(raw, p, n)
+            sarr: Any = [None] * min(length, 65536) if length <= 65536 else {}
+            refs.append(sarr)
+            while True:
+                while p < n and raw[p] == 0x00:
+                    p += 1
+                if raw[p] == ord("@"):
+                    p += 1
+                    _, p = _read_varint(raw, p, n)
+                    _, p = _read_varint(raw, p, n)
+                    return sarr, p
+                k, p = _parse(p)
+                v, p = _parse(p)
+                if v is not _V8_UNDEF:
+                    if isinstance(sarr, list) and isinstance(k, int) and 0 <= k < len(sarr):
+                        sarr[k] = v
+                    elif isinstance(sarr, dict):
+                        sarr[str(k)] = v
+        if tag == ord(";"):
+            mp: Dict[str, Any] = {}
+            refs.append(mp)
+            while True:
+                while p < n and raw[p] == 0x00:
+                    p += 1
+                if raw[p] == ord(":"):
+                    p += 1
+                    _, p = _read_varint(raw, p, n)
+                    return mp, p
+                mk, p = _parse(p)
+                mv, p = _parse(p)
+                mp[str(mk)] = mv
+        if tag == ord("'"):
+            st_list: List[Any] = []
+            refs.append(st_list)
+            while True:
+                while p < n and raw[p] == 0x00:
+                    p += 1
+                if raw[p] == ord(","):
+                    p += 1
+                    _, p = _read_varint(raw, p, n)
+                    return st_list, p
+                sv, p = _parse(p)
+                st_list.append(sv)
+        raise ValueError(f"Unsupported V8 tag 0x{tag:02x}")
+
+    val, _ = _parse(pos)
+    return val
+
+
+def read_arc_profile_firebase_auth(
+    profile_dir: Path,
+    use_cache: bool = True,
+) -> Tuple[Dict[str, Dict[str, Dict[str, Any]]], Dict[str, int]]:
+    idb_root = profile_dir / "IndexedDB"
+    if not idb_root.is_dir() or idb_root.is_symlink():
+        return {}, {}
+
+    try:
+        root_mtime = idb_root.stat().st_mtime
+    except OSError:
+        root_mtime = 0.0
+    cache_key = (str(idb_root), root_mtime)
+    if use_cache and cache_key in _FIREBASE_IDB_CACHE:
+        return _FIREBASE_IDB_CACHE[cache_key]
+
+    needle_ascii = b"firebaselocalstorage"
+    needle_u16be = b"\x00f\x00i\x00r\x00e\x00b\x00a\x00s\x00e\x00l\x00o\x00c\x00a\x00l\x00s\x00t\x00o\x00r\x00a\x00g\x00e"
+    needle_u16le = b"f\x00i\x00r\x00e\x00b\x00a\x00s\x00e\x00l\x00o\x00c\x00a\x00l\x00s\x00t\x00o\x00r\x00a\x00g\x00e\x00"
+
+    fb_by_origin: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    fb_ts_by_origin: Dict[str, int] = {}
+
+    for ldb_dir in sorted(idb_root.iterdir(), key=lambda x: x.name):
+        if not ldb_dir.is_dir() or ldb_dir.is_symlink() or not ldb_dir.name.endswith(".indexeddb.leveldb"):
+            continue
+        m_dir = re.match(r"^(https?)_(.+)_(\d+)\.indexeddb\.leveldb$", ldb_dir.name)
+        if not m_dir:
+            continue
+        scheme, host_part, port_str = m_dir.groups()
+        port_num = int(port_str)
+        if port_num == 0 or (scheme == "https" and port_num == 443) or (scheme == "http" and port_num == 80):
+            orig_url = f"{scheme}://{host_part}"
+        else:
+            orig_url = f"{scheme}://{host_part}:{port_num}"
+
+        has_marker = False
+        max_mtime = 0.0
+        for fp in ldb_dir.iterdir():
+            if not fp.is_file() or fp.suffix not in (".ldb", ".sst", ".log"):
+                continue
+            try:
+                st_f = fp.stat()
+                if st_f.st_mtime > max_mtime:
+                    max_mtime = st_f.st_mtime
+                if not has_marker and 0 < st_f.st_size <= 16 * 1024 * 1024:
+                    low = fp.read_bytes().lower()
+                    if needle_ascii in low or needle_u16be in low or needle_u16le in low:
+                        has_marker = True
+            except OSError:
+                continue
+        if not has_marker:
+            continue
+
+        with tempfile.TemporaryDirectory(prefix="arc2zen-idbsnap-") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            for item in ldb_dir.iterdir():
+                if item.is_file() and not item.is_symlink() and item.name != "LOCK":
+                    try:
+                        shutil.copy2(item, tmp_dir / item.name)
+                    except OSError:
+                        pass
+            live = _dump_idb_leveldb_live_records(tmp_dir)
+
+        fb_db_ids: Set[int] = set()
+        store_ids_by_db: Dict[int, Set[int]] = {}
+        data_rows: List[Tuple[int, int, bytes, str, bytes]] = []
+        blob_entries: Dict[Tuple[int, int, bytes], bytes] = {}
+
+        for ukey, uval in live.items():
+            try:
+                db_id, st_id, ix_id, p = _decode_idb_key_prefix(ukey, 0)
+            except ValueError:
+                continue
+            if db_id == 0 and st_id == 0 and ix_id == 0:
+                if p < len(ukey) and ukey[p] == 0xC9:
+                    try:
+                        _, p2 = _read_idb_utf16be_with_len(ukey, p + 1)
+                        db_name, _ = _read_idb_utf16be_with_len(ukey, p2)
+                        if db_name == "firebaseLocalStorageDb" and uval:
+                            fb_db_ids.add(int.from_bytes(uval, "little"))
+                    except Exception:
+                        continue
+            elif st_id == 0 and ix_id == 0:
+                if p < len(ukey) and ukey[p] == 0x32:
+                    try:
+                        s_id, p2 = _read_varint(ukey, p + 1, len(ukey))
+                        if p2 < len(ukey) and ukey[p2] == 0x00:
+                            s_name = uval.decode("utf-16-be", errors="surrogatepass")
+                            if s_name == "firebaseLocalStorage":
+                                store_ids_by_db.setdefault(db_id, set()).add(s_id)
+                    except Exception:
+                        continue
+            elif ix_id == 1:
+                if p < len(ukey) and ukey[p] == 0x01:
+                    try:
+                        idb_k_str, _ = _read_idb_utf16be_with_len(ukey, p + 1)
+                        data_rows.append((db_id, st_id, ukey[p:], idb_k_str, uval))
+                    except Exception:
+                        continue
+            elif ix_id == 3:
+                blob_entries[(db_id, st_id, ukey[p:])] = uval
+
+        if not fb_db_ids:
+            continue
+
+        blob_root = idb_root / f"{ldb_dir.stem[:-8]}.blob" if ldb_dir.name.endswith(".indexeddb.leveldb") else None
+        records: Dict[str, Dict[str, Any]] = {}
+        for db_id, st_id, raw_k_tail, k_str, raw_v in data_rows:
+            if db_id not in fb_db_ids:
+                continue
+            valid_stores = store_ids_by_db.get(db_id)
+            if valid_stores is not None and st_id not in valid_stores:
+                continue
+            try:
+                decoded = decode_blink_v8_serialized_value(
+                    raw_v,
+                    database_id=db_id,
+                    blob_entry_bytes=blob_entries.get((db_id, st_id, raw_k_tail)),
+                    blob_root=blob_root,
+                    strip_record_version=True,
+                )
+            except Exception:
+                continue
+            if isinstance(decoded, dict) and "value" in decoded:
+                fk = str(decoded.get("fbase_key") or k_str)
+                if fk.startswith("firebase:authUser:") or fk.startswith("firebase:"):
+                    records[fk] = {"fbase_key": fk, "value": decoded["value"]}
+
+        if any(k.startswith("firebase:authUser:") for k in records):
+            fb_by_origin[orig_url] = records
+            fb_ts_by_origin[orig_url] = int(max_mtime * 1_000_000) if max_mtime > 0 else int(time.time() * 1_000_000)
+
+    if use_cache:
+        _FIREBASE_IDB_CACHE[cache_key] = (fb_by_origin, fb_ts_by_origin)
+    return fb_by_origin, fb_ts_by_origin
+
+
+def _detect_zen_idb_user_version(zen_profile: ZenProfileInfo) -> int:
+    default_root = zen_profile.path / "storage" / "default"
+    if default_root.is_dir():
+        for sq in sorted(default_root.glob("*/idb/*.sqlite"))[:8]:
+            try:
+                with SQLiteSnapshot(sq, prefix="arc2zen-idbver-") as snap:
+                    conn = SQLiteSnapshot.connect_readonly(snap)
+                    try:
+                        row = conn.execute("PRAGMA user_version").fetchone()
+                        if row and int(row[0] or 0) >= 400:
+                            return int(row[0])
+                    finally:
+                        conn.close()
+            except Exception:
+                continue
+    return GECKO_IDB_DEFAULT_SCHEMA_VERSION
+
+
+def _ensure_gecko_origin_metadata_v2(origin_dir: Path, spec: GeckoOriginSpec, now_us: int) -> None:
+    origin_dir.mkdir(parents=True, exist_ok=True)
+    mv2_path = origin_dir / ".metadata-v2"
+    if mv2_path.is_file():
+        cleaned = strip_gecko_metadata_v2_usage_trailer(mv2_path.read_bytes())
+        tmp = origin_dir / ".metadata-v2.tmp"
+        tmp.write_bytes(cleaned)
+        os.replace(tmp, mv2_path)
+    else:
+        mv2_bytes = build_gecko_metadata_v2(
+            timestamp_us=now_us,
+            suffix=spec.suffix,
+            group=spec.group,
+            full_origin=spec.full_origin,
+        )
+        tmp = origin_dir / ".metadata-v2.tmp"
+        tmp.write_bytes(mv2_bytes)
+        os.replace(tmp, mv2_path)
+
+
+def _invalidate_zen_storage_sqlite_cache(zen_profile: ZenProfileInfo) -> None:
+    storage_db = zen_profile.path / "storage.sqlite"
+    if storage_db.is_file():
+        sconn = sqlite3.connect(str(storage_db), timeout=10.0)
+        try:
+            scur = sconn.cursor()
+            scur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='cache'")
+            if scur.fetchone() is not None:
+                scur.execute("UPDATE cache SET valid = 0 WHERE valid != 0")
+                sconn.commit()
+            try:
+                sconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        finally:
+            sconn.close()
+
+
+def apply_firebase_idb_to_zen(
+    zen_profile: ZenProfileInfo,
+    fb_batches: Sequence[Tuple[List[Tuple[GeckoOriginSpec, Dict[str, Dict[str, Any]], int]], ProfileImportStats]],
+    *,
+    conflict_policy: str = "overwrite",
+    now_us: int,
+    dry_run: bool = False,
+) -> None:
+    idb_schema_ver = _detect_zen_idb_user_version(zen_profile)
+    default_root = zen_profile.path / "storage" / "default"
+    sq_name = gecko_idb_sqlite_filename("firebaseLocalStorageDb")
+    files_dir_name = Path(sq_name).stem + ".files"
+    wrote_any = False
+
+    for entries, stats in fb_batches:
+        for spec, records, arc_ts_us in entries:
+            if not records:
+                continue
+            origin_dir = default_root / spec.dir_name
+            idb_dir = origin_dir / "idb"
+            sq_path = idb_dir / sq_name
+            mv2_path = origin_dir / ".metadata-v2"
+
+            zen_ts_us = 0
+            if mv2_path.is_file():
+                try:
+                    raw_mv2 = mv2_path.read_bytes()
+                    if len(raw_mv2) >= 8:
+                        zen_ts_us = int(struct.unpack_from(">q", raw_mv2, 0)[0])
+                except Exception:
+                    zen_ts_us = 0
+
+            if sq_path.is_file():
+                if conflict_policy == "skip":
+                    continue
+                if conflict_policy == "newer" and arc_ts_us > 0 and zen_ts_us > arc_ts_us:
+                    continue
+
+            encoded_rows: List[Tuple[int, bytes, bytes]] = []
+            for fk, rec_obj in sorted(records.items()):
+                k_blob = encode_gecko_idb_key(fk)
+                sc_raw = encode_spidermonkey_structured_clone(rec_obj)
+                sc_snappy = snappy_compress(sc_raw)
+                encoded_rows.append((1, k_blob, sc_snappy))
+
+            stats.idb_origins_written += 1
+            stats.idb_records_written += len(encoded_rows)
+            bd = compute_base_domain(urllib.parse.urlsplit(spec.canonical_origin).hostname or "")
+            if bd:
+                stats.domain_counts[bd] = stats.domain_counts.get(bd, 0) + len(encoded_rows)
+
+            if dry_run:
+                continue
+
+            _ensure_gecko_origin_metadata_v2(origin_dir, spec, now_us)
+            idb_dir.mkdir(parents=True, exist_ok=True)
+            (idb_dir / files_dir_name).mkdir(parents=True, exist_ok=True)
+
+            for ext in ("", "-wal", "-shm"):
+                Path(str(sq_path) + ext).unlink(missing_ok=True)
+
+            conn = sqlite3.connect(str(sq_path), timeout=15.0)
+            try:
+                conn.create_function("update_refcount", 2, lambda a, b: None)
+                conn.executescript(
+                    f"""
+                    PRAGMA page_size = 4096;
+                    PRAGMA auto_vacuum = 2;
+                    PRAGMA journal_mode = WAL;
+                    PRAGMA user_version = {idb_schema_ver};
+                    CREATE TABLE database(
+                        name TEXT PRIMARY KEY,
+                        origin TEXT NOT NULL,
+                        version INTEGER NOT NULL DEFAULT 0,
+                        last_vacuum_time INTEGER NOT NULL DEFAULT 0,
+                        last_analyze_time INTEGER NOT NULL DEFAULT 0,
+                        last_vacuum_size INTEGER NOT NULL DEFAULT 0
+                    ) WITHOUT ROWID;
+                    CREATE TABLE object_store(
+                        id INTEGER PRIMARY KEY,
+                        auto_increment INTEGER NOT NULL DEFAULT 0,
+                        name TEXT NOT NULL,
+                        key_path TEXT
+                    );
+                    CREATE TABLE object_store_index(
+                        id INTEGER PRIMARY KEY,
+                        object_store_id INTEGER NOT NULL,
+                        name TEXT NOT NULL,
+                        key_path TEXT NOT NULL,
+                        unique_index INTEGER NOT NULL,
+                        multientry INTEGER NOT NULL,
+                        locale TEXT,
+                        is_auto_locale BOOLEAN NOT NULL,
+                        FOREIGN KEY (object_store_id) REFERENCES object_store(id)
+                    );
+                    CREATE TABLE object_data(
+                        object_store_id INTEGER NOT NULL,
+                        key BLOB NOT NULL,
+                        index_data_values BLOB DEFAULT NULL,
+                        file_ids TEXT,
+                        data BLOB NOT NULL,
+                        PRIMARY KEY (object_store_id, key),
+                        FOREIGN KEY (object_store_id) REFERENCES object_store(id)
+                    ) WITHOUT ROWID;
+                    CREATE TABLE index_data(
+                        index_id INTEGER NOT NULL,
+                        value BLOB NOT NULL,
+                        object_data_key BLOB NOT NULL,
+                        object_store_id INTEGER NOT NULL,
+                        value_locale BLOB,
+                        PRIMARY KEY (index_id, value, object_data_key),
+                        FOREIGN KEY (index_id) REFERENCES object_store_index(id),
+                        FOREIGN KEY (object_store_id, object_data_key) REFERENCES object_data(object_store_id, key)
+                    ) WITHOUT ROWID;
+                    CREATE INDEX index_data_value_locale_index
+                        ON index_data (index_id, value_locale, object_data_key, value)
+                        WHERE value_locale IS NOT NULL;
+                    CREATE TABLE unique_index_data(
+                        index_id INTEGER NOT NULL,
+                        value BLOB NOT NULL,
+                        object_store_id INTEGER NOT NULL,
+                        object_data_key BLOB NOT NULL,
+                        value_locale BLOB,
+                        PRIMARY KEY (index_id, value),
+                        FOREIGN KEY (index_id) REFERENCES object_store_index(id),
+                        FOREIGN KEY (object_store_id, object_data_key) REFERENCES object_data(object_store_id, key)
+                    ) WITHOUT ROWID;
+                    CREATE INDEX unique_index_data_value_locale_index
+                        ON unique_index_data (index_id, value_locale, object_data_key, value)
+                        WHERE value_locale IS NOT NULL;
+                    CREATE TABLE file (id INTEGER PRIMARY KEY, refcount INTEGER NOT NULL);
+                    CREATE TRIGGER object_data_insert_trigger AFTER INSERT ON object_data FOR EACH ROW WHEN NEW.file_ids IS NOT NULL BEGIN SELECT update_refcount(NULL, NEW.file_ids); END;
+                    CREATE TRIGGER object_data_update_trigger AFTER UPDATE OF file_ids ON object_data FOR EACH ROW WHEN OLD.file_ids IS NOT NULL OR NEW.file_ids IS NOT NULL BEGIN SELECT update_refcount(OLD.file_ids, NEW.file_ids); END;
+                    CREATE TRIGGER object_data_delete_trigger AFTER DELETE ON object_data FOR EACH ROW WHEN OLD.file_ids IS NOT NULL BEGIN SELECT update_refcount(OLD.file_ids, NULL); END;
+                    CREATE TRIGGER file_update_trigger AFTER UPDATE ON file FOR EACH ROW WHEN NEW.refcount = 0 BEGIN DELETE FROM file WHERE id = OLD.id; END;
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO database (name, origin, version, last_vacuum_time, last_analyze_time, last_vacuum_size) VALUES (?, ?, 1, ?, 0, 0)",
+                    ("firebaseLocalStorageDb", spec.full_origin, now_us),
+                )
+                conn.execute(
+                    "INSERT INTO object_store (id, auto_increment, name, key_path) VALUES (1, 0, 'firebaseLocalStorage', 'fbase_key')"
+                )
+                conn.executemany(
+                    "INSERT INTO object_data (object_store_id, key, index_data_values, file_ids, data) VALUES (?, ?, NULL, NULL, ?)",
+                    encoded_rows,
+                )
+                conn.commit()
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+                qc = conn.execute("PRAGMA quick_check").fetchone()
+                if not qc or str(qc[0]).lower() != "ok":
+                    raise MigrationError(f"写入后 Zen IndexedDB 自检失败 ({spec.dir_name})", "verify_failed")
+            finally:
+                conn.close()
+
+            for sidecar in ("-wal", "-shm"):
+                Path(str(sq_path) + sidecar).unlink(missing_ok=True)
+            if os.name != "nt" and sq_path.is_file():
+                sq_path.chmod(0o600)
+            wrote_any = True
+
+    if wrote_any and not dry_run:
+        _invalidate_zen_storage_sqlite_cache(zen_profile)
+
+
+def normalize_telegram_web_local_storage(
+    orig_url: str,
+    kv_items: Dict[str, str],
+    stats: Optional[ProfileImportStats] = None,
+) -> Dict[str, str]:
+    host = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
+    if host != "web.telegram.org":
+        return kv_items
+
+    out = dict(kv_items)
+    has_dc_keys = any(re.match(r"^dc[1-5]_auth_key$", k) for k in out)
+    has_account1 = "account1" in out
+
+    if has_account1 and (not has_dc_keys or "user_auth" not in out):
+        try:
+            acc = json.loads(out["account1"])
+            if isinstance(acc, dict):
+                dc_id = acc.get("dcId")
+                user_id = acc.get("userId")
+                if dc_id and user_id and "user_auth" not in out:
+                    out["user_auth"] = json.dumps({"dcID": int(dc_id), "id": user_id}, separators=(",", ":"))
+                if dc_id and "dc" not in out:
+                    out["dc"] = str(dc_id)
+                for idx in range(1, 6):
+                    ak = f"dc{idx}_auth_key"
+                    ss = f"dc{idx}_server_salt"
+                    if ak in acc and ak not in out and acc[ak]:
+                        out[ak] = json.dumps(acc[ak]) if not str(acc[ak]).startswith('"') else str(acc[ak])
+                    if ss in acc and ss not in out and acc[ss]:
+                        out[ss] = json.dumps(acc[ss]) if not str(acc[ss]).startswith('"') else str(acc[ss])
+                has_dc_keys = any(re.match(r"^dc[1-5]_auth_key$", k) for k in out)
+        except Exception:
+            pass
+
+    kz_raw = str(out.get("kz_version") or "").strip().strip('"').upper()
+    if kz_raw in ("Z", "A") and not has_dc_keys and not has_account1 and stats is not None:
+        msg = "检测到 Telegram Web (/a/) 可能开启了本地密码锁 (Passcode)，明文会话未保存在 Local Storage；请先在 Arc 关闭 Telegram 网页本地密码锁后再重新迁移。"
+        if msg not in stats.warnings:
+            stats.warnings.append(msg)
+    return out
+
+
+def purge_zen_waf_cookies(
+    zen_profile: ZenProfileInfo,
+    *,
+    target_cohorts: Optional[Set[Tuple[int, str]]] = None,
+    dry_run: bool = False,
+) -> int:
+    if not zen_profile.cookies_db_path.is_file():
+        return 0
+    if dry_run:
+        with SQLiteSnapshot(zen_profile.cookies_db_path) as snap_db:
+            conn = SQLiteSnapshot.connect_readonly(snap_db)
+            try:
+                rows = conn.execute("SELECT id, name, host, originAttributes FROM moz_cookies").fetchall()
+            finally:
+                conn.close()
+        cnt = 0
+        for _, nm, host, oa in rows:
+            if not is_transient_waf_cookie(str(nm or "")):
+                continue
+            if target_cohorts is not None:
+                bd = compute_base_domain(str(host or ""))
+                cid = _extract_user_context_id_from_oa(str(oa or ""))
+                if (cid, bd) not in target_cohorts:
+                    continue
+            cnt += 1
+        return cnt
+
+    conn = sqlite3.connect(str(zen_profile.cookies_db_path), timeout=15.0)
+    try:
+        rows = conn.execute("SELECT id, name, host, originAttributes FROM moz_cookies").fetchall()
+        del_ids: List[Tuple[int]] = []
+        for row_id, nm, host, oa in rows:
+            if not is_transient_waf_cookie(str(nm or "")):
+                continue
+            if target_cohorts is not None:
+                bd = compute_base_domain(str(host or ""))
+                cid = _extract_user_context_id_from_oa(str(oa or ""))
+                if (cid, bd) not in target_cohorts:
+                    continue
+            del_ids.append((int(row_id),))
+        if del_ids:
+            conn.executemany("DELETE FROM moz_cookies WHERE id = ?", del_ids)
+            conn.commit()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        return len(del_ids)
+    finally:
+        conn.close()
+
+
+def scan_site_catalog(
+    arc_profiles: Sequence[ArcProfileInfo],
+    zen_profile: Optional[ZenProfileInfo] = None,
+) -> List[SiteCatalogEntry]:
+    now_us = int(time.time() * 1_000_000)
+    now_ms = now_us // 1000
+    now_sec = now_ms // 1000
+
+    zen_domain_stats: Dict[str, List[int]] = {}
+    zen_ls_counts: Dict[str, int] = {}
+    zen_fb_idb_domains: Set[str] = set()
+
+    if zen_profile is not None:
+        if zen_profile.cookies_db_path.is_file():
+            try:
+                with SQLiteSnapshot(zen_profile.cookies_db_path) as snap_zen:
+                    conn = SQLiteSnapshot.connect_readonly(snap_zen)
+                    try:
+                        cur = conn.cursor()
+                        cur.execute("PRAGMA user_version")
+                        vrow = cur.fetchone()
+                        z_ver = int(vrow[0]) if vrow and vrow[0] else zen_profile.schema_version
+                        use_ms = z_ver >= 16
+                        cur.execute("PRAGMA table_info(moz_cookies)")
+                        z_cols = {r[1] for r in cur.fetchall()}
+                        ts_expr = "COALESCE(updateTime, creationTime, 0)" if "updateTime" in z_cols else "COALESCE(creationTime, 0)"
+                        exp_threshold = now_ms if use_ms else now_sec
+                        cur.execute(
+                            f"SELECT host, {ts_expr} FROM moz_cookies WHERE expiry = 0 OR expiry > ?",
+                            (exp_threshold,),
+                        )
+                        for z_host, z_ts in cur.fetchall():
+                            bd = compute_base_domain(str(z_host or ""))
+                            if not bd:
+                                continue
+                            rec = zen_domain_stats.get(bd)
+                            ts_val = int(z_ts or 0)
+                            if rec is None:
+                                zen_domain_stats[bd] = [1, ts_val]
+                            else:
+                                rec[0] += 1
+                                if ts_val > rec[1]:
+                                    rec[1] = ts_val
+                    finally:
+                        conn.close()
+            except Exception:
+                pass
+
+        zen_storage_def = zen_profile.path / "storage" / "default"
+        if zen_storage_def.is_dir():
+            for entry in zen_storage_def.iterdir():
+                if not entry.is_dir() or not (entry.name.startswith("http+++") or entry.name.startswith("https+++")):
+                    continue
+                raw_part = entry.name.split("^", 1)[0]
+                parts = raw_part.split("+++", 1)
+                if len(parts) != 2:
+                    continue
+                host_part = parts[1]
+                if host_part.startswith("[") and "]" in host_part:
+                    host_clean = host_part[: host_part.index("]") + 1].replace("+", ":")
+                else:
+                    host_clean = host_part.split("+", 1)[0]
+                bd = compute_base_domain(host_clean)
+                if not bd:
+                    continue
+                fb_sq = entry / "idb" / gecko_idb_sqlite_filename("firebaseLocalStorageDb")
+                if fb_sq.is_file():
+                    zen_fb_idb_domains.add(bd)
+                ls_db = entry / "ls" / "data.sqlite"
+                if ls_db.is_file():
+                    try:
+                        with SQLiteSnapshot(ls_db, prefix="arc2zen-zls-") as snap_zls:
+                            zconn = SQLiteSnapshot.connect_readonly(snap_zls)
+                            try:
+                                kcnt = int(zconn.execute("SELECT COUNT(*) FROM data").fetchone()[0] or 0)
+                                zen_ls_counts[bd] = zen_ls_counts.get(bd, 0) + kcnt
+                            finally:
+                                zconn.close()
+                    except Exception:
+                        pass
+
+    grouped: Dict[str, Dict[str, Any]] = {}
+
+    def _ensure_bucket(bd: str) -> Dict[str, Any]:
+        b = grouped.get(bd)
+        if b is None:
+            b = {
+                "hosts": set(),
+                "profiles": set(),
+                "persistent": 0,
+                "session": 0,
+                "partitioned": 0,
+                "expired": 0,
+                "names": set(),
+                "auth_names": set(),
+                "ls_origins": set(),
+                "ls_keys_total": 0,
+                "ls_auth_keys": set(),
+                "max_active_us": 0,
+                "max_update_us": 0,
+                "has_psidts": False,
+                "waf_count": 0,
+                "idb_auth_keys": set(),
+            }
+            grouped[bd] = b
+        return b
+
+    for ap in arc_profiles:
+        with SQLiteSnapshot(ap.cookies_db_path) as snap_arc:
+            conn = SQLiteSnapshot.connect_readonly(snap_arc)
+            try:
+                cur = conn.cursor()
+                cur.execute("PRAGMA table_info(cookies)")
+                avail_cols = {r[1] for r in cur.fetchall()}
+                persist_expr = (
+                    "has_expires"
+                    if "has_expires" in avail_cols
+                    else ("is_persistent" if "is_persistent" in avail_cols else "CASE WHEN expires_utc > 0 THEN 1 ELSE 0 END")
+                )
+                upd_expr = "last_update_utc" if "last_update_utc" in avail_cols else "creation_utc"
+                part_expr = "top_frame_site_key" if "top_frame_site_key" in avail_cols else "''"
+
+                cur.execute(
+                    f"""
+                    SELECT
+                        host_key, name, expires_utc, {persist_expr} AS has_expires,
+                        is_secure, is_httponly, creation_utc, last_access_utc,
+                        {upd_expr} AS last_update_utc, {part_expr} AS top_frame_site_key
+                    FROM cookies
+                    """
+                )
+                rows = cur.fetchall()
+            finally:
+                conn.close()
+
+        for (
+            host_key, name, expires_utc, has_expires,
+            is_secure, is_httponly, creation_utc, last_access_utc,
+            last_update_utc, top_frame_site_key,
+        ) in rows:
+            host_str = str(host_key or "").strip().lower()
+            if not host_str:
+                continue
+            bd = compute_base_domain(host_str)
+            if not bd:
+                continue
+
+            entry = _ensure_bucket(bd)
+            is_sess = (int(has_expires if has_expires is not None else 1) == 0) or (int(expires_utc or 0) <= 0)
+            if not is_sess:
+                raw_exp_us = int(expires_utc) - CHROMIUM_EPOCH_OFFSET_US
+                if raw_exp_us <= now_us:
+                    entry["expired"] += 1
+                    continue
+                entry["persistent"] += 1
+            else:
+                entry["session"] += 1
+
+            entry["hosts"].add(host_str)
+            entry["profiles"].add(ap.dir_name)
+            if str(top_frame_site_key or "").strip():
+                entry["partitioned"] += 1
+
+            name_str = str(name or "").strip()
+            if name_str:
+                entry["names"].add(name_str)
+                if is_transient_waf_cookie(name_str):
+                    entry["waf_count"] += 1
+                if name_str in ("__Secure-1PSIDTS", "__Secure-3PSIDTS"):
+                    entry["has_psidts"] = True
+                if not is_transient_waf_cookie(name_str) and is_likely_auth_cookie_name(name_str, int(is_httponly or 0), int(is_secure or 0)):
+                    entry["auth_names"].add(name_str)
+
+            c_us = chromium_utc_to_unix_us(int(creation_utc or 0)) if creation_utc else 0
+            la_us = chromium_utc_to_unix_us(int(last_access_utc or 0)) if last_access_utc else 0
+            up_us = chromium_utc_to_unix_us(int(last_update_utc or 0)) if last_update_utc else c_us
+            active_us = max(c_us, la_us, up_us)
+            if active_us > entry["max_active_us"]:
+                entry["max_active_us"] = active_us
+            if up_us > entry["max_update_us"]:
+                entry["max_update_us"] = up_us
+
+        ls_map, ls_ts_map = read_arc_profile_local_storage(ap.profile_dir)
+        for orig_url, kv in ls_map.items():
+            parsed = urllib.parse.urlsplit(orig_url)
+            ohost = (parsed.hostname or "").lower()
+            if not ohost:
+                continue
+            bd = compute_base_domain(ohost)
+            if not bd:
+                continue
+            entry = _ensure_bucket(bd)
+            entry["hosts"].add(ohost)
+            entry["profiles"].add(ap.dir_name)
+            entry["ls_origins"].add(orig_url)
+            entry["ls_keys_total"] += len(kv)
+            for k_name in kv:
+                if is_likely_auth_local_storage_key(k_name):
+                    entry["ls_auth_keys"].add(k_name)
+            ots = ls_ts_map.get(orig_url, 0)
+            if ots > entry["max_active_us"]:
+                entry["max_active_us"] = ots
+            if ots > entry["max_update_us"]:
+                entry["max_update_us"] = ots
+
+        fb_map, fb_ts_map = read_arc_profile_firebase_auth(ap.profile_dir)
+        for orig_url, fb_records in fb_map.items():
+            ohost = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
+            if not ohost:
+                continue
+            bd = compute_base_domain(ohost)
+            if not bd:
+                continue
+            entry = _ensure_bucket(bd)
+            entry["hosts"].add(ohost)
+            entry["profiles"].add(ap.dir_name)
+            for fk in fb_records:
+                if fk.startswith("firebase:authUser:"):
+                    short_fk = fk.split(":")[0] + ":" + fk.split(":")[1]
+                    entry["idb_auth_keys"].add(short_fk)
+            fts = fb_ts_map.get(orig_url, 0)
+            if fts > entry["max_active_us"]:
+                entry["max_active_us"] = fts
+            if fts > entry["max_update_us"]:
+                entry["max_update_us"] = fts
+
+    present_bds: Set[str] = {
+        bd
+        for bd, inf in grouped.items()
+        if (inf["persistent"] + inf["session"] + inf["ls_keys_total"] + len(inf["idb_auth_keys"])) > 0
+    }
+
+    catalog: List[SiteCatalogEntry] = []
+    for bd, info in grouped.items():
+        live_cookies = info["persistent"] + info["session"]
+        ls_total = info["ls_keys_total"]
+        idb_auth_sorted = sorted(info["idb_auth_keys"])
+        if live_cookies == 0 and ls_total == 0 and not idb_auth_sorted:
+            continue
+        z_stat = zen_domain_stats.get(bd)
+        z_count = z_stat[0] if z_stat else 0
+        z_max_ts = z_stat[1] if z_stat else 0
+        z_ls_cnt = zen_ls_counts.get(bd, 0)
+        z_idb = bd in zen_fb_idb_domains
+        arc_newer = (info["max_update_us"] > z_max_ts) if z_count > 0 else True
+
+        auth_cookies_sorted = sorted(info["auth_names"])
+        ls_auth_sorted = sorted(info["ls_auth_keys"])
+        other_names = sorted(info["names"] - info["auth_names"])
+        ordered_names = (auth_cookies_sorted + other_names)[:40]
+
+        has_auth = bool(auth_cookies_sorted or ls_auth_sorted or idb_auth_sorted)
+        is_tracker = (bd in PURE_TRACKER_BASE_DOMAINS) and not has_auth and ls_total == 0
+        is_dbsc = (bd in ("google.com", "youtube.com") or bd.startswith("google.")) and bool(info["has_psidts"])
+        t1_all, t2_all = get_sso_companion_domains(bd)
+        t1_present = [d for d in t1_all if d in present_bds]
+        t2_present = [d for d in t2_all if d in present_bds]
+
+        catalog.append(
+            SiteCatalogEntry(
+                base_domain=bd,
+                hosts=sorted(info["hosts"]),
+                arc_profiles=sorted(info["profiles"]),
+                persistent_count=info["persistent"],
+                session_count=info["session"],
+                partitioned_count=info["partitioned"],
+                expired_count=info["expired"],
+                cookie_names=ordered_names,
+                auth_cookie_names=auth_cookies_sorted[:20],
+                has_auth_signal=has_auth,
+                is_tracker_domain=is_tracker,
+                last_active_ms=info["max_active_us"] // 1000,
+                zen_existing_count=z_count,
+                arc_has_newer=arc_newer,
+                ls_origins=sorted(info["ls_origins"]),
+                ls_key_count=ls_total,
+                ls_auth_keys=ls_auth_sorted[:20],
+                zen_ls_key_count=z_ls_cnt,
+                is_dbsc_risk=is_dbsc,
+                waf_cookie_count=info["waf_count"],
+                idb_auth_keys=idb_auth_sorted,
+                zen_idb_exists=z_idb,
+                sso_linked_domains=t1_present,
+                sso_optional_domains=t2_present,
+            )
+        )
+
+    catalog.sort(
+        key=lambda e: (
+            0 if e.has_auth_signal else 1,
+            1 if e.is_tracker_domain else 0,
+            -(e.persistent_count + e.session_count + e.ls_key_count),
+            -e.last_active_ms,
+            e.base_domain,
+        )
+    )
+    return catalog
+
+
+# ---------------------------------------------------------------------------
+# Cryptographic Engine (macOS CommonCrypto / Cryptography / OpenSSL / DPAPI)
+# ---------------------------------------------------------------------------
+def remove_pkcs7_padding(data: bytes) -> Optional[bytes]:
+    if not data or (len(data) % 16) != 0:
+        return None
+    pad_len = data[-1]
+    if pad_len < 1 or pad_len > 16:
+        return None
+    if not hmac.compare_digest(data[-pad_len:], bytes([pad_len]) * pad_len):
+        return None
+    return data[:-pad_len]
+
+
+def _build_macos_commoncrypto_cbc_decryptor() -> Optional[Callable[[bytes, bytes, bytes], Optional[bytes]]]:
+    if sys.platform != "darwin":
+        return None
+    try:
+        lib_path = ctypes.util.find_library("System") or "/usr/lib/libSystem.B.dylib"
+        lib = ctypes.CDLL(lib_path)
+        cc_crypt = lib.CCCrypt
+        cc_crypt.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+        ]
+        cc_crypt.restype = ctypes.c_int32
+    except Exception:
+        return None
+
+    def _decrypt(key: bytes, iv: bytes, ciphertext: bytes) -> Optional[bytes]:
+        if not ciphertext or (len(ciphertext) % 16) != 0:
+            return None
+        key_buf = ctypes.create_string_buffer(key, len(key))
+        iv_buf = ctypes.create_string_buffer(iv, len(iv))
+        in_buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
+        out_buf = ctypes.create_string_buffer(len(ciphertext))
+        moved = ctypes.c_size_t(0)
+        status = cc_crypt(
+            1, 0, 0,
+            ctypes.cast(key_buf, ctypes.c_void_p), len(key),
+            ctypes.cast(iv_buf, ctypes.c_void_p),
+            ctypes.cast(in_buf, ctypes.c_void_p), len(ciphertext),
+            ctypes.cast(out_buf, ctypes.c_void_p), len(ciphertext),
+            ctypes.byref(moved),
+        )
+        if status != 0:
+            return None
+        return remove_pkcs7_padding(out_buf.raw[: moved.value])
+
+    return _decrypt
+
+
+def _build_cryptography_decryptors() -> Tuple[
+    Optional[Callable[[bytes, bytes, bytes], Optional[bytes]]],
+    Optional[Callable[[bytes, bytes, bytes, bytes], Optional[bytes]]],
+]:
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError:
+        return None, None
+
+    def _cbc(key: bytes, iv: bytes, ciphertext: bytes) -> Optional[bytes]:
+        if not ciphertext or (len(ciphertext) % 16) != 0:
+            return None
+        try:
+            cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+            decryptor = cipher.decryptor()
+            return remove_pkcs7_padding(decryptor.update(ciphertext) + decryptor.finalize())
+        except Exception:
+            return None
+
+    def _gcm(key: bytes, nonce: bytes, ciphertext: bytes, tag: bytes) -> Optional[bytes]:
+        try:
+            return AESGCM(key).decrypt(nonce, ciphertext + tag, None)
+        except Exception:
+            return None
+
+    return _cbc, _gcm
+
+
+def _openssl_cbc_decrypt(key: bytes, iv: bytes, ciphertext: bytes) -> Optional[bytes]:
+    if not ciphertext or (len(ciphertext) % 16) != 0:
+        return None
+    try:
+        proc = subprocess.run(
+            ["openssl", "enc", "-aes-128-cbc", "-d", "-K", key.hex(), "-iv", iv.hex(), "-nopad"],
+            input=ciphertext,
+            capture_output=True,
+            timeout=5,
+        )
+        if proc.returncode != 0:
+            return None
+        return remove_pkcs7_padding(proc.stdout)
+    except Exception:
+        return None
+
+
+def _windows_dpapi_unprotect(blob_in: bytes) -> bytes:
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    buf = ctypes.create_string_buffer(blob_in, len(blob_in))
+    in_blob = DATA_BLOB(len(blob_in), buf)
+    out_blob = DATA_BLOB()
+    crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    if not crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0x1, ctypes.byref(out_blob)):
+        raise MigrationError("Windows DPAPI 解密失败。", "keychain_error")
+    try:
+        raw = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        ctypes.memset(out_blob.pbData, 0, out_blob.cbData)
+        return raw
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+@dataclasses.dataclass(frozen=True)
+class ChromiumBrowserSpec:
+    browser_id: str
+    display_name: str
+    keychain_services: Tuple[Tuple[str, str], ...]
+    darwin_rels: Tuple[str, ...]
+    win_rels: Tuple[str, ...]
+    linux_rels: Tuple[str, ...]
+    supports_arc_sidebar: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class GeckoBrowserSpec:
+    browser_id: str
+    display_name: str
+    darwin_rels: Tuple[str, ...]
+    win_rels: Tuple[str, ...]
+    linux_rels: Tuple[str, ...]
+    macos_app_suffixes: Tuple[str, ...]
+    linux_proc_names: Tuple[str, ...]
+    win_exe_names: Tuple[str, ...]
+    supports_zen_workspaces: bool = False
+
+
+CHROMIUM_BROWSER_SPECS: Tuple[ChromiumBrowserSpec, ...] = (
+    ChromiumBrowserSpec(
+        browser_id="arc",
+        display_name="Arc",
+        keychain_services=(("Arc Safe Storage", "Arc"),),
+        darwin_rels=("Library/Application Support/Arc",),
+        win_rels=("Arc",),
+        linux_rels=(".config/arc", ".config/Arc"),
+        supports_arc_sidebar=True,
+    ),
+    ChromiumBrowserSpec(
+        browser_id="chrome",
+        display_name="Google Chrome",
+        keychain_services=(("Chrome Safe Storage", "Chrome"),),
+        darwin_rels=("Library/Application Support/Google/Chrome",),
+        win_rels=("Google/Chrome",),
+        linux_rels=(".config/google-chrome", ".var/app/com.google.Chrome/config/google-chrome"),
+    ),
+    ChromiumBrowserSpec(
+        browser_id="helium",
+        display_name="Helium",
+        keychain_services=(("Helium Safe Storage", "Helium"), ("Chromium Safe Storage", "Chromium")),
+        darwin_rels=("Library/Application Support/net.imput.helium",),
+        win_rels=("Helium", "net.imput.helium"),
+        linux_rels=(".config/net.imput.helium", ".config/helium"),
+    ),
+    ChromiumBrowserSpec(
+        browser_id="brave",
+        display_name="Brave",
+        keychain_services=(("Brave Safe Storage", "Brave"),),
+        darwin_rels=("Library/Application Support/BraveSoftware/Brave-Browser",),
+        win_rels=("BraveSoftware/Brave-Browser",),
+        linux_rels=(".config/BraveSoftware/Brave-Browser", ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"),
+    ),
+    ChromiumBrowserSpec(
+        browser_id="edge",
+        display_name="Microsoft Edge",
+        keychain_services=(("Microsoft Edge Safe Storage", "Microsoft Edge"),),
+        darwin_rels=("Library/Application Support/Microsoft Edge",),
+        win_rels=("Microsoft/Edge",),
+        linux_rels=(".config/microsoft-edge", ".var/app/com.microsoft.Edge/config/microsoft-edge"),
+    ),
+    ChromiumBrowserSpec(
+        browser_id="dia",
+        display_name="Dia",
+        keychain_services=(("Dia Safe Storage", "Dia"), ("Arc Safe Storage", "Arc")),
+        darwin_rels=("Library/Application Support/Dia",),
+        win_rels=("Dia",),
+        linux_rels=(".config/dia", ".config/Dia"),
+    ),
+    ChromiumBrowserSpec(
+        browser_id="vivaldi",
+        display_name="Vivaldi",
+        keychain_services=(("Vivaldi Safe Storage", "Vivaldi"), ("Chrome Safe Storage", "Chrome")),
+        darwin_rels=("Library/Application Support/Vivaldi",),
+        win_rels=("Vivaldi",),
+        linux_rels=(".config/vivaldi", ".var/app/com.vivaldi.Vivaldi/config/vivaldi"),
+    ),
+    ChromiumBrowserSpec(
+        browser_id="chromium",
+        display_name="Chromium",
+        keychain_services=(("Chromium Safe Storage", "Chromium"),),
+        darwin_rels=("Library/Application Support/Chromium",),
+        win_rels=("Chromium",),
+        linux_rels=(".config/chromium", "snap/chromium/common/chromium", ".var/app/org.chromium.Chromium/config/chromium"),
+    ),
+)
+
+CHROMIUM_SPECS_BY_ID: Dict[str, ChromiumBrowserSpec] = {s.browser_id: s for s in CHROMIUM_BROWSER_SPECS}
+
+GECKO_BROWSER_SPECS: Tuple[GeckoBrowserSpec, ...] = (
+    GeckoBrowserSpec(
+        browser_id="zen",
+        display_name="Zen Browser",
+        darwin_rels=("Library/Application Support/zen",),
+        win_rels=("zen",),
+        linux_rels=(".zen", ".config/zen", ".var/app/app.zen_browser.zen/.zen", ".var/app/app.zen_browser.zen/config/zen"),
+        macos_app_suffixes=("/Zen.app/Contents/MacOS/zen", "/Zen Browser.app/Contents/MacOS/zen"),
+        linux_proc_names=("zen", "zen-bin"),
+        win_exe_names=("zen.exe",),
+        supports_zen_workspaces=True,
+    ),
+    GeckoBrowserSpec(
+        browser_id="firefox",
+        display_name="Mozilla Firefox",
+        darwin_rels=("Library/Application Support/Firefox",),
+        win_rels=("Mozilla/Firefox",),
+        linux_rels=(".mozilla/firefox", "snap/firefox/common/.mozilla/firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox"),
+        macos_app_suffixes=("/Firefox.app/Contents/MacOS/firefox", "/Firefox Nightly.app/Contents/MacOS/firefox", "/Firefox Developer Edition.app/Contents/MacOS/firefox"),
+        linux_proc_names=("firefox", "firefox-bin", "firefox-esr"),
+        win_exe_names=("firefox.exe",),
+    ),
+    GeckoBrowserSpec(
+        browser_id="floorp",
+        display_name="Floorp",
+        darwin_rels=("Library/Application Support/Floorp",),
+        win_rels=("Floorp",),
+        linux_rels=(".floorp", ".var/app/one.ablaze.floorp/.floorp"),
+        macos_app_suffixes=("/Floorp.app/Contents/MacOS/floorp",),
+        linux_proc_names=("floorp", "floorp-bin"),
+        win_exe_names=("floorp.exe",),
+    ),
+    GeckoBrowserSpec(
+        browser_id="librewolf",
+        display_name="LibreWolf",
+        darwin_rels=("Library/Application Support/librewolf", "Library/Application Support/LibreWolf"),
+        win_rels=("librewolf", "LibreWolf"),
+        linux_rels=(".librewolf", ".var/app/io.gitlab.librewolf-community/.librewolf"),
+        macos_app_suffixes=("/LibreWolf.app/Contents/MacOS/librewolf",),
+        linux_proc_names=("librewolf", "librewolf-bin"),
+        win_exe_names=("librewolf.exe",),
+    ),
+    GeckoBrowserSpec(
+        browser_id="waterfox",
+        display_name="Waterfox",
+        darwin_rels=("Library/Application Support/Waterfox",),
+        win_rels=("Waterfox",),
+        linux_rels=(".waterfox", ".var/app/net.waterfox.waterfox/.waterfox"),
+        macos_app_suffixes=("/Waterfox.app/Contents/MacOS/waterfox",),
+        linux_proc_names=("waterfox", "waterfox-bin"),
+        win_exe_names=("waterfox.exe",),
+    ),
+)
+
+GECKO_SPECS_BY_ID: Dict[str, GeckoBrowserSpec] = {s.browser_id: s for s in GECKO_BROWSER_SPECS}
+
+
+class EphemeralArcKeyVault:
+    def __init__(
+        self,
+        arc_user_data_dir: Path,
+        keychain_service: str = "Arc Safe Storage",
+        keychain_account: str = "Arc",
+        explicit_passphrase: Optional[str] = None,
+        keychain_candidates: Optional[Sequence[Tuple[str, str]]] = None,
+    ) -> None:
+        self.arc_user_data_dir = arc_user_data_dir
+        self.keychain_service = keychain_service
+        self.keychain_account = keychain_account
+        self.keychain_candidates: Tuple[Tuple[str, str], ...] = (
+            tuple(keychain_candidates)
+            if keychain_candidates
+            else ((keychain_service, keychain_account),)
+        )
+        self.explicit_passphrase = explicit_passphrase
+        self._mac_cbc_key: Optional[bytearray] = None
+        self._win_gcm_key: Optional[bytearray] = None
+        self._unlocked = False
+
+        cc_cbc = _build_macos_commoncrypto_cbc_decryptor()
+        py_cbc, py_gcm = _build_cryptography_decryptors()
+        self._cbc_decrypt = cc_cbc or py_cbc or _openssl_cbc_decrypt
+        self._gcm_decrypt = py_gcm
+
+    def unlock(self) -> None:
+        if self._unlocked:
+            return
+        if self.explicit_passphrase is not None:
+            derived = hashlib.pbkdf2_hmac(
+                "sha1",
+                self.explicit_passphrase.encode("utf-8"),
+                CHROME_PBKDF2_SALT,
+                CHROME_PBKDF2_ITERATIONS_MACOS,
+                dklen=CHROME_AES128_KEY_LEN,
+            )
+            self._mac_cbc_key = bytearray(derived)
+            self._unlocked = True
+            return
+
+        if sys.platform == "darwin":
+            passphrase = self._fetch_macos_keychain_secret()
+            try:
+                derived = hashlib.pbkdf2_hmac(
+                    "sha1",
+                    bytes(passphrase),
+                    CHROME_PBKDF2_SALT,
+                    CHROME_PBKDF2_ITERATIONS_MACOS,
+                    dklen=CHROME_AES128_KEY_LEN,
+                )
+            finally:
+                for i in range(len(passphrase)):
+                    passphrase[i] = 0
+            self._mac_cbc_key = bytearray(derived)
+            self._unlocked = True
+            return
+
+        if os.name == "nt":
+            self._win_gcm_key = bytearray(self._fetch_windows_dpapi_key())
+            self._unlocked = True
+            return
+
+        derived = hashlib.pbkdf2_hmac("sha1", b"peanuts", CHROME_PBKDF2_SALT, 1, dklen=CHROME_AES128_KEY_LEN)
+        self._mac_cbc_key = bytearray(derived)
+        self._unlocked = True
+
+    def _fetch_macos_keychain_secret(self) -> bytearray:
+        commands: List[List[str]] = []
+        seen_cmds: Set[Tuple[str, ...]] = set()
+        for svc, acc in self.keychain_candidates:
+            for c_item in (
+                ["security", "find-generic-password", "-w", "-s", svc, "-a", acc] if acc else ["security", "find-generic-password", "-w", "-s", svc],
+                ["security", "find-generic-password", "-w", "-s", svc],
+            ):
+                t_cmd = tuple(c_item)
+                if t_cmd not in seen_cmds:
+                    seen_cmds.add(t_cmd)
+                    commands.append(c_item)
+        last_err = ""
+        for cmd in commands:
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            except subprocess.TimeoutExpired as exc:
+                raise MigrationError(
+                    f"等待 macOS 钥匙串授权超时：请在弹出的系统对话框中点击“允许”访问“{self.keychain_service}”。",
+                    "keychain_timeout",
+                ) from exc
+            except FileNotFoundError as exc:
+                raise MigrationError("未找到 macOS `security` 命令，无法读取钥匙串。", "keychain_unavailable") from exc
+
+            if res.returncode == 0 and res.stdout.strip():
+                return bytearray(res.stdout.strip().encode("utf-8"))
+            last_err = (res.stderr or "").strip()
+            lowered = last_err.lower()
+            if "user canceled" in lowered or "denied" in lowered or "interaction not allowed" in lowered:
+                raise MigrationError(
+                    f"macOS 钥匙串访问被拒绝：请重新运行并在系统弹窗中点击“允许 (Allow)”访问“{self.keychain_service}”。",
+                    "keychain_denied",
+                )
+        raise MigrationError(
+            f"在 macOS 钥匙串中未找到“{self.keychain_service}”条目 ({last_err or 'not found'})。",
+            "keychain_not_found",
+        )
+
+    def _fetch_windows_dpapi_key(self) -> bytes:
+        local_state_path = self.arc_user_data_dir / "Local State"
+        if not local_state_path.exists():
+            raise MigrationError(f"未找到 Arc Local State 文件: {local_state_path}", "keychain_not_found")
+        if local_state_path.stat().st_size > 16 * 1024 * 1024:
+            raise MigrationError("Arc Local State 文件大小超出 16 MiB 安全上限。", "keychain_error")
+        data = json.loads(local_state_path.read_text(encoding="utf-8"))
+        enc_b64 = data.get("os_crypt", {}).get("encrypted_key")
+        if not enc_b64:
+            raise MigrationError("Arc Local State 中缺少 os_crypt.encrypted_key。", "keychain_not_found")
+        import base64
+
+        enc_bytes = base64.b64decode(enc_b64)
+        if not enc_bytes.startswith(b"DPAPI"):
+            raise MigrationError("未知的 Windows Local State 密钥格式（缺少 DPAPI 前缀）。", "keychain_error")
+        unwrapped = _windows_dpapi_unprotect(enc_bytes[5:])
+        if len(unwrapped) != 32:
+            raise MigrationError(f"Windows Local State 解封后的密钥长度异常 ({len(unwrapped)} != 32)。", "keychain_error")
+        return unwrapped
+
+    def decrypt_cookie(self, host_key: str, plain_value: str, encrypted_value: bytes, db_version: int) -> str:
+        ev = bytes(encrypted_value) if encrypted_value else b""
+        if len(plain_value.encode("utf-8", errors="replace")) > MAX_SECRET_FIELD_BYTES or len(ev) > MAX_SECRET_FIELD_BYTES:
+            raise MigrationError("Cookie field exceeds 1 MiB safety limit", "oversized_field")
+        if plain_value and ev:
+            raise MigrationError("Ambiguous cookie row has both plaintext and encrypted_value", "ambiguous_secret")
+        if plain_value:
+            return plain_value
+        if not ev:
+            return ""
+
+        prefix = ev[:3]
+        if prefix == b"v20":
+            raise MigrationError("Windows App-Bound Encryption (v20) cookie", "v20_encryption")
+
+        plaintext: Optional[bytes] = None
+        if prefix in (b"v10", b"v11"):
+            self.unlock()
+            if self._win_gcm_key is not None and os.name == "nt" and self.explicit_passphrase is None:
+                if self._gcm_decrypt is None:
+                    raise MigrationError("Windows AES-256-GCM 解密需要安装 `pip install cryptography`。", "crypto_unavailable")
+                if len(ev) < 3 + 12 + 16:
+                    raise MigrationError("Truncated GCM cookie ciphertext", "decrypt_failed")
+                plaintext = self._gcm_decrypt(bytes(self._win_gcm_key), ev[3:15], ev[15:-16], ev[-16:])
+            else:
+                if self._mac_cbc_key is None:
+                    raise MigrationError("No AES-128-CBC key available", "decrypt_failed")
+                plaintext = self._cbc_decrypt(bytes(self._mac_cbc_key), CHROME_CBC_IV, ev[3:])
+        elif os.name == "nt" and ev.startswith(DPAPI_RAW_HEADER):
+            plaintext = _windows_dpapi_unprotect(ev)
+        else:
+            raise MigrationError(f"Unsupported cookie encryption prefix: {prefix!r}", "decrypt_failed")
+
+        if plaintext is None:
+            raise MigrationError("Ciphertext authentication or PKCS#7 padding failed", "decrypt_failed")
+
+        host_digest = hashlib.sha256(host_key.encode("utf-8")).digest()
+        if db_version >= 24:
+            if len(plaintext) < 32 or not hmac.compare_digest(plaintext[:32], host_digest):
+                raise MigrationError("Chromium v24+ SHA-256 domain-binding hash mismatch", "domain_hash_mismatch")
+            payload = plaintext[32:]
+        else:
+            payload = plaintext[32:] if (len(plaintext) >= 32 and hmac.compare_digest(plaintext[:32], host_digest)) else plaintext
+
+        try:
+            return payload.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MigrationError("Decrypted cookie value is not valid UTF-8", "decrypt_failed") from exc
+
+    def forget(self) -> None:
+        for buf in (self._mac_cbc_key, self._win_gcm_key):
+            if buf is not None:
+                for i in range(len(buf)):
+                    buf[i] = 0
+        self._mac_cbc_key = None
+        self._win_gcm_key = None
+        self._unlocked = False
+
+    def __enter__(self) -> "EphemeralArcKeyVault":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.forget()
+
+
+EphemeralChromiumKeyVault = EphemeralArcKeyVault
+
+
+# ---------------------------------------------------------------------------
+# Discovery: Arc Browser & Zen Browser
+# ---------------------------------------------------------------------------
+
+def _chromium_candidate_roots_for_spec(spec: ChromiumBrowserSpec) -> List[Path]:
+    home = Path.home()
+    out: List[Path] = []
+    if sys.platform == "darwin":
+        for rel in spec.darwin_rels:
+            out.append(home / rel)
+    elif os.name == "nt":
+        local_app_data = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
+        if spec.browser_id == "arc":
+            pkgs = local_app_data / "Packages"
+            if pkgs.is_dir():
+                for pkg in sorted(pkgs.iterdir(), key=lambda p: p.name.lower()):
+                    if pkg.is_dir() and pkg.name.lower().startswith("thebrowsercompany.arc_"):
+                        out.append(pkg / "LocalCache" / "Local" / "Arc")
+        for rel in spec.win_rels:
+            out.append(local_app_data / rel)
+    else:
+        for rel in spec.linux_rels:
+            out.append(home / rel)
+    return out
+
+
+def _is_valid_chromium_root(p: Path) -> bool:
+    try:
+        if not p.is_dir():
+            return False
+        ud = p / "User Data" if (p / "User Data").is_dir() else p
+        if (ud / "Default" / "Network" / "Cookies").is_file() or (ud / "Default" / "Cookies").is_file():
+            return True
+        if (ud / "Local State").is_file():
+            return True
+        return any(
+            c.is_dir() and c.name.startswith("Profile ") and ((c / "Network" / "Cookies").is_file() or (c / "Cookies").is_file())
+            for c in ud.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def discover_installed_chromium_browsers() -> List[Tuple[ChromiumBrowserSpec, Path]]:
+    found: List[Tuple[ChromiumBrowserSpec, Path]] = []
+    for spec in CHROMIUM_BROWSER_SPECS:
+        for cand in _chromium_candidate_roots_for_spec(spec):
+            if _is_valid_chromium_root(cand):
+                found.append((spec, cand))
+                break
+    return found
+
+
+def infer_chromium_browser_spec(root_path: Path) -> ChromiumBrowserSpec:
+    resolved = root_path.expanduser().resolve()
+    for spec in CHROMIUM_BROWSER_SPECS:
+        for cand in _chromium_candidate_roots_for_spec(spec):
+            try:
+                rc = cand.expanduser().resolve()
+                if resolved == rc or rc in resolved.parents or resolved in rc.parents:
+                    return spec
+            except OSError:
+                continue
+    low = str(resolved).lower()
+    for token, bid in (
+        ("net.imput.helium", "helium"),
+        ("helium", "helium"),
+        ("bravesoftware", "brave"),
+        ("brave-browser", "brave"),
+        ("microsoft edge", "edge"),
+        ("microsoft/edge", "edge"),
+        ("google/chrome", "chrome"),
+        ("google-chrome", "chrome"),
+        ("vivaldi", "vivaldi"),
+        ("/dia", "dia"),
+        ("/arc", "arc"),
+        ("chromium", "chromium"),
+    ):
+        if token in low:
+            return CHROMIUM_SPECS_BY_ID[bid]
+    all_kc: List[Tuple[str, str]] = []
+    for s in CHROMIUM_BROWSER_SPECS:
+        for pair in s.keychain_services:
+            if pair not in all_kc:
+                all_kc.append(pair)
+    return ChromiumBrowserSpec(
+        browser_id="custom",
+        display_name=resolved.name or "Chromium",
+        keychain_services=tuple(all_kc),
+        darwin_rels=(),
+        win_rels=(),
+        linux_rels=(),
+        supports_arc_sidebar=(resolved / "StorableSidebar.json").is_file(),
+    )
+
+
+def default_arc_roots() -> List[Path]:
+    out: List[Path] = []
+    for spec in CHROMIUM_BROWSER_SPECS:
+        out.extend(_chromium_candidate_roots_for_spec(spec))
+    return out
+
+
+def resolve_source_browser(explicit_source: Any = None) -> Tuple[ChromiumBrowserSpec, Path]:
+    if explicit_source:
+        explicit_str = str(explicit_source)
+        key = explicit_str.strip().lower()
+        if key in CHROMIUM_SPECS_BY_ID and not Path(explicit_str).expanduser().exists():
+            spec = CHROMIUM_SPECS_BY_ID[key]
+            for cand in _chromium_candidate_roots_for_spec(spec):
+                if _is_valid_chromium_root(cand):
+                    return spec, cand.resolve()
+            checked = ", ".join(str(c) for c in _chromium_candidate_roots_for_spec(spec))
+            raise MigrationError(f"未检测到本地 {spec.display_name} 数据目录（已检查: {checked}）。", "arc_not_found")
+
+        p = Path(explicit_str).expanduser().resolve()
+        if (p / "User Data").is_dir():
+            return infer_chromium_browser_spec(p), p
+        if p.name == "User Data" and p.is_dir():
+            return infer_chromium_browser_spec(p.parent), p.parent
+        if (p / "Default").is_dir() or _is_valid_chromium_root(p):
+            return infer_chromium_browser_spec(p), p
+        raise MigrationError(f"指定的 Chromium 系数据目录无效（未找到 User Data / Default）: {p}", "arc_not_found")
+
+    installed = discover_installed_chromium_browsers()
+    if installed:
+        spec, root = installed[0]
+        return spec, root.resolve()
+    checked = ", ".join(str(c) for c in default_arc_roots()[:6])
+    raise MigrationError(f"未检测到本地 Chromium 系浏览器数据目录（已检查: {checked} 等）。可通过 --source 指定。", "arc_not_found")
+
+
+def resolve_arc_root(explicit_arc_path: Any = None) -> Path:
+    return resolve_source_browser(explicit_arc_path)[1]
+
+
+def parse_arc_sidebar_spaces(arc_root: Path) -> Dict[str, List[str]]:
+    sidebar_path = arc_root / "StorableSidebar.json"
+    spaces_by_profile: Dict[str, List[str]] = {}
+    if not sidebar_path.is_file() or sidebar_path.is_symlink():
+        return spaces_by_profile
+
+    try:
+        if sidebar_path.stat().st_size > MAX_SIDEBAR_BYTES:
+            return spaces_by_profile
+        raw = json.loads(sidebar_path.read_text(encoding="utf-8"))
+    except Exception:
+        return spaces_by_profile
+
+    containers = raw.get("sidebar", {}).get("containers", [])
+    if not isinstance(containers, list):
+        return spaces_by_profile
+
+    def _extract_space_objs(spaces_node: Any) -> List[Dict[str, Any]]:
+        if isinstance(spaces_node, dict):
+            return [v for v in spaces_node.values() if isinstance(v, dict)]
+        if isinstance(spaces_node, list):
+            return [v for v in spaces_node if isinstance(v, dict)]
+        return []
+
+    for container in containers:
+        if not isinstance(container, dict) or "littleBrowser" in container or "spaces" not in container:
+            continue
+        for sp in _extract_space_objs(container["spaces"]):
+            title = str(sp.get("title") or "").strip()
+            prof = sp.get("profile")
+            prof_dir = "Default"
+            if isinstance(prof, dict):
+                if "default" in prof:
+                    prof_dir = "Default"
+                elif "custom" in prof and isinstance(prof["custom"], dict):
+                    custom = prof["custom"]
+                    inner = custom.get("_0") if isinstance(custom.get("_0"), dict) else custom
+                    basename = inner.get("directoryBasename") if isinstance(inner, dict) else None
+                    if isinstance(basename, str) and basename.strip():
+                        prof_dir = basename.strip()
+            bucket = spaces_by_profile.setdefault(prof_dir, [])
+            if title and title not in bucket:
+                bucket.append(title)
+
+    return spaces_by_profile
+
+
+def _is_safe_child_dir(root: Path, candidate: Path) -> bool:
+    try:
+        resolved_root = root.resolve(strict=True)
+        resolved_cand = candidate.resolve(strict=True)
+        resolved_cand.relative_to(resolved_root)
+        return resolved_cand != resolved_root and resolved_cand.is_dir()
+    except Exception:
+        return False
+
+
+def discover_arc_profiles(arc_root: Path) -> List[ArcProfileInfo]:
+    user_data = arc_root / "User Data" if (arc_root / "User Data").is_dir() else arc_root
+    info_cache: Dict[str, Any] = {}
+    local_state = user_data / "Local State"
+    if local_state.is_file() and local_state.stat().st_size <= 16 * 1024 * 1024:
+        try:
+            ls_data = json.loads(local_state.read_text(encoding="utf-8"))
+            info_cache = ls_data.get("profile", {}).get("info_cache", {}) or {}
+        except Exception:
+            info_cache = {}
+
+    spaces_by_profile = parse_arc_sidebar_spaces(arc_root)
+    candidates: List[Path] = []
+    if _is_safe_child_dir(user_data, user_data / "Default"):
+        candidates.append(user_data / "Default")
+    for child in sorted(
+        user_data.iterdir(),
+        key=lambda p: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", p.name)],
+    ):
+        if child.name.startswith("Profile ") and _is_safe_child_dir(user_data, child):
+            candidates.append(child)
+
+    profiles: List[ArcProfileInfo] = []
+    for prof_dir in candidates:
+        cookie_db = next((prof_dir / rel for rel in ("Network/Cookies", "Cookies") if (prof_dir / rel).is_file()), None)
+        if cookie_db is None:
+            continue
+
+        dir_name = prof_dir.name
+        display_name = dir_name
+        account_email = ""
+
+        prefs_file = prof_dir / "Preferences"
+        if prefs_file.is_file():
+            try:
+                prefs = json.loads(prefs_file.read_text(encoding="utf-8"))
+                acc = prefs.get("account_info")
+                if isinstance(acc, list) and acc and isinstance(acc[0], dict):
+                    account_email = str(acc[0].get("email") or "").strip()
+                p_name = prefs.get("profile", {}).get("name")
+                if isinstance(p_name, str) and p_name.strip():
+                    display_name = p_name.strip()
+            except Exception:
+                pass
+
+        cached_meta = info_cache.get(dir_name)
+        if isinstance(cached_meta, dict):
+            c_name = cached_meta.get("name")
+            if isinstance(c_name, str) and c_name.strip():
+                display_name = c_name.strip()
+            c_user = cached_meta.get("user_name")
+            if not account_email and isinstance(c_user, str) and c_user.strip():
+                account_email = c_user.strip()
+
+        total_rows = 0
+        encrypted_rows = 0
+        try:
+            with SQLiteSnapshot(cookie_db) as snap_db:
+                conn = SQLiteSnapshot.connect_readonly(snap_db)
+                try:
+                    cur = conn.cursor()
+                    cur.execute(
+                        "SELECT COUNT(*), SUM(CASE WHEN LENGTH(encrypted_value) > 0 AND (value IS NULL OR value = '') THEN 1 ELSE 0 END) FROM cookies"
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        total_rows = int(row[0] or 0)
+                        encrypted_rows = int(row[1] or 0)
+                finally:
+                    conn.close()
+        except Exception:
+            pass
+
+        ls_origins_preview, _ = read_arc_profile_local_storage(prof_dir)
+        fb_origins_preview, _ = read_arc_profile_firebase_auth(prof_dir)
+        profiles.append(
+            ArcProfileInfo(
+                dir_name=dir_name,
+                display_name=display_name,
+                account_email=account_email,
+                profile_dir=prof_dir,
+                cookies_db_path=cookie_db,
+                space_names=spaces_by_profile.get(dir_name, []),
+                total_rows=total_rows,
+                encrypted_rows=encrypted_rows,
+                ls_origins_count=len(ls_origins_preview),
+                ls_keys_count=sum(len(kv) for kv in ls_origins_preview.values()),
+                firebase_idb_origins_count=len(fb_origins_preview),
+            )
+        )
+
+    if not profiles:
+        raise MigrationError(f"在 {user_data} 下未找到任何包含 Cookies 数据库的 Arc Profile。", "arc_empty")
+    return profiles
+
+
+def _gecko_candidate_roots_for_spec(spec: GeckoBrowserSpec) -> List[Path]:
+    home = Path.home()
+    roots: List[Path] = []
+    if sys.platform == "darwin":
+        for rel in spec.darwin_rels:
+            roots.append(home / rel)
+    elif os.name == "nt":
+        appdata = Path(os.environ.get("APPDATA", str(home / "AppData" / "Roaming")))
+        for rel in spec.win_rels:
+            roots.append(appdata / rel)
+    else:
+        xdg = Path(os.environ.get("XDG_CONFIG_HOME", str(home / ".config")))
+        for rel in spec.linux_rels:
+            if rel.startswith(".config/"):
+                roots.append(xdg / rel[len(".config/"):])
+            else:
+                roots.append(home / rel)
+    return roots
+
+
+def default_zen_roots() -> List[Path]:
+    roots: List[Path] = []
+    for spec in GECKO_BROWSER_SPECS:
+        roots.extend(_gecko_candidate_roots_for_spec(spec))
+    return roots
+
+
+def infer_gecko_browser_spec(target_path: Optional[Path]) -> GeckoBrowserSpec:
+    if target_path is None:
+        return GECKO_SPECS_BY_ID["zen"]
+    resolved = target_path.expanduser().resolve()
+    for spec in GECKO_BROWSER_SPECS:
+        for cand in _gecko_candidate_roots_for_spec(spec):
+            try:
+                rc = cand.expanduser().resolve()
+                if resolved == rc or rc in resolved.parents or resolved in rc.parents:
+                    return spec
+            except OSError:
+                continue
+    low = str(resolved).lower()
+    for token, bid in (
+        ("floorp", "floorp"),
+        ("librewolf", "librewolf"),
+        ("waterfox", "waterfox"),
+        ("firefox", "firefox"),
+        ("zen", "zen"),
+    ):
+        if token in low:
+            return GECKO_SPECS_BY_ID[bid]
+    return GECKO_SPECS_BY_ID["firefox"] if not (resolved / "zen-sessions.jsonlz4").is_file() else GECKO_SPECS_BY_ID["zen"]
+
+
+def discover_installed_gecko_browsers() -> List[Tuple[GeckoBrowserSpec, Path, List["ZenProfileInfo"]]]:
+    found: List[Tuple[GeckoBrowserSpec, Path, List[ZenProfileInfo]]] = []
+    for spec in GECKO_BROWSER_SPECS:
+        for root in _gecko_candidate_roots_for_spec(spec):
+            try:
+                if root.is_dir():
+                    profs = _parse_zen_root(root)
+                    if profs:
+                        found.append((spec, root.resolve(), profs))
+                        break
+            except (OSError, MigrationError):
+                continue
+    return found
+
+
+def read_zen_containers_detail(containers_path: Path) -> Tuple[List[ZenContainerInfo], Set[int], int]:
+    if not containers_path.is_file():
+        return [], set(), 0
+    try:
+        data = json.loads(containers_path.read_text(encoding="utf-8"))
+    except Exception:
+        return [], set(), 0
+
+    out: List[ZenContainerInfo] = []
+    reserved_ids: Set[int] = set()
+    l10n_defaults = {
+        "user-context-personal": "Personal",
+        "user-context-work": "Work",
+        "user-context-banking": "Banking",
+        "user-context-shopping": "Shopping",
+    }
+    for ident in data.get("identities", []):
+        if not isinstance(ident, dict):
+            continue
+        cid = int(ident.get("userContextId") or 0)
+        if cid <= 0:
+            continue
+        reserved_ids.add(cid)
+        public = bool(ident.get("public", True))
+        if not public:
+            continue
+        name = str(ident.get("name") or "").strip()
+        if not name:
+            l10n = str(ident.get("l10nId") or ident.get("l10nID") or "").strip()
+            name = l10n_defaults.get(l10n, f"Container {cid}")
+        out.append(
+            ZenContainerInfo(
+                user_context_id=cid,
+                name=name,
+                icon=str(ident.get("icon") or "circle"),
+                color=str(ident.get("color") or "blue"),
+                public=public,
+            )
+        )
+
+    bounded_existing = [cid for cid in reserved_ids if cid < 0x7FFFFFFF]
+    raw_last = int(data.get("lastUserContextId") or 0)
+    if raw_last >= 0x7FFFFFFF:
+        raw_last = 0
+    last_id = max([raw_last, 0, *bounded_existing])
+    return out, reserved_ids, last_id
+
+
+def read_zen_containers(containers_path: Path) -> List[ZenContainerInfo]:
+    return read_zen_containers_detail(containers_path)[0]
+
+
+def read_zen_workspaces(profile_dir: Path) -> List[ZenWorkspaceInfo]:
+    sessions_path = profile_dir / "zen-sessions.jsonlz4"
+    workspaces: List[ZenWorkspaceInfo] = []
+    if sessions_path.is_file():
+        try:
+            raw_json = decompress_mozlz4(sessions_path.read_bytes())
+            sess = json.loads(raw_json.decode("utf-8"))
+            for sp in sess.get("spaces", []):
+                if not isinstance(sp, dict):
+                    continue
+                name = str(sp.get("name") or "").strip()
+                uuid = str(sp.get("uuid") or "").strip()
+                cid = int(sp.get("containerTabId") or 0)
+                if name or uuid:
+                    workspaces.append(ZenWorkspaceInfo(uuid=uuid, name=name, container_tab_id=cid))
+            if workspaces:
+                return workspaces
+        except Exception:
+            pass
+
+    places_db = profile_dir / "places.sqlite"
+    if places_db.is_file():
+        try:
+            with SQLiteSnapshot(places_db) as snap:
+                conn = SQLiteSnapshot.connect_readonly(snap)
+                try:
+                    cur = conn.cursor()
+                    cur.execute("SELECT uuid, name, container_id FROM zen_workspaces")
+                    for uuid, name, cid in cur.fetchall():
+                        workspaces.append(
+                            ZenWorkspaceInfo(uuid=str(uuid or ""), name=str(name or "").strip(), container_tab_id=int(cid or 0))
+                        )
+                finally:
+                    conn.close()
+        except Exception:
+            pass
+    return workspaces
+
+
+def inspect_zen_cookie_schema_version(cookies_db_path: Path) -> int:
+    if not cookies_db_path.is_file():
+        return 16
+    try:
+        with SQLiteSnapshot(cookies_db_path) as snap:
+            conn = SQLiteSnapshot.connect_readonly(snap)
+            try:
+                cur = conn.cursor()
+                cur.execute("PRAGMA user_version")
+                row = cur.fetchone()
+                ver = int(row[0]) if row and row[0] else 0
+                if ver > 0:
+                    return ver
+                cur.execute("PRAGMA table_info(moz_cookies)")
+                cols = {r[1] for r in cur.fetchall()}
+                if "updateTime" in cols:
+                    return 16
+                if "isPartitionedAttributeSet" in cols:
+                    return 14
+                return 12
+            finally:
+                conn.close()
+    except Exception:
+        return 16
+
+
+def _build_zen_profile_info(name: str, path: Path, is_default: bool) -> ZenProfileInfo:
+    cookies_db = path / "cookies.sqlite"
+    containers_path = path / "containers.json"
+    sessions_path = path / "zen-sessions.jsonlz4"
+    public_containers, reserved_ids, last_id = read_zen_containers_detail(containers_path)
+    return ZenProfileInfo(
+        name=name,
+        path=path,
+        is_default=is_default,
+        cookies_db_path=cookies_db,
+        containers_path=containers_path,
+        sessions_path=sessions_path,
+        schema_version=inspect_zen_cookie_schema_version(cookies_db),
+        containers=public_containers,
+        all_reserved_context_ids=reserved_ids,
+        last_user_context_id=last_id,
+        workspaces=read_zen_workspaces(path),
+    )
+
+
+def resolve_target_browser_profiles(explicit_target: Any = None) -> Tuple[GeckoBrowserSpec, List[ZenProfileInfo]]:
+    if explicit_target:
+        explicit_str = str(explicit_target)
+        key = explicit_str.strip().lower()
+        if key in GECKO_SPECS_BY_ID and not Path(explicit_str).expanduser().exists():
+            spec = GECKO_SPECS_BY_ID[key]
+            for root in _gecko_candidate_roots_for_spec(spec):
+                if root.is_dir():
+                    found = _parse_zen_root(root)
+                    if found:
+                        return spec, found
+            checked = ", ".join(str(r) for r in _gecko_candidate_roots_for_spec(spec))
+            raise MigrationError(f"未检测到本地 {spec.display_name} 配置目录（已检查: {checked}）。", "zen_not_found")
+
+        p = Path(explicit_str).expanduser().resolve()
+        spec = infer_gecko_browser_spec(p)
+        if p.is_dir() and not (p / "profiles.ini").is_file() and not (p / "installs.ini").is_file() and not (p / "Profiles").is_dir():
+            return spec, [_build_zen_profile_info(p.name, p, True)]
+        if p.is_dir():
+            profs = _parse_zen_root(p)
+            if profs:
+                return spec, profs
+        raise MigrationError(f"指定的 Firefox / Gecko 目标路径无效: {p}", "zen_not_found")
+
+    installed = discover_installed_gecko_browsers()
+    if installed:
+        spec, _, profs = installed[0]
+        return spec, profs
+
+    checked = ", ".join(str(r) for r in default_zen_roots()[:6])
+    raise MigrationError(
+        f"未检测到本地 Firefox / Zen 等 Gecko 浏览器配置目录（已检查: {checked} 等）。请先启动一次目标浏览器，或通过 --target 指定。",
+        "zen_not_found",
+    )
+
+
+def discover_zen_profiles(explicit_zen_path: Any = None) -> List[ZenProfileInfo]:
+    return resolve_target_browser_profiles(explicit_zen_path)[1]
+
+
+def _parse_zen_root(zen_root: Path) -> List[ZenProfileInfo]:
+    installs_ini = zen_root / "installs.ini"
+    ini_path = zen_root / "profiles.ini"
+    install_defaults: List[Path] = []
+    profiles: List[ZenProfileInfo] = []
+
+    if installs_ini.is_file():
+        icp = configparser.RawConfigParser()
+        icp.read(installs_ini, encoding="utf-8")
+        for sec in icp.sections():
+            if icp.has_option(sec, "Default"):
+                rel = icp.get(sec, "Default").strip()
+                if rel:
+                    p = (zen_root / rel).resolve()
+                    if p not in install_defaults:
+                        install_defaults.append(p)
+
+    if ini_path.is_file():
+        cp = configparser.RawConfigParser()
+        cp.read(ini_path, encoding="utf-8")
+        for sec in cp.sections():
+            if sec.startswith("Install") and cp.has_option(sec, "Default"):
+                rel = cp.get(sec, "Default").strip()
+                if rel:
+                    p = (zen_root / rel).resolve()
+                    if p not in install_defaults:
+                        install_defaults.append(p)
+
+        for sec in cp.sections():
+            if not sec.startswith("Profile") or not cp.has_option(sec, "Path"):
+                continue
+            raw_path = cp.get(sec, "Path").strip()
+            is_rel = cp.get(sec, "IsRelative", fallback="1").strip() == "1"
+            prof_path = (zen_root / raw_path).resolve() if is_rel else Path(raw_path).expanduser().resolve()
+            if not prof_path.is_dir():
+                continue
+            name = cp.get(sec, "Name", fallback=prof_path.name).strip()
+            is_def = (prof_path in install_defaults) or (
+                not install_defaults and cp.get(sec, "Default", fallback="0").strip() == "1"
+            )
+            profiles.append(_build_zen_profile_info(name, prof_path, is_def))
+
+    if not profiles:
+        profiles_dir = zen_root / "Profiles"
+        try:
+            scan_dir = profiles_dir if profiles_dir.is_dir() else zen_root
+            children = sorted(scan_dir.iterdir())
+        except PermissionError as exc:
+            raise MigrationError(
+                f"macOS 隐私权限 (TCC) 拒绝读取目标浏览器目录 {zen_root}，请在“系统设置 -> 隐私与安全性 -> 完全磁盘访问权限”中为终端授权。",
+                "permission_denied",
+            ) from exc
+        except OSError:
+            children = []
+        for child in children:
+            try:
+                if child.is_dir() and (
+                    (child / "prefs.js").is_file()
+                    or (child / "cookies.sqlite").is_file()
+                    or (child / "zen-sessions.jsonlz4").is_file()
+                ):
+                    profiles.append(_build_zen_profile_info(child.name, child.resolve(), len(profiles) == 0))
+            except OSError:
+                continue
+
+    defaults = [p for p in profiles if p.is_default]
+    if len(defaults) > 1:
+        best_def = max(
+            defaults,
+            key=lambda p: (
+                "release" in p.name.lower(),
+                p.sessions_path.is_file(),
+                p.sessions_path.stat().st_mtime if p.sessions_path.is_file() else 0.0,
+            ),
+        )
+        for p in profiles:
+            p.is_default = (p.path == best_def.path)
+    elif profiles and not defaults:
+        best = max(
+            profiles,
+            key=lambda p: (
+                p.sessions_path.is_file(),
+                p.cookies_db_path.stat().st_mtime if p.cookies_db_path.is_file() else 0.0,
+            ),
+        )
+        best.is_default = True
+
+    profiles.sort(key=lambda p: (not p.is_default, p.name))
+    return profiles
+
+
+# ---------------------------------------------------------------------------
+# Arc Profile <-> Zen Container (userContextId) Correlation & Provisioning
+# ---------------------------------------------------------------------------
+
+def build_profile_mappings(
+    arc_profiles: Sequence[ArcProfileInfo],
+    zen_profile: ZenProfileInfo,
+    explicit_map: Optional[Dict[str, int]] = None,
+    single_container: Optional[int] = None,
+    auto_create_containers: bool = True,
+) -> List[ProfileMapping]:
+    explicit_map = explicit_map or {}
+    containers_by_id = {c.user_context_id: c for c in zen_profile.containers}
+    containers_by_lower_name = {c.name.lower(): c for c in zen_profile.containers}
+    workspaces_by_lower_name: Dict[str, List[ZenWorkspaceInfo]] = {}
+    for ws in zen_profile.workspaces:
+        if ws.name:
+            workspaces_by_lower_name.setdefault(ws.name.lower(), []).append(ws)
+
+    reserved_ids = set(zen_profile.all_reserved_context_ids)
+    next_new_cid = max(zen_profile.last_user_context_id, 0) + 1
+    used_cids: Set[int] = set()
+    mappings: List[ProfileMapping] = []
+
+    for arc_prof in arc_profiles:
+        if single_container is not None:
+            cname = "Default (无容器)" if single_container == 0 else containers_by_id.get(
+                single_container, ZenContainerInfo(single_container, f"Container {single_container}")
+            ).name
+            mappings.append(
+                ProfileMapping(
+                    arc_dir_name=arc_prof.dir_name,
+                    arc_display_name=arc_prof.display_name,
+                    arc_spaces=list(arc_prof.space_names),
+                    user_context_id=single_container,
+                    container_name=cname,
+                    match_reason="--single-container 参数指定",
+                    needs_container_creation=(single_container > 0 and single_container not in containers_by_id),
+                )
+            )
+            continue
+
+        matched_explicit = next(
+            (val for key, val in explicit_map.items() if key.lower() in (arc_prof.dir_name.lower(), arc_prof.display_name.lower())),
+            None,
+        )
+        if matched_explicit is not None:
+            cname = (
+                "Default (无容器)"
+                if matched_explicit == 0
+                else containers_by_id.get(matched_explicit, ZenContainerInfo(matched_explicit, arc_prof.display_name)).name
+            )
+            mappings.append(
+                ProfileMapping(
+                    arc_dir_name=arc_prof.dir_name,
+                    arc_display_name=arc_prof.display_name,
+                    arc_spaces=list(arc_prof.space_names),
+                    user_context_id=matched_explicit,
+                    container_name=cname,
+                    match_reason="--container-map 手动映射",
+                    needs_container_creation=(matched_explicit > 0 and matched_explicit not in containers_by_id),
+                )
+            )
+            used_cids.add(matched_explicit)
+            continue
+
+        if arc_prof.dir_name == "Default":
+            mappings.append(
+                ProfileMapping(
+                    arc_dir_name=arc_prof.dir_name,
+                    arc_display_name=arc_prof.display_name,
+                    arc_spaces=list(arc_prof.space_names),
+                    user_context_id=0,
+                    container_name="Default (主空间/无容器)",
+                    match_reason="主配置默认映射 (与 Zen 1.24b+ ArcProfileMigrator 一致)",
+                )
+            )
+            used_cids.add(0)
+            continue
+
+        ws_cid_counts: Dict[int, int] = {}
+        for sp_name in arc_prof.space_names:
+            for ws in workspaces_by_lower_name.get(sp_name.lower(), []):
+                if ws.container_tab_id > 0:
+                    ws_cid_counts[ws.container_tab_id] = ws_cid_counts.get(ws.container_tab_id, 0) + 1
+        if ws_cid_counts:
+            best_cid = max(ws_cid_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            cname = containers_by_id.get(best_cid, ZenContainerInfo(best_cid, arc_prof.display_name)).name
+            mappings.append(
+                ProfileMapping(
+                    arc_dir_name=arc_prof.dir_name,
+                    arc_display_name=arc_prof.display_name,
+                    arc_spaces=list(arc_prof.space_names),
+                    user_context_id=best_cid,
+                    container_name=cname,
+                    match_reason=f"通过 Zen 已导入的 Space 自动关联容器 #{best_cid}",
+                    needs_container_creation=(best_cid not in containers_by_id),
+                )
+            )
+            used_cids.add(best_cid)
+            continue
+
+        matched_container = (
+            containers_by_lower_name.get(arc_prof.display_name.lower())
+            or containers_by_lower_name.get(arc_prof.dir_name.lower())
+        )
+        if matched_container and matched_container.user_context_id not in used_cids:
+            mappings.append(
+                ProfileMapping(
+                    arc_dir_name=arc_prof.dir_name,
+                    arc_display_name=arc_prof.display_name,
+                    arc_spaces=list(arc_prof.space_names),
+                    user_context_id=matched_container.user_context_id,
+                    container_name=matched_container.name,
+                    match_reason=f"匹配 Zen 同名容器“{matched_container.name}”",
+                )
+            )
+            used_cids.add(matched_container.user_context_id)
+            continue
+
+        if auto_create_containers:
+            while next_new_cid in reserved_ids or next_new_cid in used_cids:
+                next_new_cid += 1
+            cid = next_new_cid
+            next_new_cid += 1
+            cname = (
+                arc_prof.display_name
+                if arc_prof.display_name and arc_prof.display_name != arc_prof.dir_name
+                else f"Arc {arc_prof.dir_name}"
+            )
+            mappings.append(
+                ProfileMapping(
+                    arc_dir_name=arc_prof.dir_name,
+                    arc_display_name=arc_prof.display_name,
+                    arc_spaces=list(arc_prof.space_names),
+                    user_context_id=cid,
+                    container_name=cname,
+                    match_reason=f"自动新建独立 Zen 容器 #{cid}（隔离多账号登录态）",
+                    needs_container_creation=True,
+                )
+            )
+            used_cids.add(cid)
+        else:
+            mappings.append(
+                ProfileMapping(
+                    arc_dir_name=arc_prof.dir_name,
+                    arc_display_name=arc_prof.display_name,
+                    arc_spaces=list(arc_prof.space_names),
+                    user_context_id=0,
+                    container_name="Default (主空间/无容器)",
+                    match_reason="未开启自动建容器，合并至主容器",
+                )
+            )
+
+    return mappings
+
+
+def ensure_zen_containers_written(containers_path: Path, mappings: Sequence[ProfileMapping]) -> List[ZenContainerInfo]:
+    needed = [m for m in mappings if m.needs_container_creation and m.user_context_id > 0]
+    if not needed:
+        return []
+
+    if containers_path.is_file():
+        data = json.loads(containers_path.read_text(encoding="utf-8"))
+    else:
+        data = {"version": 5, "lastUserContextId": 0, "identities": []}
+
+    identities = data.setdefault("identities", [])
+    existing_all_ids = {int(i.get("userContextId") or 0) for i in identities if isinstance(i, dict)}
+    existing_public_ids = {
+        int(i.get("userContextId") or 0) for i in identities if isinstance(i, dict) and bool(i.get("public", True))
+    }
+    bounded_existing = [cid for cid in existing_all_ids if cid < 0x7FFFFFFF]
+    raw_last = int(data.get("lastUserContextId") or 0)
+    if raw_last >= 0x7FFFFFFF:
+        raw_last = 0
+    last_id = max([raw_last, 0, *bounded_existing])
+
+    created: List[ZenContainerInfo] = []
+    for idx, m in enumerate(needed):
+        if m.user_context_id in existing_public_ids:
+            continue
+        icon, color = CONTAINER_PALETTE[(m.user_context_id + idx) % len(CONTAINER_PALETTE)]
+        if m.user_context_id in existing_all_ids:
+            for ident in identities:
+                if isinstance(ident, dict) and int(ident.get("userContextId") or 0) == m.user_context_id:
+                    ident.update({"public": True, "icon": icon, "color": color, "name": m.container_name})
+                    break
+        else:
+            identities.append(
+                {"userContextId": m.user_context_id, "public": True, "icon": icon, "color": color, "name": m.container_name}
+            )
+            existing_all_ids.add(m.user_context_id)
+        existing_public_ids.add(m.user_context_id)
+        if m.user_context_id < 0x7FFFFFFF:
+            last_id = max(last_id, m.user_context_id)
+        created.append(ZenContainerInfo(user_context_id=m.user_context_id, name=m.container_name, icon=icon, color=color, public=True))
+
+    data["lastUserContextId"] = last_id
+    tmp_path = containers_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    os.replace(tmp_path, containers_path)
+    return created
+
+
+# ---------------------------------------------------------------------------
+# Process Guard (POSIX SIGTERM without osascript), Backup & Rollback Engine
+# ---------------------------------------------------------------------------
+
+def _find_gecko_main_pids(spec: GeckoBrowserSpec) -> List[int]:
+    pids: List[int] = []
+    try:
+        if sys.platform == "darwin":
+            res = subprocess.run(["ps", "-ax", "-o", "pid=,comm="], capture_output=True, text=True, timeout=3)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.strip().split(None, 1)
+                    if len(parts) == 2 and any(parts[1].endswith(sfx) for sfx in spec.macos_app_suffixes):
+                        pids.append(int(parts[0]))
+        elif os.name != "nt":
+            for pname in spec.linux_proc_names:
+                res = subprocess.run(["pgrep", "-x", pname], capture_output=True, text=True, timeout=3)
+                if res.returncode == 0:
+                    for tok in res.stdout.split():
+                        if tok.isdigit() and int(tok) not in pids:
+                            pids.append(int(tok))
+    except Exception:
+        pass
+    return pids
+
+
+def _find_zen_main_pids() -> List[int]:
+    return _find_gecko_main_pids(GECKO_SPECS_BY_ID["zen"])
+
+
+def is_zen_running(zen_profile_path: Optional[Path] = None) -> bool:
+    spec = infer_gecko_browser_spec(zen_profile_path)
+    if zen_profile_path is not None:
+        lock_symlink = zen_profile_path / "lock"
+        if lock_symlink.is_symlink():
+            try:
+                target = os.readlink(lock_symlink)
+                if ":+" in target:
+                    os.kill(int(target.split(":+", 1)[1]), 0)
+                    return True
+            except (ValueError, OSError):
+                pass
+        try:
+            resolved_prof = zen_profile_path.expanduser().resolve()
+            in_default_root = any(
+                resolved_prof == root.expanduser().resolve()
+                or root.expanduser().resolve() in resolved_prof.parents
+                for root in _gecko_candidate_roots_for_spec(spec)
+            )
+            if not in_default_root:
+                return False
+        except OSError:
+            pass
+
+    if os.name == "nt":
+        try:
+            for exe in spec.win_exe_names:
+                res = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {exe}", "/NH"], capture_output=True, text=True, timeout=5)
+                if exe.lower() in (res.stdout or "").lower():
+                    return True
+            return False
+        except Exception:
+            return False
+
+    return bool(_find_gecko_main_pids(spec))
+
+
+is_gecko_running = is_zen_running
+
+
+def quit_zen_gracefully(zen_profile_path: Optional[Path] = None, timeout_sec: float = 12.0) -> None:
+    spec = infer_gecko_browser_spec(zen_profile_path)
+    if os.name == "nt":
+        for exe in spec.win_exe_names:
+            subprocess.run(["taskkill", "/IM", exe], capture_output=True, timeout=5)
+    else:
+        for pid in _find_gecko_main_pids(spec):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if not is_zen_running(zen_profile_path):
+            return
+        time.sleep(0.35)
+    raise MigrationError(f"等待 {spec.display_name} 进程退出超时，请手动关闭浏览器后重试。", "zen_running")
+
+
+quit_gecko_gracefully = quit_zen_gracefully
+
+
+def create_zen_backup(
+    zen_profile: ZenProfileInfo,
+    touched_ls_dir_names: Sequence[str] = (),
+) -> Path:
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backups_root = zen_profile.path / "c2f-session-backups"
+    backup_dir = backups_root / f"backup-{stamp}"
+    suffix_idx = 1
+    while backup_dir.exists():
+        backup_dir = backups_root / f"backup-{stamp}-{suffix_idx}"
+        suffix_idx += 1
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        backups_root.chmod(0o700)
+        backup_dir.chmod(0o700)
+
+    backed_up_files: List[Dict[str, Any]] = []
+    core_files = [
+        "cookies.sqlite",
+        "cookies.sqlite-wal",
+        "cookies.sqlite-shm",
+        "containers.json",
+        "storage.sqlite",
+        "storage.sqlite-wal",
+    ]
+    for rel in core_files:
+        src = zen_profile.path / rel
+        if src.is_file():
+            dst = backup_dir / rel
+            shutil.copy2(src, dst)
+            if os.name != "nt":
+                dst.chmod(0o600)
+            digest = hashlib.sha256(dst.read_bytes()).hexdigest()
+            backed_up_files.append({"name": rel, "existed": True, "sha256": digest, "size": dst.stat().st_size})
+        else:
+            backed_up_files.append({"name": rel, "existed": False})
+
+    ls_backup_records: List[Dict[str, Any]] = []
+    if touched_ls_dir_names:
+        ls_backup_root = backup_dir / "ls_origins"
+        default_root = zen_profile.path / "storage" / "default"
+        for dname in sorted(set(touched_ls_dir_names)):
+            src_dir = default_root / dname
+            if src_dir.is_dir():
+                dst_dir = ls_backup_root / dname
+                shutil.copytree(src_dir, dst_dir)
+                file_hashes: Dict[str, str] = {}
+                for root_p, _, fnames in os.walk(dst_dir):
+                    for fn in sorted(fnames):
+                        fp = Path(root_p) / fn
+                        if os.name != "nt":
+                            fp.chmod(0o600)
+                        rel_p = str(fp.relative_to(dst_dir))
+                        file_hashes[rel_p] = hashlib.sha256(fp.read_bytes()).hexdigest()
+                ls_backup_records.append({"dir_name": dname, "existed": True, "files": file_hashes})
+            else:
+                ls_backup_records.append({"dir_name": dname, "existed": False})
+
+    manifest = {
+        "tool": "chromium2firefox_sessions",
+        "version": TOOL_VERSION,
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "zen_profile_path": str(zen_profile.path),
+        "files": backed_up_files,
+        "ls_origins": ls_backup_records,
+    }
+    manifest_path = backup_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    if os.name != "nt":
+        manifest_path.chmod(0o600)
+    return backup_dir
+
+
+def list_zen_backups(zen_profile: ZenProfileInfo) -> List[Path]:
+    found: List[Path] = []
+    for folder_name in ("c2f-session-backups", "arc2zen-cookie-backups"):
+        b_root = zen_profile.path / folder_name
+        if b_root.is_dir():
+            found.extend(d for d in b_root.iterdir() if d.is_dir() and (d / "manifest.json").is_file())
+    return sorted(found, key=lambda d: d.name, reverse=True)
+
+
+def rollback_zen_backup(zen_profile: ZenProfileInfo, backup_dir: Optional[Path] = None, quit_zen: bool = False) -> Path:
+    if is_zen_running(zen_profile.path):
+        if quit_zen:
+            quit_zen_gracefully(zen_profile.path)
+        else:
+            raise MigrationError("Zen 浏览器正在运行！回滚前请先退出 Zen（或附加 --quit-zen）。", "zen_running")
+
+    candidates = list_zen_backups(zen_profile)
+    if backup_dir is None:
+        if not candidates:
+            raise MigrationError(f"在 {zen_profile.path} 下未找到任何可回滚的备份。", "backup_not_found")
+        backup_dir = candidates[0]
+
+    manifest_path = backup_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise MigrationError(f"无效的备份目录（缺少 manifest.json）: {backup_dir}", "backup_invalid")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for entry in manifest.get("files", []):
+        rel = entry["name"]
+        dst = zen_profile.path / rel
+        if entry.get("existed"):
+            src = backup_dir / rel
+            if not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != entry.get("sha256"):
+                raise MigrationError(f"备份文件缺失或 SHA-256 校验失败: {src}", "backup_corrupt")
+            tmp_dst = zen_profile.path / f".{rel}.restore-tmp"
+            shutil.copy2(src, tmp_dst)
+            if os.name != "nt":
+                tmp_dst.chmod(0o600)
+            os.replace(tmp_dst, dst)
+        else:
+            dst.unlink(missing_ok=True)
+
+    ls_records = manifest.get("ls_origins", [])
+    if ls_records:
+        ls_backup_root = backup_dir / "ls_origins"
+        default_root = zen_profile.path / "storage" / "default"
+        for rec in ls_records:
+            dname = str(rec["dir_name"])
+            target_dir = default_root / dname
+            if rec.get("existed"):
+                src_dir = ls_backup_root / dname
+                exp_files = rec.get("files") or {}
+                if not src_dir.is_dir() or not isinstance(exp_files, dict):
+                    raise MigrationError(f"Local Storage 备份目录缺失: {src_dir}", "backup_corrupt")
+                for rel_p, exp_sha in exp_files.items():
+                    sf = src_dir / rel_p
+                    if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != exp_sha:
+                        raise MigrationError(f"Local Storage 备份文件校验失败: {sf}", "backup_corrupt")
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
+                target_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src_dir, target_dir)
+            else:
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
+
+    return backup_dir
+
+
+# ---------------------------------------------------------------------------
+# Cookie Extraction, Validation, Conversion & Staged SQLite Commit
+# ---------------------------------------------------------------------------
+def validate_cookie_record(host_key: str, name: str, value: str, path: str, is_secure: int) -> bool:
+    if not host_key or (not name and not value):
+        return False
+    if len(host_key) > 255 or len(name) > 4096 or len(value) > 65536:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in host_key + name + path):
+        return False
+    if any((ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in value):
+        return False
+    if any(sep in name for sep in ("=", ";", " ", "\t")) or any(sep in host_key for sep in ("/", "?", "#", "\\", " ", "*")):
+        return False
+    if not compute_base_domain(host_key):
+        return False
+    if name.startswith("__Secure-") and not is_secure:
+        return False
+    if name.startswith("__Host-") and (not is_secure or path != "/" or host_key.startswith(".")):
+        return False
+    return True
+
+
+def chromium_utc_to_unix_us(chromium_ts: int) -> int:
+    if not chromium_ts or chromium_ts <= CHROMIUM_EPOCH_OFFSET_US:
+        return int(time.time() * 1_000_000)
+    return int(chromium_ts - CHROMIUM_EPOCH_OFFSET_US)
+
+
+def read_and_convert_arc_profile_cookies(
+    arc_prof: ArcProfileInfo,
+    mapping: ProfileMapping,
+    vault: EphemeralArcKeyVault,
+    *,
+    now_us: int,
+    domain_filters: Sequence[str] = (),
+    exclude_domain_filters: Sequence[str] = (),
+    allowed_base_domains: Optional[Set[str]] = None,
+    include_session: bool = False,
+    session_ttl_hours: float = 24.0,
+    partitioned_mode: str = "convert",
+    strip_waf_cookies: bool = True,
+) -> Tuple[List[ConvertedCookie], ProfileImportStats]:
+    stats = ProfileImportStats(
+        arc_profile=arc_prof.dir_name,
+        arc_display_name=arc_prof.display_name,
+        user_context_id=mapping.user_context_id,
+        container_name=mapping.container_name,
+    )
+    converted: List[ConvertedCookie] = []
+
+    with SQLiteSnapshot(arc_prof.cookies_db_path) as snap_db:
+        conn = SQLiteSnapshot.connect_readonly(snap_db)
+        try:
+            cur = conn.cursor()
+            cur.execute("PRAGMA quick_check")
+            qc = cur.fetchone()
+            if not qc or str(qc[0]).lower() != "ok":
+                raise MigrationError(f"Arc Cookies 数据库完整性检查未通过 ({arc_prof.dir_name})", "db_corrupt")
+
+            db_version = 0
+            try:
+                cur.execute("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'version'")
+                vrow = cur.fetchone()
+                if vrow and vrow[0] is not None:
+                    db_version = int(vrow[0])
+            except Exception:
+                db_version = 0
+
+            cur.execute("PRAGMA table_info(cookies)")
+            avail_cols = {r[1] for r in cur.fetchall()}
+
+            def _col_expr(col_name: str, fallback_sql: str) -> str:
+                return col_name if col_name in avail_cols else f"{fallback_sql} AS {col_name}"
+
+            persist_expr = (
+                "has_expires"
+                if "has_expires" in avail_cols
+                else ("is_persistent" if "is_persistent" in avail_cols else "CASE WHEN expires_utc > 0 THEN 1 ELSE 0 END")
+            )
+            samesite_expr = "samesite" if "samesite" in avail_cols else ("firstpartyonly" if "firstpartyonly" in avail_cols else "-1")
+
+            cur.execute(
+                f"""
+                SELECT
+                    host_key, name, value, encrypted_value, path, expires_utc,
+                    is_secure, is_httponly, creation_utc, last_access_utc,
+                    {persist_expr} AS has_expires,
+                    {samesite_expr} AS samesite,
+                    {_col_expr("source_scheme", "0")},
+                    {_col_expr("last_update_utc", "creation_utc")},
+                    {_col_expr("top_frame_site_key", "''")}
+                FROM cookies
+                ORDER BY host_key, name, path
+                """
+            )
+            rows = cur.fetchall()
+        finally:
+            conn.close()
+
+    stats.read_total = len(rows)
+    now_ms = now_us // 1000
+
+    for (
+        host_key, name, plain_val, enc_val, raw_path, expires_utc,
+        is_secure, is_httponly, creation_utc, last_access_utc,
+        has_expires, samesite, source_scheme, last_update_utc, top_frame_site_key,
+    ) in rows:
+        host_str = str(host_key or "").strip().lower()
+        name_str = str(name or "")
+        path_str = str(raw_path or "/")
+        if not path_str.startswith("/"):
+            path_str = "/" + path_str
+
+        base_dom = compute_base_domain(host_str)
+        if allowed_base_domains is not None and base_dom not in allowed_base_domains:
+            stats.skipped_domain_filter += 1
+            continue
+        if not domain_matches_filter(host_str, domain_filters, exclude_domain_filters):
+            stats.skipped_domain_filter += 1
+            continue
+
+        if strip_waf_cookies and is_transient_waf_cookie(name_str):
+            stats.skipped_waf += 1
+            continue
+
+        is_session = (int(has_expires if has_expires is not None else 1) == 0) or (int(expires_utc or 0) <= 0)
+        if is_session:
+            if not include_session:
+                stats.skipped_session += 1
+                continue
+            expiry_ms = now_ms + int(session_ttl_hours * 3600 * 1000)
+            expiry_sec = expiry_ms // 1000
+        else:
+            raw_exp_us = int(expires_utc) - CHROMIUM_EPOCH_OFFSET_US
+            if raw_exp_us <= now_us:
+                stats.skipped_expired += 1
+                continue
+            expiry_ms = min(MAX_UNIX_MILLIS, raw_exp_us // 1000)
+            expiry_sec = min(MAX_UNIX_SECONDS, raw_exp_us // 1_000_000)
+            if expiry_ms <= now_ms:
+                stats.skipped_expired += 1
+                continue
+
+        top_site = str(top_frame_site_key or "").strip()
+        encoded_pk: Optional[str] = None
+        is_partitioned = 0
+        if top_site:
+            if partitioned_mode == "skip":
+                stats.skipped_partitioned += 1
+                continue
+            encoded_pk = format_gecko_partition_key(top_site)
+            if encoded_pk is None:
+                stats.skipped_partitioned += 1
+                continue
+            is_partitioned = 1
+
+        try:
+            decrypted_val = vault.decrypt_cookie(
+                host_str, str(plain_val or ""), bytes(enc_val) if enc_val is not None else b"", db_version
+            )
+        except MigrationError as exc:
+            if exc.code.startswith("keychain_"):
+                raise
+            if exc.code == "v20_encryption":
+                stats.v20_unsupported += 1
+            elif exc.code in ("oversized_field", "ambiguous_secret"):
+                stats.skipped_invalid += 1
+            else:
+                stats.decrypt_failed += 1
+            continue
+
+        sec_int = 1 if int(is_secure or 0) else 0
+        http_int = 1 if int(is_httponly or 0) else 0
+        if not validate_cookie_record(host_str, name_str, decrypted_val, path_str, sec_int):
+            stats.skipped_invalid += 1
+            continue
+
+        ss_in = int(samesite if samesite is not None else -1)
+        clean_host = strip_brackets_and_dots(host_str)
+        is_local = clean_host in ("localhost", "127.0.0.1", "::1")
+        if ss_in == 0:
+            ss_modern, ss_legacy, raw_ss = (0, 0, 0) if (sec_int == 1 or is_local) else (GECKO_SAMESITE_UNSET, 1, 0)
+        elif ss_in == 2:
+            ss_modern, ss_legacy, raw_ss = 2, 2, 2
+        elif ss_in == 1:
+            ss_modern, ss_legacy, raw_ss = 1, 1, 1
+        else:
+            ss_modern, ss_legacy, raw_ss = GECKO_SAMESITE_UNSET, 1, 0
+
+        src_scheme = int(source_scheme or 0)
+        scheme_map = 2 if src_scheme == 2 else (1 if src_scheme == 1 else (2 if sec_int else 0))
+
+        c_us = chromium_utc_to_unix_us(int(creation_utc or 0))
+        la_us = chromium_utc_to_unix_us(int(last_access_utc or creation_utc or 0))
+        up_us = chromium_utc_to_unix_us(int(last_update_utc or creation_utc or 0))
+
+        converted.append(
+            ConvertedCookie(
+                origin_attributes=build_origin_attributes(mapping.user_context_id, encoded_pk),
+                name=name_str,
+                value=decrypted_val,
+                host=host_str,
+                base_domain=base_dom,
+                path=path_str,
+                expiry_sec=expiry_sec,
+                expiry_ms=expiry_ms,
+                last_accessed_us=la_us,
+                creation_time_us=c_us,
+                update_time_us=up_us,
+                is_secure=sec_int,
+                is_httponly=http_int,
+                same_site_modern=ss_modern,
+                same_site_legacy=ss_legacy,
+                raw_same_site=raw_ss,
+                scheme_map=scheme_map,
+                is_partitioned=is_partitioned,
+                source_profile=arc_prof.dir_name,
+            )
+        )
+
+    return converted, stats
+
+
+def _ensure_moz_cookies_initialized(conn: sqlite3.Connection) -> int:
+    cur = conn.cursor()
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='moz_cookies'")
+    if cur.fetchone() is None:
+        cur.executescript(
+            """
+            PRAGMA journal_mode = WAL;
+            PRAGMA user_version = 16;
+            CREATE TABLE moz_cookies (
+                id INTEGER PRIMARY KEY,
+                originAttributes TEXT NOT NULL DEFAULT '',
+                name TEXT,
+                value TEXT,
+                host TEXT,
+                path TEXT,
+                expiry INTEGER,
+                lastAccessed INTEGER,
+                creationTime INTEGER,
+                isSecure INTEGER,
+                isHttpOnly INTEGER,
+                inBrowserElement INTEGER DEFAULT 0,
+                sameSite INTEGER DEFAULT 0,
+                schemeMap INTEGER DEFAULT 0,
+                isPartitionedAttributeSet INTEGER DEFAULT 0,
+                updateTime INTEGER,
+                CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes)
+            );
+            """
+        )
+        return 16
+
+    cur.execute("PRAGMA user_version")
+    row = cur.fetchone()
+    ver = int(row[0]) if row and row[0] else 0
+    if ver > 0:
+        return ver
+    cur.execute("PRAGMA table_info(moz_cookies)")
+    cols = {r[1] for r in cur.fetchall()}
+    return 16 if "updateTime" in cols else (14 if "isPartitionedAttributeSet" in cols else 12)
+
+
+def apply_cookies_to_zen(
+    zen_profile: ZenProfileInfo,
+    batches: Sequence[Tuple[List[ConvertedCookie], ProfileImportStats]],
+    *,
+    conflict_policy: str = "newer",
+    dry_run: bool = False,
+) -> Tuple[int, Optional[int]]:
+    if conflict_policy not in ("newer", "overwrite", "skip"):
+        raise ValueError(f"Unsupported conflict policy: {conflict_policy}")
+
+    if dry_run:
+        if zen_profile.cookies_db_path.is_file():
+            with SQLiteSnapshot(zen_profile.cookies_db_path) as snap_db:
+                conn = SQLiteSnapshot.connect_readonly(snap_db)
+                try:
+                    cur = conn.cursor()
+                    cur.execute("PRAGMA user_version")
+                    row = cur.fetchone()
+                    schema_ver = int(row[0]) if row and row[0] else zen_profile.schema_version
+                    _simulate_or_write_batches(conn, batches, schema_ver=schema_ver, conflict_policy=conflict_policy, write=False)
+                finally:
+                    conn.close()
+        else:
+            conn = sqlite3.connect(":memory:")
+            try:
+                schema_ver = _ensure_moz_cookies_initialized(conn)
+                _simulate_or_write_batches(conn, batches, schema_ver=schema_ver, conflict_policy=conflict_policy, write=False)
+            finally:
+                conn.close()
+        return schema_ver, None
+
+    conn = sqlite3.connect(str(zen_profile.cookies_db_path), timeout=15.0, isolation_level=None)
+    try:
+        schema_ver = _ensure_moz_cookies_initialized(conn)
+        _simulate_or_write_batches(conn, batches, schema_ver=schema_ver, conflict_policy=conflict_policy, write=True)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+        cur = conn.cursor()
+        cur.execute("PRAGMA quick_check")
+        qc = cur.fetchone()
+        if not qc or str(qc[0]).lower() != "ok":
+            raise MigrationError("写入后 Zen cookies.sqlite 完整性自检失败，可使用 rollback 一键恢复备份。", "verify_failed")
+        cur.execute("SELECT COUNT(*) FROM moz_cookies")
+        verified_total = int(cur.fetchone()[0])
+    finally:
+        conn.close()
+
+    if os.name != "nt" and zen_profile.cookies_db_path.is_file():
+        zen_profile.cookies_db_path.chmod(0o600)
+    return schema_ver, verified_total
+
+
+def _extract_user_context_id_from_oa(oa: str) -> int:
+    if not oa or "userContextId=" not in oa:
+        return 0
+    for part in oa.lstrip("^").split("&"):
+        if part.startswith("userContextId="):
+            try:
+                return int(part.split("=", 1)[1])
+            except ValueError:
+                return 0
+    return 0
+
+
+def _simulate_or_write_batches(
+    conn: sqlite3.Connection,
+    batches: Sequence[Tuple[List[ConvertedCookie], ProfileImportStats]],
+    *,
+    schema_ver: int,
+    conflict_policy: str,
+    write: bool,
+) -> None:
+    cur = conn.cursor()
+    use_ms_expiry = schema_ver >= 16
+
+    cur.execute("PRAGMA table_info(moz_cookies)")
+    col_infos = cur.fetchall()
+    col_names = [r[1] for r in col_infos]
+    col_set = set(col_names)
+    supports_samesite_unset = (schema_ver >= 15) and ("rawSameSite" not in col_set)
+
+    ts_col = "updateTime" if "updateTime" in col_set else "creationTime"
+    cur.execute(f"SELECT id, name, host, path, originAttributes, COALESCE({ts_col}, creationTime, 0), COALESCE(creationTime, 0) FROM moz_cookies")
+    existing_map: Dict[Tuple[str, str, str, str], Tuple[int, int]] = {}
+    existing_by_cohort: Dict[Tuple[int, str], Dict[Tuple[str, str, str, str], Tuple[int, int]]] = {}
+    used_creation_times: Set[int] = set()
+
+    for row_id, name, host, path, oa, existing_ts, c_time in cur.fetchall():
+        k = (str(name), str(host), str(path), str(oa))
+        r_tup = (int(row_id), int(existing_ts or 0))
+        existing_map[k] = r_tup
+        bd = compute_base_domain(str(host or ""))
+        if bd:
+            cid = _extract_user_context_id_from_oa(str(oa or ""))
+            existing_by_cohort.setdefault((cid, bd), {})[k] = r_tup
+        if c_time:
+            used_creation_times.add(int(c_time))
+
+    def _allocate_unique_creation_time(preferred_us: int) -> int:
+        t = preferred_us
+        while t in used_creation_times:
+            t += 1
+        used_creation_times.add(t)
+        return t
+
+    insert_cols = [c for c in col_names if c != "id"]
+
+    def _values_for_cookie(c: ConvertedCookie, unique_creation_us: int) -> List[Any]:
+        expiry_val = c.expiry_ms if use_ms_expiry else c.expiry_sec
+        ss_val = c.same_site_modern if supports_samesite_unset else c.same_site_legacy
+        mapping_dict: Dict[str, Any] = {
+            "originAttributes": c.origin_attributes,
+            "name": c.name,
+            "value": c.value,
+            "host": c.host,
+            "baseDomain": c.base_domain,
+            "path": c.path,
+            "expiry": expiry_val,
+            "lastAccessed": c.last_accessed_us,
+            "creationTime": unique_creation_us,
+            "updateTime": c.update_time_us,
+            "isSecure": c.is_secure,
+            "isHttpOnly": c.is_httponly,
+            "inBrowserElement": 0,
+            "sameSite": ss_val,
+            "rawSameSite": c.raw_same_site,
+            "schemeMap": c.scheme_map,
+            "isPartitionedAttributeSet": c.is_partitioned,
+        }
+        vals: List[Any] = []
+        for col in insert_cols:
+            if col in mapping_dict:
+                vals.append(mapping_dict[col])
+            else:
+                info = next(i for i in col_infos if i[1] == col)
+                vals.append(0 if "INT" in str(info[2] or "").upper() else "")
+        return vals
+
+    placeholders = ", ".join("?" for _ in insert_cols)
+    quoted_insert_cols = ", ".join(f'"{c}"' for c in insert_cols)
+    insert_sql = f"INSERT INTO moz_cookies ({quoted_insert_cols}) VALUES ({placeholders})"
+
+    mutable_cols = [c for c in insert_cols if c not in ("name", "host", "path", "originAttributes", "creationTime")]
+    set_clause = ", ".join(f'"{c}" = ?' for c in mutable_cols)
+    update_sql = f"UPDATE moz_cookies SET {set_clause} WHERE id = ?"
+    col_index = {c: idx for idx, c in enumerate(insert_cols)}
+
+    incoming_cohort_max_ts: Dict[Tuple[int, str], int] = {}
+    incoming_cohort_keys: Dict[Tuple[int, str], Set[Tuple[str, str, str, str]]] = {}
+    for cookies, stats in batches:
+        for c in cookies:
+            ck = (stats.user_context_id, c.base_domain)
+            inc_ts = c.update_time_us if "updateTime" in col_set else c.creation_time_us
+            if inc_ts > incoming_cohort_max_ts.get(ck, 0):
+                incoming_cohort_max_ts[ck] = inc_ts
+            incoming_cohort_keys.setdefault(ck, set()).add((c.name, c.host, c.path, c.origin_attributes))
+
+    cohort_decision: Dict[Tuple[int, str], bool] = {}
+    for ck, arc_max_ts in incoming_cohort_max_ts.items():
+        if conflict_policy == "overwrite":
+            cohort_decision[ck] = True
+        elif conflict_policy == "newer":
+            z_cohort = existing_by_cohort.get(ck)
+            if not z_cohort:
+                cohort_decision[ck] = True
+            else:
+                z_max_ts = max(v[1] for v in z_cohort.values())
+                cohort_decision[ck] = arc_max_ts >= z_max_ts
+        else:
+            cohort_decision[ck] = False
+
+    if write:
+        conn.execute("BEGIN IMMEDIATE")
+
+    try:
+        purged_cohorts: Set[Tuple[int, str]] = set()
+        for cookies, stats in batches:
+            for c in cookies:
+                ck = (stats.user_context_id, c.base_domain)
+                key = (c.name, c.host, c.path, c.origin_attributes)
+                incoming_ts = c.update_time_us if "updateTime" in col_set else c.creation_time_us
+
+                if conflict_policy in ("overwrite", "newer") and cohort_decision.get(ck, False) and ck not in purged_cohorts:
+                    purged_cohorts.add(ck)
+                    z_cohort = existing_by_cohort.get(ck, {})
+                    keep_keys = incoming_cohort_keys.get(ck, set())
+                    for zk, (z_rowid, _) in list(z_cohort.items()):
+                        if zk not in keep_keys:
+                            if write and z_rowid > 0:
+                                cur.execute("DELETE FROM moz_cookies WHERE id = ?", (z_rowid,))
+                            existing_map.pop(zk, None)
+                            z_cohort.pop(zk, None)
+                            stats.purged_stale += 1
+
+                existing = existing_map.get(key)
+                if existing is None:
+                    if conflict_policy == "newer" and not cohort_decision.get(ck, True):
+                        stats.skipped_existing += 1
+                        continue
+                    uniq_c_us = _allocate_unique_creation_time(c.creation_time_us)
+                    if write:
+                        cur.execute(insert_sql, _values_for_cookie(c, uniq_c_us))
+                        new_id = int(cur.lastrowid or 0)
+                    else:
+                        new_id = -1
+                    existing_map[key] = (new_id, incoming_ts)
+                    stats.added += 1
+                    stats.domain_counts[c.base_domain] = stats.domain_counts.get(c.base_domain, 0) + 1
+                else:
+                    row_id, _ = existing
+                    if conflict_policy == "skip" or (conflict_policy == "newer" and not cohort_decision.get(ck, False)):
+                        stats.skipped_existing += 1
+                        continue
+                    if write and row_id > 0:
+                        full_vals = _values_for_cookie(c, c.creation_time_us)
+                        upd_vals = [full_vals[col_index[mc]] for mc in mutable_cols] + [row_id]
+                        cur.execute(update_sql, upd_vals)
+                    existing_map[key] = (row_id, incoming_ts)
+                    stats.updated += 1
+                    stats.domain_counts[c.base_domain] = stats.domain_counts.get(c.base_domain, 0) + 1
+
+        if write:
+            conn.execute("COMMIT")
+    except Exception:
+        if write:
+            conn.execute("ROLLBACK")
+        raise
+
+
+# ---------------------------------------------------------------------------
+# High-Level Orchestrator (Used by both CLI and Local Web GUI)
+# ---------------------------------------------------------------------------
+def parse_container_map_arg(raw_arg: Optional[str]) -> Dict[str, int]:
+    if not raw_arg:
+        return {}
+    result: Dict[str, int] = {}
+    for pair in raw_arg.split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        if "=" not in pair:
+            raise MigrationError(f"无效的 --container-map 项 '{pair}'，格式应为 'Profile 1=2,Work=3'。", "bad_args")
+        k, v = pair.split("=", 1)
+        try:
+            cid = int(v.strip())
+            if cid < 0:
+                raise ValueError()
+        except ValueError as exc:
+            raise MigrationError(f"--container-map 中的 userContextId 必须为非负整数: '{v}'", "bad_args") from exc
+        result[k.strip()] = cid
+    return result
+
+
+def select_zen_profile(zen_profiles: Sequence[ZenProfileInfo], selector: Optional[str] = None) -> ZenProfileInfo:
+    if not selector:
+        return next((p for p in zen_profiles if p.is_default), zen_profiles[0])
+    needle = selector.strip().lower()
+    for p in zen_profiles:
+        if needle in (p.name.lower(), p.path.name.lower(), str(p.path).lower()):
+            return p
+    for p in zen_profiles:
+        if needle in p.name.lower() or needle in p.path.name.lower():
+            return p
+    avail = ", ".join(f"{p.name} ({p.path.name})" for p in zen_profiles)
+    raise MigrationError(f"未找到匹配的 Zen Profile '{selector}'。可用列表: {avail}", "zen_profile_not_found")
+
+
+def run_cookie_migration(
+    *,
+    arc_path: Optional[str] = None,
+    zen_path: Optional[str] = None,
+    zen_profile_selector: Optional[str] = None,
+    arc_profile_filters: Sequence[str] = (),
+    domain_filters: Sequence[str] = (),
+    exclude_domain_filters: Sequence[str] = (),
+    selected_base_domains: Optional[Sequence[str]] = None,
+    only_auth_sites: bool = False,
+    skip_tracker_domains: bool = False,
+    container_map: Optional[Dict[str, int]] = None,
+    single_container: Optional[int] = None,
+    auto_create_containers: bool = True,
+    conflict_policy: str = "overwrite",
+    include_cookies: bool = True,
+    include_session: bool = False,
+    include_local_storage: bool = True,
+    strip_waf_cookies: bool = True,
+    auto_link_sso: bool = True,
+    session_ttl_hours: float = 24.0,
+    partitioned_mode: str = "convert",
+    dry_run: bool = False,
+    quit_zen: bool = False,
+    explicit_passphrase: Optional[str] = None,
+) -> ImportRunReport:
+    source_spec, arc_root = resolve_source_browser(arc_path)
+    arc_profiles = discover_arc_profiles(arc_root)
+    if arc_profile_filters:
+        lowered = {f.strip().lower() for f in arc_profile_filters if f.strip()}
+        arc_profiles = [p for p in arc_profiles if p.dir_name.lower() in lowered or p.display_name.lower() in lowered]
+        if not arc_profiles:
+            raise MigrationError("指定的 --arc-profile 未匹配到任何 Arc Profile。", "arc_profile_not_found")
+
+    target_spec, zen_profiles = resolve_target_browser_profiles(zen_path)
+    zen_prof = select_zen_profile(zen_profiles, zen_profile_selector)
+
+    if auto_link_sso and domain_filters:
+        domain_filters = expand_domain_filters_with_sso(domain_filters)
+
+    allowed_bds: Optional[Set[str]] = None
+    if selected_base_domains is not None:
+        allowed_bds = {strip_brackets_and_dots(d) for d in selected_base_domains if strip_brackets_and_dots(d)}
+        if not allowed_bds:
+            raise MigrationError("未勾选任何要导入的站点（请至少勾选 1 个站点）。", "empty_site_selection")
+        if auto_link_sso:
+            sso_extra: Set[str] = set()
+            for bd_item in list(allowed_bds):
+                t1_peers, _ = get_sso_companion_domains(bd_item)
+                sso_extra.update(t1_peers)
+            allowed_bds.update(sso_extra)
+
+    if only_auth_sites or skip_tracker_domains:
+        catalog = scan_site_catalog(arc_profiles, zen_prof)
+        qualifying = {
+            s.base_domain
+            for s in catalog
+            if (not only_auth_sites or s.has_auth_signal)
+            and (not skip_tracker_domains or not s.is_tracker_domain)
+        }
+        allowed_bds = qualifying if allowed_bds is None else (allowed_bds & qualifying)
+
+    mappings = build_profile_mappings(
+        arc_profiles,
+        zen_prof,
+        explicit_map=container_map,
+        single_container=single_container,
+        auto_create_containers=auto_create_containers,
+    )
+    mapping_by_dir = {m.arc_dir_name: m for m in mappings}
+
+    if not dry_run and is_zen_running(zen_prof.path):
+        if quit_zen:
+            quit_zen_gracefully(zen_prof.path)
+        else:
+            raise MigrationError(
+                f"检测到 {target_spec.display_name} 正在运行！浏览器退出时会覆盖内存中的存储库。请先退出 {target_spec.display_name}，或添加 `--quit-target` 参数自动优雅退出后再导入。",
+                "zen_running",
+            )
+
+    user_data_dir = arc_root / "User Data" if (arc_root / "User Data").is_dir() else arc_root
+    now_us = int(time.time() * 1_000_000)
+
+    batches: List[Tuple[List[ConvertedCookie], ProfileImportStats]] = []
+    ls_batches: List[Tuple[List[Tuple[GeckoOriginSpec, Dict[str, str], int]], ProfileImportStats]] = []
+    fb_batches: List[Tuple[List[Tuple[GeckoOriginSpec, Dict[str, Dict[str, Any]], int]], ProfileImportStats]] = []
+    touched_ls_dirs: List[str] = []
+    waf_target_cohorts: Set[Tuple[int, str]] = set()
+
+    if not include_cookies and not include_local_storage:
+        raise MigrationError("不能同时关闭 Cookie 与 Local Storage 迁移。", "bad_args")
+
+    primary_kc = source_spec.keychain_services[0] if source_spec.keychain_services else ("Chrome Safe Storage", "Chrome")
+    with EphemeralArcKeyVault(
+        user_data_dir,
+        keychain_service=primary_kc[0],
+        keychain_account=primary_kc[1],
+        explicit_passphrase=explicit_passphrase,
+        keychain_candidates=source_spec.keychain_services,
+    ) as vault:
+        for arc_prof in arc_profiles:
+            m = mapping_by_dir[arc_prof.dir_name]
+            if include_cookies:
+                cookies, st = read_and_convert_arc_profile_cookies(
+                    arc_prof,
+                    m,
+                    vault,
+                    now_us=now_us,
+                    domain_filters=domain_filters,
+                    exclude_domain_filters=exclude_domain_filters,
+                    allowed_base_domains=allowed_bds,
+                    include_session=include_session,
+                    session_ttl_hours=session_ttl_hours,
+                    partitioned_mode=partitioned_mode,
+                    strip_waf_cookies=strip_waf_cookies,
+                )
+                for c in cookies:
+                    waf_target_cohorts.add((m.user_context_id, c.base_domain))
+            else:
+                cookies = []
+                st = ProfileImportStats(
+                    arc_profile=arc_prof.dir_name,
+                    arc_display_name=arc_prof.display_name,
+                    user_context_id=m.user_context_id,
+                    container_name=m.container_name,
+                )
+            if allowed_bds is not None:
+                for bd_item in allowed_bds:
+                    waf_target_cohorts.add((m.user_context_id, bd_item))
+            batches.append((cookies, st))
+
+            if include_local_storage:
+                ls_map, ls_ts_map = read_arc_profile_local_storage(arc_prof.profile_dir, use_cache=False)
+                prof_ls_entries: List[Tuple[GeckoOriginSpec, Dict[str, str], int]] = []
+                for orig_url, kv in sorted(ls_map.items()):
+                    ohost = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
+                    if not ohost:
+                        continue
+                    bd = compute_base_domain(ohost)
+                    if allowed_bds is not None and bd not in allowed_bds:
+                        continue
+                    if not domain_matches_filter(ohost, domain_filters, exclude_domain_filters):
+                        continue
+                    spec = build_gecko_origin_spec(orig_url, m.user_context_id)
+                    if spec is None:
+                        continue
+                    norm_kv = normalize_telegram_web_local_storage(orig_url, kv, st)
+                    prof_ls_entries.append((spec, norm_kv, int(ls_ts_map.get(orig_url, 0))))
+                    touched_ls_dirs.append(spec.dir_name)
+                    if bd:
+                        waf_target_cohorts.add((m.user_context_id, bd))
+                ls_batches.append((prof_ls_entries, st))
+
+                fb_map, fb_ts_map = read_arc_profile_firebase_auth(arc_prof.profile_dir, use_cache=False)
+                prof_fb_entries: List[Tuple[GeckoOriginSpec, Dict[str, Dict[str, Any]], int]] = []
+                for orig_url, fb_records in sorted(fb_map.items()):
+                    ohost = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
+                    if not ohost:
+                        continue
+                    bd = compute_base_domain(ohost)
+                    if allowed_bds is not None and bd not in allowed_bds:
+                        continue
+                    if not domain_matches_filter(ohost, domain_filters, exclude_domain_filters):
+                        continue
+                    spec = build_gecko_origin_spec(orig_url, m.user_context_id)
+                    if spec is None:
+                        continue
+                    prof_fb_entries.append((spec, fb_records, int(fb_ts_map.get(orig_url, 0))))
+                    touched_ls_dirs.append(spec.dir_name)
+                    if bd:
+                        waf_target_cohorts.add((m.user_context_id, bd))
+                fb_batches.append((prof_fb_entries, st))
+
+    backup_dir: Optional[Path] = None
+    created_containers: List[ZenContainerInfo] = []
+    if not dry_run:
+        backup_dir = create_zen_backup(zen_prof, touched_ls_dir_names=touched_ls_dirs)
+        created_containers = ensure_zen_containers_written(zen_prof.containers_path, mappings)
+
+    if include_cookies:
+        schema_ver, verified_total = apply_cookies_to_zen(zen_prof, batches, conflict_policy=conflict_policy, dry_run=dry_run)
+    else:
+        schema_ver, verified_total = zen_prof.schema_version, None
+
+    if strip_waf_cookies and batches:
+        cohorts_filter = waf_target_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
+        purged_waf_cnt = purge_zen_waf_cookies(zen_prof, target_cohorts=cohorts_filter, dry_run=dry_run)
+        if purged_waf_cnt > 0:
+            batches[0][1].purged_waf += purged_waf_cnt
+            if not dry_run and zen_prof.cookies_db_path.is_file():
+                c_chk = sqlite3.connect(str(zen_prof.cookies_db_path), timeout=10.0)
+                try:
+                    verified_total = int(c_chk.execute("SELECT COUNT(*) FROM moz_cookies").fetchone()[0])
+                finally:
+                    c_chk.close()
+
+    if include_local_storage and ls_batches:
+        apply_local_storage_to_zen(
+            zen_prof,
+            ls_batches,
+            conflict_policy=conflict_policy,
+            now_us=now_us,
+            dry_run=dry_run,
+        )
+    if include_local_storage and fb_batches:
+        apply_firebase_idb_to_zen(
+            zen_prof,
+            fb_batches,
+            conflict_policy=conflict_policy,
+            now_us=now_us,
+            dry_run=dry_run,
+        )
+
+    return ImportRunReport(
+        dry_run=dry_run,
+        arc_root=str(arc_root),
+        zen_profile=str(zen_prof.path),
+        zen_schema_version=schema_ver,
+        expiry_unit="milliseconds (Gecko Schema 16+)" if schema_ver >= 16 else "seconds (Legacy Schema <=15)",
+        backup_dir=str(backup_dir) if backup_dir else None,
+        created_containers=created_containers,
+        profile_stats=[st for _, st in batches],
+        verified_target_total=verified_total,
+    )
+
+
+def print_scan_overview(
+    arc_root: Path,
+    arc_profiles: Sequence[ArcProfileInfo],
+    zen_profiles: Sequence[ZenProfileInfo],
+    selected_zen: ZenProfileInfo,
+    mappings: Sequence[ProfileMapping],
+) -> None:
+    print("=" * 78)
+    print(f"  chromium2firefox-sessions v{TOOL_VERSION} — Chromium -> Firefox/Gecko 跨内核会话迁移工作台")
+    print("=" * 78)
+    print(f"\n[1] Arc 数据源目录: {arc_root}")
+    for p in arc_profiles:
+        spaces_str = f" | Spaces: {', '.join(p.space_names)}" if p.space_names else ""
+        email_str = f" <{p.account_email}>" if p.account_email else ""
+        ls_str = f" | Local Storage: {p.ls_origins_count} 源 ({p.ls_keys_count} 键)" if p.ls_origins_count else ""
+        print(f"    - {p.dir_name} ({p.display_name}{email_str}): Cookie {p.total_rows} 条 (加密 {p.encrypted_rows}){ls_str}{spaces_str}")
+
+    print(f"\n[2] Zen 目标配置 ({len(zen_profiles)} 个已发现，当前选中 `*`):")
+    for zp in zen_profiles:
+        mark = "*" if zp.path == selected_zen.path else " "
+        unit = "毫秒 ms (Firefox 142+)" if zp.schema_version >= 16 else "秒 s (旧版)"
+        running_tag = " [正在运行!]" if is_zen_running(zp.path) else ""
+        print(f"   {mark} {zp.name} -> {zp.path}{running_tag}")
+        print(f"       Schema v{zp.schema_version} (expiry={unit}) | 公开容器: {len(zp.containers)} 个 | Zen Spaces: {len(zp.workspaces)} 个")
+
+    print("\n[3] Arc Profile -> Zen 容器 (userContextId) 自动对齐映射:")
+    for m in mappings:
+        cid_tag = "userContextId=0 (无前缀)" if m.user_context_id == 0 else f"^userContextId={m.user_context_id}"
+        new_tag = " [导入时自动新建]" if m.needs_container_creation else ""
+        print(f"    - Arc '{m.arc_dir_name}' ({m.arc_display_name})  ==>  Zen 容器 '{m.container_name}' ({cid_tag}){new_tag}")
+        print(f"      依据: {m.match_reason}")
+    print("=" * 78 + "\n")
+
+
+def print_sites_table(catalog: Sequence[SiteCatalogEntry], limit: int = 60) -> None:
+    auth_total = sum(1 for s in catalog if s.has_auth_signal)
+    missing_total = sum(1 for s in catalog if s.zen_existing_count == 0 and s.zen_ls_key_count == 0)
+    ls_sites = sum(1 for s in catalog if s.ls_key_count > 0)
+    print("=" * 96)
+    print(
+        f"  Arc 站点目录 (共 {len(catalog)} 个独立站点 | 含登录凭证: {auth_total} 个 | 含 Local Storage: {ls_sites} 个 | Zen 未收录: {missing_total} 个)"
+    )
+    print("=" * 96)
+    print(f"  {'站点主域名 (baseDomain)':<28} {'Cookies':<11} {'LocalStorage':<14} {'状态标记':<18} {'代表凭证键'}")
+    print("-" * 96)
+    shown = catalog[:limit] if limit > 0 else catalog
+    for s in shown:
+        cnt_str = f"{s.persistent_count}P" + (f"+{s.session_count}S" if s.session_count else "")
+        ls_str = f"{s.ls_key_count} 键" if s.ls_key_count else "-"
+        tags = []
+        if s.has_auth_signal:
+            tags.append("[登录凭证]")
+        elif s.is_tracker_domain:
+            tags.append("[追踪域]")
+        if s.zen_existing_count == 0 and s.zen_ls_key_count == 0:
+            tags.append("[Zen缺失]")
+        elif s.arc_has_newer:
+            tags.append("[Arc较新]")
+        else:
+            tags.append(f"[Zen:{s.zen_existing_count}]")
+        tag_str = "".join(tags)
+        sample_keys = ", ".join((s.auth_cookie_names + s.ls_auth_keys)[:3] or s.cookie_names[:3])
+        if len(sample_keys) > 24:
+            sample_keys = sample_keys[:21] + "..."
+        print(f"  {s.base_domain:<28} {cnt_str:<11} {ls_str:<14} {tag_str:<18} {sample_keys}")
+    if limit > 0 and len(catalog) > limit:
+        print(f"  ... 其余 {len(catalog) - limit} 个站点已省略（加 --limit 0 查看全部，或运行 --gui 打开工作台）")
+    print("=" * 96 + "\n")
+
+
+def print_import_report(report: ImportRunReport) -> None:
+    mode_banner = "【DRY-RUN 预演报告（未修改任何 Zen 文件）】" if report.dry_run else "【正式导入完成报告】"
+    print("\n" + "=" * 78)
+    print(f"  {mode_banner}")
+    print("=" * 78)
+    print(f"  Zen Profile       : {report.zen_profile}")
+    print(f"  cookies.sqlite 版本: Schema v{report.zen_schema_version} | expiry 单位: {report.expiry_unit}")
+    if report.backup_dir:
+        print(f"  自动备份目录      : {report.backup_dir}")
+    if report.created_containers:
+        c_list = ", ".join(f"{c.name} (#{c.user_context_id})" for c in report.created_containers)
+        print(f"  新建 Zen 容器     : {c_list}")
+
+    print("-" * 78)
+    for st in report.profile_stats:
+        cid_str = "Default(0)" if st.user_context_id == 0 else f"#{st.user_context_id}"
+        print(f"  * Arc [{st.arc_profile} / {st.arc_display_name}] -> Zen 容器 [{st.container_name} {cid_str}]")
+        print(
+            f"      Cookies       : 读取 {st.read_total} | 新增 {st.added} | 覆盖更新 {st.updated} | 清理旧残余 {st.purged_stale} | 跳过 {st.skipped_existing}"
+        )
+        print(
+            f"      Local Storage : 写入源 {st.ls_origins_written} 个 | 新增键 {st.ls_keys_added} | 覆盖键 {st.ls_keys_updated} | 跳过键 {st.ls_keys_skipped}"
+        )
+        if st.idb_origins_written or st.telegram_idb_cleaned:
+            print(
+                f"      IndexedDB 适配: Firebase 鉴权写入 {st.idb_origins_written} 源 ({st.idb_records_written} 项) | Telegram 旧缓存清理 {st.telegram_idb_cleaned} 处"
+            )
+        if st.skipped_waf or st.purged_waf:
+            print(
+                f"      WAF 指纹剥离  : 跳过源端瞬态盾 {st.skipped_waf} 条 | 清理 Zen 残留盾 {st.purged_waf} 条"
+            )
+        for w_msg in st.warnings:
+            print(f"      [提示]        : {w_msg}")
+        if st.domain_counts:
+            top_domains = sorted(st.domain_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+            top_str = ", ".join(f"{d} ({cnt})" for d, cnt in top_domains)
+            print(f"      命中站点      : {top_str}")
+
+    totals = report.summary_totals()
+    print("-" * 78)
+    print(
+        f"  合计 => Cookie 新增: {totals['added']} | 更新: {totals['updated']} | 清理旧残余: {totals['purged_stale']} | "
+        f"Local Storage 写入源: {totals['ls_origins_written']} (键 +{totals['ls_keys_added']}/~{totals['ls_keys_updated']})"
+    )
+    if report.verified_target_total is not None:
+        print(f"  目标库校验 => Zen cookies.sqlite & LSNG 完整性 OK，当前有效 Cookie 总数: {report.verified_target_total}")
+        print("  回滚指令   => 如需恢复导入前状态，运行: python3 arc2zen_cookies.py rollback")
+    print("=" * 78 + "\n")
+
+
+GUI_TEMPLATE = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>arc2zen v1.3 — 可视化站点筛选与跨内核存储迁移工作台</title>
+<script>
+(function() {
+  try {
+    var saved = localStorage.getItem("arc2zen_theme");
+    if (saved === "light" || saved === "dark") {
+      document.documentElement.setAttribute("data-theme", saved);
+    } else {
+      var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    }
+  } catch (e) {
+    document.documentElement.setAttribute("data-theme", "light");
+  }
+})();
+</script>
+<style>
+:root, [data-theme="light"] {
+  --bg: #F6F5F2;
+  --surface: #FFFFFF;
+  --surface-subtle: #EFECE6;
+  --surface-hover: #F3F1EC;
+  --surface-selected: #EBE8E0;
+  --border: #E2DFD7;
+  --border-strong: #C5C1B5;
+  --ink: #161615;
+  --ink-secondary: #575653;
+  --ink-muted: #86847E;
+  --dot-ok: #1F7A4C;
+  --dot-warn: #AD6800;
+  --dot-danger: #C4322B;
+  --tag-auth-bg: #EAE7DF;
+  --tag-auth-border: #C4C0B4;
+  --danger-bg: #FCECE9;
+  --danger-border: #E4B4AE;
+  --danger-ink: #9E221B;
+  --warn-bg: #FAF1E0;
+  --warn-border: #E0C795;
+  --warn-ink: #875100;
+  --ok-bg: #E8F3EC;
+  --ok-border: #B4D5C1;
+  --ok-ink: #185D3A;
+  color-scheme: light;
+}
+[data-theme="dark"] {
+  --bg: #111110;
+  --surface: #181817;
+  --surface-subtle: #21211F;
+  --surface-hover: #1D1D1B;
+  --surface-selected: #252522;
+  --border: #2C2C29;
+  --border-strong: #42413C;
+  --ink: #EDEDEA;
+  --ink-secondary: #A3A29C;
+  --ink-muted: #6E6D68;
+  --dot-ok: #3FB950;
+  --dot-warn: #D29922;
+  --dot-danger: #F85149;
+  --tag-auth-bg: #272724;
+  --tag-auth-border: #4A4943;
+  --danger-bg: #2B1717;
+  --danger-border: #5E2828;
+  --danger-ink: #FF948E;
+  --warn-bg: #292113;
+  --warn-border: #59441D;
+  --warn-ink: #E3B341;
+  --ok-bg: #14261B;
+  --ok-border: #264D34;
+  --ok-ink: #63C777;
+  color-scheme: dark;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; min-height: 100vh;
+  background: var(--bg); color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  font-size: 12.5px; line-height: 1.45; -webkit-font-smoothing: antialiased;
+}
+.mono { font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+.app-shell { min-height: 100vh; display: flex; flex-direction: column; }
+
+.topbar { position: sticky; top: 0; z-index: 40; background: var(--surface); border-bottom: 1px solid var(--border); }
+.topbar-inner {
+  max-width: 1320px; margin: 0 auto; padding: 8px 18px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.brand-group { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.brand-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink); }
+.version-tag {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 5px;
+  font-size: 11px; color: var(--ink-secondary); background: var(--surface-subtle);
+  border: 1px solid var(--border); border-radius: 4px;
+}
+.v-sep { width: 1px; height: 14px; background: var(--border); flex-shrink: 0; }
+.brand-caption { color: var(--ink-secondary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.field-inline { display: inline-flex; align-items: center; gap: 6px; }
+.field-label { color: var(--ink-muted); font-size: 11.5px; white-space: nowrap; }
+
+select, input[type="text"] {
+  height: 28px; padding: 0 8px; font-family: inherit; font-size: 12px;
+  color: var(--ink); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 4px; outline: none; transition: border-color 0.12s ease;
+}
+select { padding-right: 22px; cursor: pointer; }
+select:hover, input[type="text"]:hover { border-color: var(--border-strong); }
+select:focus, input[type="text"]:focus { border-color: var(--ink); }
+#zenProfile { min-width: 190px; max-width: 300px; font-size: 11.5px; }
+
+.status-badge {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px;
+  background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 4px;
+  font-size: 11.5px; color: var(--ink-secondary); white-space: nowrap;
+}
+.status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-muted); flex-shrink: 0; display: inline-block; }
+.status-dot.is-ok { background: var(--dot-ok); }
+.status-dot.is-warn { background: var(--dot-warn); }
+.status-dot.is-danger { background: var(--dot-danger); }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 28px; padding: 0 11px; font-family: inherit; font-size: 12px; font-weight: 500;
+  color: var(--ink); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 4px; cursor: pointer; white-space: nowrap; user-select: none;
+  transition: background-color 0.1s ease, border-color 0.1s ease;
+}
+.btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--border-strong); }
+.btn:disabled { opacity: 0.42; cursor: not-allowed; }
+.btn-icon { width: 28px; padding: 0; }
+.btn-primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.btn-primary:hover:not(:disabled) { background: var(--ink); color: var(--bg); opacity: 0.88; border-color: var(--ink); }
+.btn-danger-armed { background: var(--danger-bg); color: var(--danger-ink); border-color: var(--danger-border); }
+.btn-subtle { height: 24px; padding: 0 8px; font-size: 11.5px; color: var(--ink-secondary); background: transparent; border-color: transparent; }
+.btn-subtle:hover:not(:disabled) { color: var(--ink); background: var(--surface-subtle); border-color: var(--border); }
+
+.svg-icon {
+  width: 13.5px; height: 13.5px; stroke: currentColor; stroke-width: 1.5;
+  fill: none; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0;
+}
+.svg-xs { width: 11.5px; height: 11.5px; }
+[data-theme="dark"] .icon-sun { display: inline-block; }
+[data-theme="dark"] .icon-moon { display: none; }
+[data-theme="light"] .icon-sun { display: none; }
+[data-theme="light"] .icon-moon { display: inline-block; }
+
+.workspace {
+  flex: 1; width: 100%; max-width: 1320px; margin: 0 auto;
+  padding: 12px 18px 20px; display: flex; flex-direction: column; gap: 10px;
+}
+
+.notice-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 7px 12px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--surface); font-size: 12px;
+}
+.notice-bar[hidden] { display: none; }
+.notice-bar.is-error { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger-ink); }
+.notice-bar.is-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-ink); }
+.notice-bar.is-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-ink); }
+.notice-content { display: flex; align-items: center; gap: 8px; min-width: 0; }
+
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+.workbench-row {
+  padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.workbench-row + .workbench-row { border-top: 1px solid var(--border); }
+.strip-lead { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; flex-wrap: wrap; }
+.strip-title { color: var(--ink-muted); font-size: 11.5px; font-weight: 500; white-space: nowrap; min-width: 58px; }
+.profiles-list { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1; }
+
+.prof-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 4px;
+  cursor: pointer; user-select: none;
+}
+.prof-chip.is-checked { background: var(--surface-subtle); border-color: var(--border-strong); }
+.prof-chip input[type="checkbox"] { margin: 0; width: 13px; height: 13px; accent-color: var(--ink); cursor: pointer; }
+.prof-name { font-weight: 500; color: var(--ink); }
+.prof-container {
+  font-size: 11px; padding: 1px 5px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 4px; color: var(--ink-secondary);
+}
+.prof-metrics { font-size: 11px; color: var(--ink-muted); }
+
+.mapping-drawer { border-top: 1px solid var(--border); background: var(--surface-subtle); padding: 8px 12px 10px; }
+.mapping-drawer[hidden] { display: none; }
+.mapping-table { width: 100%; border-collapse: collapse; font-size: 11.5px; background: var(--surface); border: 1px solid var(--border); }
+.mapping-table th, .mapping-table td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--border); }
+.mapping-table th { font-weight: 500; color: var(--ink-muted); background: var(--surface-subtle); }
+.mapping-table tr:last-child td { border-bottom: none; }
+
+.options-wrap { display: flex; align-items: center; gap: 15px; flex-wrap: wrap; }
+.check-label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-secondary); cursor: pointer; user-select: none; }
+.check-label:hover { color: var(--ink); }
+.check-label input[type="checkbox"] { margin: 0; width: 13.5px; height: 13.5px; accent-color: var(--ink); cursor: pointer; }
+
+.inspector-panel { display: flex; flex-direction: column; flex: 1; min-height: 320px; }
+.inspector-bar {
+  padding: 8px 12px; display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap; border-bottom: 1px solid var(--border);
+}
+.segmented {
+  display: inline-flex; align-items: center; padding: 2px; gap: 2px;
+  background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 4px; flex-wrap: wrap;
+}
+.seg-btn {
+  display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px;
+  font-family: inherit; font-size: 11.5px; color: var(--ink-secondary);
+  background: transparent; border: 1px solid transparent; border-radius: 3px; cursor: pointer;
+}
+.seg-btn:hover { color: var(--ink); }
+.seg-btn.is-active { color: var(--ink); font-weight: 500; background: var(--surface); border-color: var(--border); }
+.seg-count { font-size: 11px; color: var(--ink-muted); }
+
+.search-box { position: relative; display: flex; align-items: center; flex: 1; min-width: 230px; max-width: 430px; }
+.search-box .search-icon { position: absolute; left: 8px; color: var(--ink-muted); pointer-events: none; }
+#siteSearch { width: 100%; padding-left: 27px; padding-right: 46px; }
+.search-clear {
+  position: absolute; right: 26px; width: 18px; height: 18px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border: none; color: var(--ink-muted); cursor: pointer; border-radius: 3px;
+}
+.search-clear:hover { color: var(--ink); background: var(--surface-subtle); }
+.search-clear[hidden] { display: none; }
+.kbd-badge {
+  position: absolute; right: 6px; height: 18px; padding: 0 5px;
+  display: inline-flex; align-items: center; font-size: 10.5px; color: var(--ink-muted);
+  background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 3px; pointer-events: none;
+}
+.toolbar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.quick-actions { display: inline-flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+.quick-btn {
+  padding: 2px 6px; height: 22px; font-family: inherit; font-size: 11.5px;
+  color: var(--ink-secondary); background: transparent; border: 1px solid transparent; border-radius: 3px; cursor: pointer;
+}
+.quick-btn:hover { color: var(--ink); background: var(--surface-subtle); border-color: var(--border); }
+.quick-sep { color: var(--border-strong); font-size: 11px; user-select: none; }
+
+.table-scroll { width: 100%; flex: 1; min-height: 0; overflow-y: auto; overflow-x: auto; }
+@media (min-width: 769px) and (min-height: 640px) {
+  html, body { height: 100vh; overflow: hidden; }
+  .app-shell { height: 100vh; overflow: hidden; }
+  .workspace { flex: 1; min-height: 0; overflow: hidden; }
+  .inspector-panel { flex: 1; min-height: 0; overflow: hidden; }
+  .table-scroll { flex: 1; min-height: 0; max-height: none; }
+  .report-panel { max-height: 28vh; overflow-y: auto; flex-shrink: 0; }
+}
+@media (max-width: 768px), (max-height: 639px) {
+  .table-scroll { max-height: 65vh; }
+}
+.site-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.site-table th {
+  position: sticky; top: 0; z-index: 5; height: 30px; padding: 0 10px;
+  background: var(--surface-subtle); border-bottom: 1px solid var(--border);
+  font-size: 11px; font-weight: 500; color: var(--ink-muted); text-align: left; white-space: nowrap; user-select: none;
+}
+.site-table td { padding: 6px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; font-size: 12px; }
+.col-check { width: 36px; text-align: center !important; padding-left: 8px !important; padding-right: 4px !important; }
+.col-domain { width: 28%; min-width: 210px; }
+.col-signal { width: 24%; min-width: 185px; }
+.col-cookies { width: 15%; min-width: 120px; text-align: right !important; }
+.col-ls { width: 14%; min-width: 110px; text-align: right !important; }
+.col-zen { width: 19%; min-width: 155px; }
+
+.site-row { cursor: pointer; transition: background-color 0.08s ease; }
+.site-row:hover { background: var(--surface-hover); }
+.site-row.is-selected { background: var(--surface-selected); }
+.site-row input[type="checkbox"], #masterCheck {
+  margin: 0; width: 13.5px; height: 13.5px; accent-color: var(--ink); cursor: pointer; vertical-align: middle;
+}
+
+.domain-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.disclose-btn {
+  width: 19px; height: 19px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border: 1px solid transparent; border-radius: 3px; color: var(--ink-muted); cursor: pointer; flex-shrink: 0;
+}
+.disclose-btn:hover { color: var(--ink); background: var(--surface-subtle); border-color: var(--border); }
+.disclose-btn .svg-xs { transition: transform 0.12s ease; }
+.disclose-btn.is-open .svg-xs { transform: rotate(90deg); }
+.domain-name { font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.micro-tag {
+  display: inline-flex; align-items: center; gap: 5px; height: 18px; padding: 0 6px;
+  font-size: 10.5px; border-radius: 3px; border: 1px solid var(--border);
+  background: var(--surface-subtle); color: var(--ink-secondary); white-space: nowrap;
+}
+.micro-tag.is-auth { background: var(--tag-auth-bg); border-color: var(--tag-auth-border); color: var(--ink); font-weight: 500; }
+.micro-tag.is-muted { color: var(--ink-muted); }
+.signal-keys { color: var(--ink-muted); font-size: 11px; margin-left: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.cell-primary { color: var(--ink); font-weight: 500; }
+.cell-sub { color: var(--ink-muted); font-size: 11px; margin-left: 4px; }
+.zen-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.time-text { color: var(--ink-muted); font-size: 11px; white-space: nowrap; }
+
+.detail-row td { padding: 0; background: var(--surface-subtle); border-bottom: 1px solid var(--border); }
+.detail-grid { padding: 10px 16px 12px 42px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 900px) { .detail-grid { grid-template-columns: 1fr; padding-left: 14px; } }
+.detail-block { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 8px 10px; min-width: 0; }
+.detail-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 11px; font-weight: 500; color: var(--ink-muted); }
+.chip-list { display: flex; flex-wrap: wrap; gap: 4px; max-height: 110px; overflow-y: auto; }
+.key-chip {
+  display: inline-flex; align-items: center; padding: 1px 6px; font-size: 11px;
+  color: var(--ink-secondary); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 3px; word-break: break-all;
+}
+.key-chip.is-auth { color: var(--ink); font-weight: 500; background: var(--tag-auth-bg); border-color: var(--tag-auth-border); }
+.detail-note { margin-top: 6px; font-size: 11px; color: var(--warn-ink); }
+.empty-state { padding: 38px 16px; text-align: center; color: var(--ink-muted); font-size: 12px; }
+
+.report-panel { background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px; overflow: hidden; }
+.report-panel[hidden] { display: none; }
+.report-header {
+  padding: 8px 12px; background: var(--surface-subtle); border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.report-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
+.metrics-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+.metric-box { padding: 6px 9px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-subtle); }
+.metric-label { font-size: 11px; color: var(--ink-muted); }
+.metric-val { margin-top: 2px; font-size: 13px; font-weight: 600; color: var(--ink); }
+
+.command-bar { position: sticky; bottom: 0; z-index: 35; background: var(--surface); border-top: 1px solid var(--border); }
+.command-inner {
+  max-width: 1320px; margin: 0 auto; padding: 9px 18px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.summary-cluster { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.summary-text { font-size: 12.5px; color: var(--ink); }
+.summary-hint { font-size: 11px; color: var(--ink-muted); }
+.action-cluster { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+@keyframes spin { to { transform: rotate(360deg); } }
+.spinner {
+  width: 11.5px; height: 11.5px; border: 1.5px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; display: inline-block; animation: spin 0.65s linear infinite;
+}
+.spinner[hidden] { display: none; }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <span class="brand-title mono">chromium2firefox-sessions</span>
+        <span class="version-tag mono">v__TOOL_VERSION__</span>
+        <span class="v-sep" aria-hidden="true"></span>
+        <span class="brand-caption">Chromium → Firefox/Gecko 跨内核完整登录会话迁移工作台</span>
+      </div>
+      <div class="topbar-controls">
+        <label class="field-inline" for="targetBrowser">
+          <span class="field-label">目标浏览器</span>
+          <select id="targetBrowser" aria-label="目标 Firefox/Gecko 浏览器"></select>
+        </label>
+        <label class="field-inline" for="zenProfile">
+          <span class="field-label">配置</span>
+          <select id="zenProfile" class="mono" aria-label="目标浏览器配置文件"></select>
+        </label>
+        <div class="status-badge" id="zenStatusBadge">
+          <span class="status-dot" id="zenStatusDot"></span>
+          <span id="zenStatusText">检测中</span>
+        </div>
+        <button type="button" class="btn" id="refreshBtn">
+          <svg class="svg-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72"/><path d="M13.5 2.5v2.75h-2.75"/>
+          </svg>
+          <span>刷新</span>
+        </button>
+        <button type="button" class="btn btn-icon" id="themeToggleBtn" title="切换明暗外观" aria-label="切换明暗外观">
+          <svg class="svg-icon icon-sun" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.8"/>
+            <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M12.42 3.58l-1.06 1.06M4.64 11.36l-1.06 1.06"/>
+          </svg>
+          <svg class="svg-icon icon-moon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M13.2 10.1A5.5 5.5 0 0 1 5.9 2.8a5.5 5.5 0 1 0 7.3 7.3Z"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <div class="notice-bar" id="noticeBar" role="status" hidden>
+      <div class="notice-content">
+        <span class="status-dot" id="noticeDot"></span>
+        <span id="noticeText"></span>
+      </div>
+      <button type="button" class="btn btn-subtle" id="noticeCloseBtn">关闭</button>
+    </div>
+
+    <section class="panel" aria-label="来源配置与策略">
+      <div class="workbench-row">
+        <div class="strip-lead">
+          <span class="strip-title">来源浏览器</span>
+          <select id="sourceBrowser" aria-label="来源 Chromium 浏览器"></select>
+          <div class="profiles-list" id="profilesStrip"></div>
+        </div>
+        <button type="button" class="btn btn-subtle" id="toggleMappingBtn">容器映射详情</button>
+      </div>
+
+      <div class="mapping-drawer" id="mappingDrawer" hidden>
+        <table class="mapping-table">
+          <thead>
+            <tr><th>来源配置</th><th>关联 Spaces</th><th>Cookie 记录</th><th>Local Storage</th><th>目标容器</th><th>映射依据</th></tr>
+          </thead>
+          <tbody id="mappingTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="workbench-row">
+        <div class="options-wrap">
+          <label class="field-inline" for="conflictPolicy">
+            <span class="field-label">写入策略</span>
+            <select id="conflictPolicy">
+              <option value="overwrite" selected>整站原子覆盖 (推荐 · 防新旧凭证混杂)</option>
+              <option value="newer">按站点整组活跃时间较新时替换</option>
+              <option value="skip">仅补充缺失键 (保留 Zen 已有项)</option>
+            </select>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="includeLocalStorage" checked>
+            <span>同步 Local Storage &amp; Firebase IDB</span>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="stripWafCookies" checked>
+            <span>剥离 WAF 指纹 (cf_clearance 等防 403)</span>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="autoLinkSso" checked>
+            <span>SSO 关联认证域联动</span>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="includeSession" checked>
+            <span>包含会话 Cookie (24h 缓冲)</span>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="convertPartitioned" checked>
+            <span>CHIPS 分区转换</span>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="autoQuitZen" checked>
+            <span id="autoQuitLabel">导入前自动退出目标浏览器</span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel inspector-panel" aria-label="站点筛选列表">
+      <div class="inspector-bar">
+        <div class="segmented" id="filterTabs" role="tablist">
+          <button type="button" class="seg-btn is-active" data-tab="all"><span>全部</span><span class="seg-count mono" id="cnt-all">0</span></button>
+          <button type="button" class="seg-btn" data-tab="auth"><span>登录凭证</span><span class="seg-count mono" id="cnt-auth">0</span></button>
+          <button type="button" class="seg-btn" data-tab="ls"><span>Local Storage</span><span class="seg-count mono" id="cnt-ls">0</span></button>
+          <button type="button" class="seg-btn" data-tab="missing"><span id="missingTabLabel">目标未收录</span><span class="seg-count mono" id="cnt-missing">0</span></button>
+          <button type="button" class="seg-btn" data-tab="selected"><span>已选</span><span class="seg-count mono" id="cnt-selected">0</span></button>
+        </div>
+        <label class="check-label">
+          <input type="checkbox" id="hideTrackers" checked>
+          <span>隐藏纯追踪域 (<span class="mono" id="trackerCountLabel">0</span>)</span>
+        </label>
+      </div>
+
+      <div class="inspector-bar">
+        <div class="search-box">
+          <svg class="svg-icon search-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.6"/><path d="M10.4 10.4L14 14"/>
+          </svg>
+          <input type="text" id="siteSearch" placeholder="搜索域名、子域、Cookie 或 Local Storage 键名…" autocomplete="off">
+          <button type="button" class="search-clear" id="searchClearBtn" title="清空" hidden>
+            <svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+          <span class="kbd-badge mono">/</span>
+        </div>
+
+        <div class="toolbar-right">
+          <div class="quick-actions">
+            <button type="button" class="quick-btn" data-preset="auth">仅选登录凭证</button>
+            <span class="quick-sep">·</span>
+            <button type="button" class="quick-btn" data-preset="ls">仅选含 LS</button>
+            <span class="quick-sep">·</span>
+            <button type="button" class="quick-btn" data-preset="missing">仅选缺失站点</button>
+            <span class="quick-sep">·</span>
+            <button type="button" class="quick-btn" id="btnSelectVis">全选当前</button>
+            <span class="quick-sep">·</span>
+            <button type="button" class="quick-btn" id="btnInvertVis">反选</button>
+            <span class="quick-sep">·</span>
+            <button type="button" class="quick-btn" data-preset="none">清空</button>
+          </div>
+          <select id="siteSort" aria-label="排序方式">
+            <option value="recommended" selected>排序: 登录凭证优先</option>
+            <option value="recent">排序: 最近活跃</option>
+            <option value="count">排序: Cookie 数量</option>
+            <option value="ls">排序: Local Storage 键数</option>
+            <option value="alpha">排序: 域名 A → Z</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="table-scroll">
+        <table class="site-table">
+          <thead>
+            <tr>
+              <th class="col-check"><input type="checkbox" id="masterCheck" title="全选或取消当前列表"></th>
+              <th class="col-domain">站点主域名</th>
+              <th class="col-signal">凭证特征</th>
+              <th class="col-cookies">Cookies</th>
+              <th class="col-ls">Local Storage</th>
+              <th class="col-zen" id="targetColHeader">目标状态 / 活跃</th>
+            </tr>
+          </thead>
+          <tbody id="sitesBody">
+            <tr><td colspan="6" class="empty-state">正在读取本地存储目录…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="report-panel" id="reportPanel" hidden>
+      <div class="report-header">
+        <strong id="reportTitle">执行报告</strong>
+        <button type="button" class="btn btn-subtle" id="closeReportBtn">收起</button>
+      </div>
+      <div class="report-body" id="reportBody"></div>
+    </section>
+  </main>
+
+  <footer class="command-bar">
+    <div class="command-inner">
+      <div class="summary-cluster">
+        <span class="summary-text mono" id="selectionSummary">已选 0 / 0 站点</span>
+        <span class="summary-hint">按住 Shift 点击行可区间连选</span>
+      </div>
+      <div class="action-cluster">
+        <button type="button" class="btn" id="btnRollback">回滚上次备份</button>
+        <button type="button" class="btn" id="btnDryRun">
+          <span class="spinner" id="spinDry" hidden></span>
+          <span>模拟预演</span>
+        </button>
+        <button type="button" class="btn btn-primary" id="btnImport">
+          <span class="spinner" id="spinImp" hidden></span>
+          <span>备份并导入所选站点</span>
+        </button>
+      </div>
+    </div>
+  </footer>
+</div>
+
+<script>
+const TOKEN = __CSRF_TOKEN__;
+const PRELOADED = window.__ARC2ZEN_PREVIEW_DATA__ || null;
+
+let allSites = [];
+let currentSourceId = "";
+let currentTargetId = "";
+let currentSourceName = "Chromium";
+let currentTargetName = "Firefox";
+let selectedDomains = new Set();
+let expandedDomains = new Set();
+let activeTab = "all";
+let visibleList = [];
+let lastClickedIdx = -1;
+let initializedSelection = false;
+let busy = false;
+let rollbackArmed = false;
+let rollbackTimer = null;
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function(c) {
+    return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
+  });
+}
+
+function showNotice(kind, text) {
+  const bar = document.getElementById("noticeBar");
+  const dot = document.getElementById("noticeDot");
+  const msg = document.getElementById("noticeText");
+  if (!text) { bar.hidden = true; return; }
+  bar.hidden = false;
+  bar.className = "notice-bar" + (kind ? " is-" + kind : "");
+  dot.className = "status-dot" + (kind === "ok" ? " is-ok" : kind === "warn" ? " is-warn" : kind === "error" ? " is-danger" : "");
+  msg.textContent = text;
+}
+
+function formatRelTime(ms) {
+  if (!ms || ms <= 0) return "—";
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 90) return "刚刚";
+  if (sec < 3600) return Math.floor(sec / 60) + "m 前";
+  if (sec < 86400) return Math.floor(sec / 3600) + "h 前";
+  if (sec < 86400 * 30) return Math.floor(sec / 86400) + "d 前";
+  const d = new Date(ms);
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+
+async function api(path, payload) {
+  if (PRELOADED) {
+    if (path === "/api/scan") return PRELOADED.scan;
+    if (path === "/api/sites") return PRELOADED.sites;
+    if (path === "/api/import") return PRELOADED.report;
+    if (path === "/api/rollback") return { restored_from: "backup-20261218-preview" };
+  }
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Arc2Zen-Token": TOKEN },
+    body: JSON.stringify(payload || {})
+  });
+  const data = await res.json();
+  if (!res.ok || data.error) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+function getCheckedProfiles() {
+  return Array.from(document.querySelectorAll(".profCheck:checked")).map(function(el) { return el.value; });
+}
+
+function usableCountsForSite(s) {
+  const incSess = document.getElementById("includeSession").checked;
+  const incLS = document.getElementById("includeLocalStorage").checked;
+  const cookies = (s.persistent_count || 0) + (incSess ? (s.session_count || 0) : 0);
+  const ls = incLS ? (s.ls_key_count || 0) : 0;
+  const idb = incLS ? ((s.idb_auth_keys || []).length) : 0;
+  return { cookies: cookies, ls: ls, idb: idb, total: cookies + ls + idb };
+}
+
+async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
+  showNotice("", "");
+  try {
+    const reqSource = sourceOverride !== undefined ? sourceOverride : (currentSourceId || null);
+    const reqTarget = targetOverride !== undefined ? targetOverride : (currentTargetId || null);
+    const scan = await api("/api/scan", {
+      source_browser: reqSource,
+      target_browser: reqTarget,
+      zen_profile: selectedZenPath || null
+    });
+
+    currentSourceId = scan.selected_source_id || "";
+    currentTargetId = scan.selected_target_id || "";
+    currentSourceName = scan.selected_source_name || "Chromium";
+    currentTargetName = scan.selected_target_name || "Firefox";
+
+    const srcSel = document.getElementById("sourceBrowser");
+    srcSel.innerHTML = "";
+    (scan.source_browsers || []).forEach(function(sb) {
+      const opt = document.createElement("option");
+      opt.value = sb.id;
+      opt.textContent = sb.name;
+      if (sb.id === currentSourceId) opt.selected = true;
+      srcSel.appendChild(opt);
+    });
+
+    const tgtSel = document.getElementById("targetBrowser");
+    tgtSel.innerHTML = "";
+    (scan.target_browsers || []).forEach(function(tb) {
+      const opt = document.createElement("option");
+      opt.value = tb.id;
+      opt.textContent = tb.name;
+      if (tb.id === currentTargetId) opt.selected = true;
+      tgtSel.appendChild(opt);
+    });
+
+    const sel = document.getElementById("zenProfile");
+    sel.innerHTML = "";
+    (scan.zen_profiles || []).forEach(function(zp) {
+      const opt = document.createElement("option");
+      opt.value = zp.path;
+      opt.textContent = zp.name + " · Schema v" + zp.schema_version;
+      if (zp.path === scan.selected_zen_path) opt.selected = true;
+      sel.appendChild(opt);
+    });
+
+    document.getElementById("autoQuitLabel").textContent = "导入前自动退出 " + currentTargetName;
+    document.getElementById("missingTabLabel").textContent = currentTargetName + " 未收录";
+    document.getElementById("targetColHeader").textContent = currentTargetName + " 状态 / 活跃";
+
+    const dot = document.getElementById("zenStatusDot");
+    const stxt = document.getElementById("zenStatusText");
+    if (scan.zen_running) {
+      dot.className = "status-dot is-warn";
+      stxt.textContent = currentTargetName + " 运行中";
+    } else {
+      dot.className = "status-dot is-ok";
+      stxt.textContent = currentTargetName + " 已关闭";
+    }
+
+    const strip = document.getElementById("profilesStrip");
+    const mbody = document.getElementById("mappingTableBody");
+    strip.innerHTML = "";
+    mbody.innerHTML = "";
+
+    (scan.rows || []).forEach(function(r) {
+      const cidLabel = r.user_context_id === 0 ? "Default #0" : (r.container_name + " #" + r.user_context_id);
+      const lsCnt = r.ls_keys_count || 0;
+      const lbl = document.createElement("label");
+      lbl.className = "prof-chip is-checked";
+      lbl.innerHTML =
+        '<input type="checkbox" class="profCheck" value="' + esc(r.dir_name) + '" checked>' +
+        '<span class="prof-name">' + esc(r.display_name) + '</span>' +
+        '<span class="prof-container mono">' + esc(cidLabel) + '</span>' +
+        '<span class="prof-metrics mono">' + r.total_rows + ' C / ' + lsCnt + ' LS</span>';
+      const cb = lbl.querySelector("input");
+      cb.addEventListener("change", function() {
+        lbl.classList.toggle("is-checked", cb.checked);
+        loadSitesCatalog();
+      });
+      strip.appendChild(lbl);
+
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        '<td class="mono">' + esc(r.display_name) + " (" + esc(r.dir_name) + ")</td>" +
+        "<td>" + esc((r.spaces || []).join(", ") || "—") + "</td>" +
+        '<td class="mono">' + r.total_rows + " (加密 " + r.encrypted_rows + ")</td>" +
+        '<td class="mono">' + (r.ls_origins_count || 0) + " 源 / " + lsCnt + " 键</td>" +
+        '<td class="mono">' + esc(cidLabel) + (r.needs_creation ? " (新建)" : "") + "</td>" +
+        "<td>" + esc(r.match_reason) + "</td>";
+      mbody.appendChild(tr);
+    });
+
+    await loadSitesCatalog();
+  } catch (err) {
+    showNotice("error", err.message);
+  }
+}
+
+async function loadSitesCatalog() {
+  const profs = getCheckedProfiles();
+  if (!profs.length) {
+    allSites = [];
+    renderSitesTable();
+    return;
+  }
+  const res = await api("/api/sites", {
+    source_browser: currentSourceId || null,
+    target_browser: currentTargetId || null,
+    zen_profile: document.getElementById("zenProfile").value,
+    arc_profiles: profs
+  });
+  allSites = res.sites || [];
+  const trackerCnt = allSites.filter(function(s) { return s.is_tracker_domain; }).length;
+  document.getElementById("trackerCountLabel").textContent = String(trackerCnt);
+
+  if (!initializedSelection) {
+    selectedDomains = new Set(allSites.filter(function(s) { return !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
+    initializedSelection = true;
+  } else {
+    const valid = new Set(allSites.map(function(s) { return s.base_domain; }));
+    selectedDomains = new Set(Array.from(selectedDomains).filter(function(d) { return valid.has(d); }));
+  }
+  renderSitesTable();
+}
+
+function renderSitesTable() {
+  const hideTrackers = document.getElementById("hideTrackers").checked;
+  const q = document.getElementById("siteSearch").value.trim().toLowerCase();
+  document.getElementById("searchClearBtn").hidden = !q;
+  const sortMode = document.getElementById("siteSort").value;
+
+  const basePool = allSites.filter(function(s) {
+    if (hideTrackers && s.is_tracker_domain) return false;
+    return usableCountsForSite(s).total > 0;
+  });
+
+  document.getElementById("cnt-all").textContent = String(basePool.length);
+  document.getElementById("cnt-auth").textContent = String(basePool.filter(function(s) { return s.has_auth_signal; }).length);
+  document.getElementById("cnt-ls").textContent = String(basePool.filter(function(s) { return (s.ls_key_count || 0) > 0; }).length);
+  document.getElementById("cnt-missing").textContent = String(basePool.filter(function(s) { return (s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0 && !s.zen_idb_exists; }).length);
+  document.getElementById("cnt-selected").textContent = String(basePool.filter(function(s) { return selectedDomains.has(s.base_domain); }).length);
+
+  const filtered = basePool.filter(function(s) {
+    if (activeTab === "auth" && !s.has_auth_signal) return false;
+    if (activeTab === "ls" && !(s.ls_key_count > 0)) return false;
+    if (activeTab === "missing" && !((s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0 && !s.zen_idb_exists)) return false;
+    if (activeTab === "selected" && !selectedDomains.has(s.base_domain)) return false;
+    if (q) {
+      const hitDom = s.base_domain.toLowerCase().includes(q);
+      const hitHost = (s.hosts || []).some(function(h) { return h.toLowerCase().includes(q); });
+      const hitCk = (s.cookie_names || []).some(function(n) { return n.toLowerCase().includes(q); });
+      const hitLs = (s.ls_auth_keys || []).some(function(k) { return k.toLowerCase().includes(q); }) ||
+                    (s.ls_origins || []).some(function(o) { return o.toLowerCase().includes(q); });
+      if (!hitDom && !hitHost && !hitCk && !hitLs) return false;
+    }
+    return true;
+  });
+
+  filtered.sort(function(a, b) {
+    const ua = usableCountsForSite(a), ub = usableCountsForSite(b);
+    if (sortMode === "recent") return ((b.last_active_ms || 0) - (a.last_active_ms || 0)) || a.base_domain.localeCompare(b.base_domain);
+    if (sortMode === "count") return (ub.cookies - ua.cookies) || (ub.ls - ua.ls) || a.base_domain.localeCompare(b.base_domain);
+    if (sortMode === "ls") return (ub.ls - ua.ls) || (ub.cookies - ua.cookies) || a.base_domain.localeCompare(b.base_domain);
+    if (sortMode === "alpha") return a.base_domain.localeCompare(b.base_domain);
+    if (a.has_auth_signal !== b.has_auth_signal) return a.has_auth_signal ? -1 : 1;
+    if (a.is_tracker_domain !== b.is_tracker_domain) return a.is_tracker_domain ? 1 : -1;
+    return (ub.total - ua.total) || a.base_domain.localeCompare(b.base_domain);
+  });
+
+  visibleList = filtered;
+  lastClickedIdx = -1;
+
+  const tbody = document.getElementById("sitesBody");
+  const master = document.getElementById("masterCheck");
+  if (!filtered.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">当前筛选条件下无匹配站点</td></tr>';
+    master.checked = false;
+    updateSummaryBar();
+    return;
+  }
+
+  master.checked = filtered.every(function(s) { return selectedDomains.has(s.base_domain); });
+  const incSess = document.getElementById("includeSession").checked;
+  const incLS = document.getElementById("includeLocalStorage").checked;
+
+  const htmlParts = [];
+  filtered.forEach(function(s, idx) {
+    const isSel = selectedDomains.has(s.base_domain);
+    const isExp = expandedDomains.has(s.base_domain);
+    const hasCkAuth = (s.auth_cookie_names || []).length > 0;
+    const hasLsAuth = (s.ls_auth_keys || []).length > 0;
+    const hasIdbAuth = (s.idb_auth_keys || []).length > 0;
+
+    let sigHtml = "";
+    if (s.has_auth_signal) {
+      let modeLabel = "Cookie 凭证";
+      if (hasIdbAuth && (hasCkAuth || hasLsAuth)) modeLabel = "复合 + Firebase IDB";
+      else if (hasIdbAuth) modeLabel = "Firebase IDB 凭证";
+      else if (hasCkAuth && hasLsAuth) modeLabel = "Cookie + LS 凭证";
+      else if (hasLsAuth) modeLabel = "LS 令牌";
+      const sampleKeys = [].concat(s.idb_auth_keys || [], s.ls_auth_keys || [], s.auth_cookie_names || []).slice(0, 2).join(", ");
+      sigHtml = '<span class="micro-tag is-auth"><span class="status-dot is-ok"></span>' + modeLabel + '</span>' +
+                (sampleKeys ? '<span class="signal-keys mono">' + esc(sampleKeys) + '</span>' : '');
+    } else if (s.is_tracker_domain) {
+      sigHtml = '<span class="micro-tag is-muted">追踪域</span>';
+    } else {
+      sigHtml = '<span class="micro-tag is-muted">常规站点</span>';
+    }
+
+    let ckCell = '<span class="mono cell-primary">' + (s.persistent_count || 0) + '</span>';
+    if (s.session_count > 0) {
+      ckCell += '<span class="mono cell-sub">' + (incSess ? ("+" + s.session_count + " 会话") : ("(" + s.session_count + " 略)")) + '</span>';
+    }
+    if ((s.waf_cookie_count || 0) > 0 && document.getElementById("stripWafCookies").checked) {
+      ckCell += '<span class="mono cell-sub">(-' + s.waf_cookie_count + ' WAF)</span>';
+    }
+
+    let lsCell = '<span class="mono cell-sub">—</span>';
+    if ((s.ls_key_count || 0) > 0 || hasIdbAuth) {
+      const parts = [];
+      if ((s.ls_key_count || 0) > 0) {
+        parts.push(incLS ? ('<span class="mono cell-primary">' + s.ls_key_count + '</span><span class="cell-sub">键</span>') : ('<span class="mono cell-sub">' + s.ls_key_count + ' 略</span>'));
+      }
+      if (hasIdbAuth) {
+        parts.push(incLS ? '<span class="micro-tag">IDB</span>' : '<span class="cell-sub">IDB 略</span>');
+      }
+      lsCell = parts.join(" ");
+    }
+
+    let zenBadge = "";
+    const zCk = s.zen_existing_count || 0;
+    const zLs = s.zen_ls_key_count || 0;
+    if (zCk === 0 && zLs === 0 && !s.zen_idb_exists) {
+      zenBadge = '<span class="micro-tag">未收录</span>';
+    } else if (s.arc_has_newer) {
+      zenBadge = '<span class="micro-tag"><span class="status-dot is-warn"></span>' + esc(currentSourceName) + ' 较新</span>';
+    } else {
+      zenBadge = '<span class="micro-tag is-muted">' + esc(currentTargetName) + ' 已有 (' + (zCk + zLs) + ')</span>';
+    }
+
+    htmlParts.push(
+      '<tr class="site-row' + (isSel ? ' is-selected' : '') + '" data-idx="' + idx + '">' +
+        '<td class="col-check"><input type="checkbox" class="row-cb" data-idx="' + idx + '"' + (isSel ? ' checked' : '') + '></td>' +
+        '<td class="col-domain"><div class="domain-cell">' +
+          '<button type="button" class="disclose-btn' + (isExp ? ' is-open' : '') + '" data-disclose="' + esc(s.base_domain) + '" title="展开存储明细">' +
+            '<svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></svg>' +
+          '</button>' +
+          '<span class="domain-name mono">' + esc(s.base_domain) + '</span>' +
+          ((s.sso_linked_domains || []).length ? ('<span class="micro-tag is-muted mono" title="SSO 关联主域">SSO: ' + esc(s.sso_linked_domains.join(", ")) + '</span>') : '') +
+        '</div></td>' +
+        '<td class="col-signal">' + sigHtml + '</td>' +
+        '<td class="col-cookies">' + ckCell + '</td>' +
+        '<td class="col-ls">' + lsCell + '</td>' +
+        '<td class="col-zen"><div class="zen-meta">' + zenBadge + '<span class="time-text mono">' + esc(formatRelTime(s.last_active_ms)) + '</span></div></td>' +
+      '</tr>'
+    );
+
+    if (isExp) {
+      const authCkSet = new Set(s.auth_cookie_names || []);
+      const hostsHtml = (s.hosts || []).map(function(h) { return '<span class="key-chip mono">' + esc(h) + '</span>'; }).join("") || '<span class="cell-sub">—</span>';
+      const ckNamesHtml = (s.cookie_names || []).map(function(n) {
+        return '<span class="key-chip mono' + (authCkSet.has(n) ? ' is-auth' : '') + '">' + esc(n) + '</span>';
+      }).join("") || '<span class="cell-sub">无 HTTP Cookie</span>';
+      const lsItemsHtml = [].concat(
+        (s.ls_origins || []).map(function(o) { return '<span class="key-chip mono">' + esc(o) + '</span>'; }),
+        (s.ls_auth_keys || []).map(function(k) { return '<span class="key-chip mono is-auth">' + esc(k) + '</span>'; })
+      ).join("") || '<span class="cell-sub">无 Local Storage 数据</span>';
+      const dbscNote = s.is_dbsc_risk
+        ? '<div class="detail-note">提示: Google 账号在 Chromium 147+ 可能启用硬件绑定会话 (DBSC)；整站覆盖可修复凭证撕裂，若 15-30 分钟后仍被要求验证，在 Zen 内登录一次即可生成持久非硬件绑定会话。</div>'
+        : '';
+
+      htmlParts.push(
+        '<tr class="detail-row"><td colspan="6">' +
+          '<div class="detail-grid">' +
+            '<div class="detail-block"><div class="detail-head"><span>关联子域与主机</span><span class="mono">' + (s.hosts || []).length + '</span></div><div class="chip-list">' + hostsHtml + '</div></div>' +
+            '<div class="detail-block"><div class="detail-head"><span>Cookie 键名</span><span class="mono">' + (s.cookie_names || []).length + '</span></div><div class="chip-list">' + ckNamesHtml + '</div></div>' +
+            '<div class="detail-block"><div class="detail-head"><span>Local Storage 源与凭证键</span><span class="mono">' + (s.ls_key_count || 0) + ' 键</span></div><div class="chip-list">' + lsItemsHtml + '</div>' + dbscNote + '</div>' +
+          '</div>' +
+        '</td></tr>'
+      );
+    }
+  });
+
+  tbody.innerHTML = htmlParts.join("");
+  updateSummaryBar();
+}
+
+function toggleDomainWithSso(bd, nextChecked) {
+  if (nextChecked) selectedDomains.add(bd); else selectedDomains.delete(bd);
+  if (document.getElementById("autoLinkSso").checked) {
+    const entry = allSites.find(function(x) { return x.base_domain === bd; });
+    if (entry && (entry.sso_linked_domains || []).length) {
+      entry.sso_linked_domains.forEach(function(peer) {
+        if (nextChecked) selectedDomains.add(peer); else selectedDomains.delete(peer);
+      });
+    }
+  }
+}
+
+function applyRangeSelection(idx, nextChecked, shiftKey) {
+  if (shiftKey && lastClickedIdx >= 0 && lastClickedIdx < visibleList.length) {
+    const lo = Math.min(lastClickedIdx, idx);
+    const hi = Math.max(lastClickedIdx, idx);
+    for (let i = lo; i <= hi; i++) {
+      toggleDomainWithSso(visibleList[i].base_domain, nextChecked);
+    }
+  } else if (idx >= 0 && idx < visibleList.length) {
+    toggleDomainWithSso(visibleList[idx].base_domain, nextChecked);
+  }
+  lastClickedIdx = idx;
+  renderSitesTable();
+}
+
+function updateSummaryBar() {
+  let siteCnt = 0, ckTotal = 0, lsTotal = 0;
+  const usablePoolCount = allSites.filter(function(s) { return usableCountsForSite(s).total > 0; }).length;
+  allSites.forEach(function(s) {
+    if (!selectedDomains.has(s.base_domain)) return;
+    const u = usableCountsForSite(s);
+    if (u.total <= 0) return;
+    siteCnt++;
+    ckTotal += u.cookies;
+    lsTotal += u.ls;
+  });
+  document.getElementById("selectionSummary").textContent =
+    "已选 " + siteCnt + " / " + usablePoolCount + " 站点 — " + ckTotal + " 条 Cookie · " + lsTotal + " 项 Local Storage";
+  document.getElementById("btnDryRun").disabled = busy || siteCnt === 0;
+  document.getElementById("btnImport").disabled = busy || siteCnt === 0;
+  document.getElementById("btnRollback").disabled = busy;
+}
+
+function setBusy(state, isDry) {
+  busy = state;
+  document.getElementById("spinDry").hidden = !(state && isDry);
+  document.getElementById("spinImp").hidden = !(state && !isDry);
+  updateSummaryBar();
+}
+
+async function executeMigration(dryRun) {
+  if (busy) return;
+  const profs = getCheckedProfiles();
+  if (!profs.length) { showNotice("warn", "请至少勾选一个 Arc 来源配置。"); return; }
+  const chosen = allSites.filter(function(s) {
+    return selectedDomains.has(s.base_domain) && usableCountsForSite(s).total > 0;
+  }).map(function(s) { return s.base_domain; });
+  if (!chosen.length) { showNotice("warn", "请至少勾选一个含有效数据的站点。"); return; }
+
+  setBusy(true, dryRun);
+  showNotice("warn", dryRun
+    ? ("正在预演所选 " + chosen.length + " 个站点的解密与存储映射（如弹出钥匙串授权请点击允许）…")
+    : ("正在创建 SHA-256 快照备份并迁移所选 " + chosen.length + " 个站点的 Cookie 与 Local Storage…"));
+
+  try {
+    const rep = await api("/api/import", {
+      dry_run: dryRun,
+      source_browser: currentSourceId || null,
+      target_browser: currentTargetId || null,
+      zen_profile: document.getElementById("zenProfile").value,
+      arc_profiles: profs,
+      selected_base_domains: chosen,
+      conflict_policy: document.getElementById("conflictPolicy").value,
+      include_session: document.getElementById("includeSession").checked,
+      include_local_storage: document.getElementById("includeLocalStorage").checked,
+      strip_waf_cookies: document.getElementById("stripWafCookies").checked,
+      auto_link_sso: document.getElementById("autoLinkSso").checked,
+      quit_zen: document.getElementById("autoQuitZen").checked,
+      partitioned_mode: document.getElementById("convertPartitioned").checked ? "convert" : "skip"
+    });
+    showNotice("ok", dryRun
+      ? ("模拟预演完成：共校验 " + chosen.length + " 个站点，未改动任何 Zen 本地文件。")
+      : ("迁移完成：所选 " + chosen.length + " 个站点的 Cookie 与 Local Storage 已写入并通过完整性自检。"));
+    renderReportPanel(rep, chosen.length);
+    if (!dryRun) await refreshAll(document.getElementById("zenProfile").value);
+  } catch (err) {
+    showNotice("error", err.message);
+  } finally {
+    setBusy(false, dryRun);
+  }
+}
+
+function resetRollbackButton() {
+  rollbackArmed = false;
+  if (rollbackTimer) { clearTimeout(rollbackTimer); rollbackTimer = null; }
+  const btn = document.getElementById("btnRollback");
+  btn.textContent = "回滚上次备份";
+  btn.classList.remove("btn-danger-armed");
+}
+
+async function handleRollbackClick() {
+  if (busy) return;
+  if (!rollbackArmed) {
+    rollbackArmed = true;
+    const btn = document.getElementById("btnRollback");
+    btn.textContent = "再次点击确认回滚";
+    btn.classList.add("btn-danger-armed");
+    rollbackTimer = setTimeout(resetRollbackButton, 4000);
+    return;
+  }
+  resetRollbackButton();
+  setBusy(true, true);
+  try {
+    const res = await api("/api/rollback", {
+      target_browser: currentTargetId || null,
+      zen_profile: document.getElementById("zenProfile").value,
+      quit_zen: document.getElementById("autoQuitZen").checked
+    });
+    showNotice("ok", "已无损恢复至最近备份: " + res.restored_from);
+    await refreshAll(document.getElementById("zenProfile").value);
+  } catch (err) {
+    showNotice("error", err.message);
+  } finally {
+    setBusy(false, true);
+  }
+}
+
+function renderReportPanel(rep, siteCount) {
+  const panel = document.getElementById("reportPanel");
+  const title = document.getElementById("reportTitle");
+  const body = document.getElementById("reportBody");
+  panel.hidden = false;
+  title.textContent = (rep.dry_run ? "模拟预演报告" : "导入执行报告") + " · " + siteCount + " 个站点";
+  const t = rep.totals || {};
+  body.innerHTML =
+    '<div class="metrics-strip">' +
+      '<div class="metric-box"><div class="metric-label">Cookie 新增 / 覆盖</div><div class="metric-val mono">+' + (t.added || 0) + ' / ~' + (t.updated || 0) + '</div></div>' +
+      '<div class="metric-box"><div class="metric-label">清理冲突旧残余 Cookie</div><div class="metric-val mono">' + (t.purged_stale || 0) + '</div></div>' +
+      '<div class="metric-box"><div class="metric-label">Local Storage 写入源</div><div class="metric-val mono">' + (t.ls_origins_written || 0) + ' 个源</div></div>' +
+      '<div class="metric-box"><div class="metric-label">WAF 脏指纹跳过 / 清理</div><div class="metric-val mono">' + (t.skipped_waf || 0) + ' / ' + (t.purged_waf || 0) + '</div></div>' +
+      '<div class="metric-box"><div class="metric-label">Firebase IDB 鉴权写入</div><div class="metric-val mono">' + (t.idb_origins_written || 0) + ' 源 (' + (t.idb_records_written || 0) + ' 项)</div></div>' +
+      '<div class="metric-box"><div class="metric-label">Zen 库当前有效 Cookie</div><div class="metric-val mono">' + (rep.verified_target_total != null ? rep.verified_target_total : "预演未落盘") + '</div></div>' +
+    '</div>' +
+    (rep.backup_dir ? ('<div class="cell-sub mono" style="margin-left:0;">备份位置: ' + esc(rep.backup_dir) + '</div>') : '');
+  panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+document.getElementById("refreshBtn").addEventListener("click", function() {
+  refreshAll(document.getElementById("zenProfile").value);
+});
+document.getElementById("sourceBrowser").addEventListener("change", function(e) {
+  initializedSelection = false;
+  refreshAll(document.getElementById("zenProfile").value, e.target.value, currentTargetId);
+});
+document.getElementById("targetBrowser").addEventListener("change", function(e) {
+  refreshAll(null, currentSourceId, e.target.value);
+});
+document.getElementById("zenProfile").addEventListener("change", function(e) {
+  refreshAll(e.target.value, currentSourceId, currentTargetId);
+});
+document.getElementById("themeToggleBtn").addEventListener("click", function() {
+  const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+  const next = cur === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  try { localStorage.setItem("arc2zen_theme", next); } catch (e) {}
+});
+document.getElementById("noticeCloseBtn").addEventListener("click", function() { showNotice("", ""); });
+document.getElementById("toggleMappingBtn").addEventListener("click", function() {
+  const dr = document.getElementById("mappingDrawer");
+  dr.hidden = !dr.hidden;
+});
+document.getElementById("closeReportBtn").addEventListener("click", function() {
+  document.getElementById("reportPanel").hidden = true;
+});
+
+["includeLocalStorage", "includeSession", "stripWafCookies", "hideTrackers"].forEach(function(id) {
+  document.getElementById(id).addEventListener("change", renderSitesTable);
+});
+document.getElementById("siteSearch").addEventListener("input", renderSitesTable);
+document.getElementById("searchClearBtn").addEventListener("click", function() {
+  document.getElementById("siteSearch").value = "";
+  renderSitesTable();
+});
+document.getElementById("siteSort").addEventListener("change", renderSitesTable);
+
+document.getElementById("filterTabs").addEventListener("click", function(e) {
+  const btn = e.target.closest(".seg-btn");
+  if (!btn) return;
+  activeTab = btn.dataset.tab;
+  document.querySelectorAll("#filterTabs .seg-btn").forEach(function(b) {
+    b.classList.toggle("is-active", b === btn);
+  });
+  renderSitesTable();
+});
+
+document.querySelectorAll("[data-preset]").forEach(function(btn) {
+  btn.addEventListener("click", function() {
+    const mode = btn.dataset.preset;
+    if (mode === "none") selectedDomains.clear();
+    else if (mode === "auth") selectedDomains = new Set(allSites.filter(function(s) { return s.has_auth_signal && !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
+    else if (mode === "ls") selectedDomains = new Set(allSites.filter(function(s) { return (s.ls_key_count || 0) > 0 && !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
+    else if (mode === "missing") selectedDomains = new Set(allSites.filter(function(s) { return (s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0 && !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
+    renderSitesTable();
+  });
+});
+
+document.getElementById("btnSelectVis").addEventListener("click", function() {
+  visibleList.forEach(function(s) { selectedDomains.add(s.base_domain); });
+  renderSitesTable();
+});
+document.getElementById("btnInvertVis").addEventListener("click", function() {
+  visibleList.forEach(function(s) {
+    if (selectedDomains.has(s.base_domain)) selectedDomains.delete(s.base_domain);
+    else selectedDomains.add(s.base_domain);
+  });
+  renderSitesTable();
+});
+document.getElementById("masterCheck").addEventListener("change", function(e) {
+  visibleList.forEach(function(s) {
+    if (e.target.checked) selectedDomains.add(s.base_domain);
+    else selectedDomains.delete(s.base_domain);
+  });
+  renderSitesTable();
+});
+
+document.getElementById("sitesBody").addEventListener("click", function(e) {
+  const disc = e.target.closest("[data-disclose]");
+  if (disc) {
+    e.stopPropagation();
+    const bd = disc.getAttribute("data-disclose");
+    if (expandedDomains.has(bd)) expandedDomains.delete(bd); else expandedDomains.add(bd);
+    renderSitesTable();
+    return;
+  }
+  const cb = e.target.closest(".row-cb");
+  if (cb) {
+    e.stopPropagation();
+    applyRangeSelection(Number(cb.dataset.idx), cb.checked, e.shiftKey);
+    return;
+  }
+  const row = e.target.closest(".site-row");
+  if (row) {
+    const idx = Number(row.dataset.idx);
+    const bd = visibleList[idx].base_domain;
+    applyRangeSelection(idx, !selectedDomains.has(bd), e.shiftKey);
+  }
+});
+
+document.addEventListener("keydown", function(e) {
+  const tag = (document.activeElement && document.activeElement.tagName) || "";
+  if (e.key === "/" && tag !== "INPUT" && tag !== "SELECT" && tag !== "TEXTAREA") {
+    e.preventDefault();
+    document.getElementById("siteSearch").focus();
+  } else if (e.key === "Escape" && document.activeElement === document.getElementById("siteSearch")) {
+    document.getElementById("siteSearch").value = "";
+    document.getElementById("siteSearch").blur();
+    renderSitesTable();
+  }
+});
+
+document.getElementById("btnDryRun").addEventListener("click", function() { executeMigration(true); });
+document.getElementById("btnImport").addEventListener("click", function() { executeMigration(false); });
+document.getElementById("btnRollback").addEventListener("click", handleRollbackClick);
+
+refreshAll();
+</script>
+</body>
+</html>
+"""
+
+
+def create_gui_http_server(
+    arc_path: Optional[str] = None,
+    zen_path: Optional[str] = None,
+    port: int = 0,
+) -> Tuple[http.server.ThreadingHTTPServer, str]:
+    csrf_token = secrets.token_urlsafe(24)
+    rendered_html = GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps(csrf_token)).replace("__TOOL_VERSION__", TOOL_VERSION)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path != "/":
+                self.send_error(404)
+                return
+            body = rendered_html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            tok_hdr = self.headers.get("X-C2F-Token") or self.headers.get("X-Arc2Zen-Token")
+            if tok_hdr != csrf_token:
+                self._send_json(403, {"error": "Invalid CSRF token"})
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            eff_source = req.get("source_browser") or arc_path
+            eff_target = req.get("target_browser") or zen_path
+            try:
+                if self.path == "/api/scan":
+                    src_spec, arc_root = resolve_source_browser(eff_source)
+                    arc_profs = discover_arc_profiles(arc_root)
+                    tgt_spec, zen_profs = resolve_target_browser_profiles(eff_target)
+                    sel_zen = select_zen_profile(zen_profs, req.get("zen_profile"))
+                    mappings = build_profile_mappings(arc_profs, sel_zen)
+                    m_by_dir = {m.arc_dir_name: m for m in mappings}
+
+                    src_choices = (
+                        [{"id": str(arc_root), "name": f"{src_spec.display_name} ({arc_root.name})", "root": str(arc_root)}]
+                        if arc_path
+                        else [{"id": s.browser_id, "name": s.display_name, "root": str(r)} for s, r in discover_installed_chromium_browsers()]
+                    )
+                    if not src_choices:
+                        src_choices = [{"id": src_spec.browser_id, "name": src_spec.display_name, "root": str(arc_root)}]
+                    sel_src_id = str(arc_root) if arc_path else src_spec.browser_id
+
+                    tgt_choices = (
+                        [{"id": str(sel_zen.path.parent), "name": tgt_spec.display_name}]
+                        if zen_path
+                        else [{"id": s.browser_id, "name": s.display_name} for s, _, _ in discover_installed_gecko_browsers()]
+                    )
+                    if not tgt_choices:
+                        tgt_choices = [{"id": tgt_spec.browser_id, "name": tgt_spec.display_name}]
+                    sel_tgt_id = tgt_choices[0]["id"] if zen_path else tgt_spec.browser_id
+
+                    rows = []
+                    for ap in arc_profs:
+                        m = m_by_dir[ap.dir_name]
+                        rows.append(
+                            {
+                                "dir_name": ap.dir_name,
+                                "display_name": ap.display_name,
+                                "spaces": ap.space_names,
+                                "total_rows": ap.total_rows,
+                                "encrypted_rows": ap.encrypted_rows,
+                                "ls_origins_count": ap.ls_origins_count,
+                                "ls_keys_count": ap.ls_keys_count,
+                                "user_context_id": m.user_context_id,
+                                "container_name": m.container_name,
+                                "match_reason": m.match_reason,
+                                "needs_creation": m.needs_container_creation,
+                            }
+                        )
+                    self._send_json(
+                        200,
+                        {
+                            "version": TOOL_VERSION,
+                            "arc_root": str(arc_root),
+                            "source_browsers": src_choices,
+                            "selected_source_id": sel_src_id,
+                            "selected_source_name": src_spec.display_name,
+                            "target_browsers": tgt_choices,
+                            "selected_target_id": sel_tgt_id,
+                            "selected_target_name": tgt_spec.display_name,
+                            "selected_zen_path": str(sel_zen.path),
+                            "zen_running": is_zen_running(sel_zen.path),
+                            "zen_profiles": [
+                                {"name": zp.name, "path": str(zp.path), "schema_version": zp.schema_version, "running": is_zen_running(zp.path)}
+                                for zp in zen_profs
+                            ],
+                            "rows": rows,
+                        },
+                    )
+                elif self.path == "/api/sites":
+                    _, arc_root = resolve_source_browser(eff_source)
+                    arc_profs = discover_arc_profiles(arc_root)
+                    prof_filter = req.get("arc_profiles")
+                    if prof_filter:
+                        lowered = {str(x).lower() for x in prof_filter}
+                        arc_profs = [p for p in arc_profs if p.dir_name.lower() in lowered or p.display_name.lower() in lowered]
+                    _, zen_profs = resolve_target_browser_profiles(eff_target)
+                    sel_zen = select_zen_profile(zen_profs, req.get("zen_profile"))
+                    catalog = scan_site_catalog(arc_profs, sel_zen)
+                    self._send_json(
+                        200,
+                        {"sites": [dataclasses.asdict(s) for s in catalog]},
+                    )
+                elif self.path == "/api/import":
+                    sel_bds = req.get("selected_base_domains")
+                    inc_ck = req.get("include_cookies")
+                    inc_ls = req.get("include_local_storage")
+                    st_waf = req.get("strip_waf_cookies")
+                    lnk_sso = req.get("auto_link_sso")
+                    rep = run_cookie_migration(
+                        arc_path=eff_source,
+                        zen_path=eff_target,
+                        zen_profile_selector=req.get("zen_profile"),
+                        arc_profile_filters=req.get("arc_profiles") or (),
+                        domain_filters=req.get("domains") or (),
+                        selected_base_domains=sel_bds if sel_bds is not None else None,
+                        conflict_policy=req.get("conflict_policy") or "overwrite",
+                        include_cookies=True if inc_ck is None else bool(inc_ck),
+                        include_session=bool(req.get("include_session")),
+                        include_local_storage=True if inc_ls is None else bool(inc_ls),
+                        strip_waf_cookies=True if st_waf is None else bool(st_waf),
+                        auto_link_sso=True if lnk_sso is None else bool(lnk_sso),
+                        partitioned_mode=req.get("partitioned_mode") or "convert",
+                        dry_run=bool(req.get("dry_run")),
+                        quit_zen=bool(req.get("quit_zen")),
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "dry_run": rep.dry_run,
+                            "zen_schema_version": rep.zen_schema_version,
+                            "expiry_unit": rep.expiry_unit,
+                            "backup_dir": rep.backup_dir,
+                            "verified_target_total": rep.verified_target_total,
+                            "totals": rep.summary_totals(),
+                            "profile_stats": [dataclasses.asdict(s) for s in rep.profile_stats],
+                        },
+                    )
+                elif self.path == "/api/rollback":
+                    _, zen_profs = resolve_target_browser_profiles(eff_target)
+                    sel_zen = select_zen_profile(zen_profs, req.get("zen_profile"))
+                    restored = rollback_zen_backup(sel_zen, quit_zen=bool(req.get("quit_zen")))
+                    self._send_json(200, {"restored_from": str(restored)})
+                else:
+                    self._send_json(404, {"error": "Unknown endpoint"})
+            except MigrationError as exc:
+                self._send_json(400, {"error": str(exc), "code": exc.code})
+            except Exception as exc:
+                self._send_json(500, {"error": f"内部错误: {exc}"})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return server, csrf_token
+
+
+def launch_local_gui(
+    arc_path: Optional[str] = None,
+    zen_path: Optional[str] = None,
+    port: int = 0,
+    open_browser: bool = True,
+) -> int:
+    server, _ = create_gui_http_server(arc_path=arc_path, zen_path=zen_path, port=port)
+    actual_port = server.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/"
+    print(f"已启动本地可视化站点筛选迁移工作台: {url}", flush=True)
+    print("按 Ctrl+C 可随时停止服务。", flush=True)
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已关闭本地迁移工作台。")
+    finally:
+        server.server_close()
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="chromium2firefox_sessions.py",
+        description="Chromium 系 (Chrome/Arc/Brave/Edge/Helium/Dia/Vivaldi) -> Firefox 系 (Firefox/Zen/Floorp/LibreWolf/Waterfox) 跨内核完整登录会话迁移工作台。",
+    )
+    parser.add_argument(
+        "--source", "--arc", dest="arc",
+        help="来源 Chromium 浏览器 ID (arc/chrome/helium/brave/edge/dia/vivaldi/chromium) 或自定义 User Data 目录",
+    )
+    parser.add_argument(
+        "--target", "--zen", dest="zen",
+        help="目标 Firefox/Gecko 浏览器 ID (zen/firefox/floorp/librewolf/waterfox) 或自定义配置目录",
+    )
+    parser.add_argument(
+        "--target-profile", "--zen-profile", dest="zen_profile",
+        help="当目标浏览器存在多个 Profile 时指定名称或目录名",
+    )
+    parser.add_argument("--gui", action="store_true", help="启动本地浏览器可视化站点筛选与迁移工作台 (127.0.0.1)")
+    parser.add_argument("--port", type=int, default=0, help="配合 --gui 指定本地监听端口 (默认随机空闲端口)")
+    parser.add_argument("--no-open", action="store_true", help="配合 --gui 启动时不自动弹出浏览器窗口")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {TOOL_VERSION}")
+
+    sub = parser.add_subparsers(dest="command")
+
+    p_scan = sub.add_parser("scan", help="扫描本地 Arc 与 Zen 配置及容器对齐映射（不触发钥匙串弹窗）")
+    p_scan.add_argument("--json", action="store_true", help="以 JSON 输出扫描结果")
+
+    p_sites = sub.add_parser("sites", help="免钥匙串列出 Arc 内所有有效站点 (Cookie + Local Storage)、登录凭证标记及与 Zen 的对比状态")
+    p_sites.add_argument("--only-auth", action="store_true", help="仅显示疑似含有登录凭证 (Cookie 或 Local Storage) 的站点")
+    p_sites.add_argument("--only-ls", action="store_true", help="仅显示含有 Local Storage 数据的站点")
+    p_sites.add_argument("--missing-in-zen", action="store_true", help="仅显示 Zen 当前尚未收录的站点")
+    p_sites.add_argument("--hide-trackers", action="store_true", help="隐藏纯广告/统计追踪域名")
+    p_sites.add_argument("--search", help="按域名、Cookie 名或 Local Storage 键名关键字过滤")
+    p_sites.add_argument("--limit", type=int, default=60, help="终端表格最多显示行数 (0 表示不限制，默认 60)")
+    p_sites.add_argument("--json", action="store_true", help="以 JSON 输出站点目录（不含任何敏感值）")
+
+    p_imp = sub.add_parser("import", help="解密 Arc Cookie 并连同站点 Local Storage 按条件导入到 Zen 浏览器")
+    p_imp.add_argument("--dry-run", action="store_true", help="仅在内存中预演解密与冲突统计，不写入 Zen")
+    p_imp.add_argument("--yes", "-y", action="store_true", help="跳过交互确认直接执行")
+    p_imp.add_argument("--quit-target", "--quit-zen", dest="quit_zen", action="store_true", help="若目标浏览器正在运行，先自动优雅退出")
+    p_imp.add_argument("--source-profile", "--arc-profile", dest="arc_profile", action="append", default=[], help="仅导入指定的来源 Chromium Profile")
+    p_imp.add_argument("--domain", action="append", default=[], help="仅导入匹配的站点域名及其子域名 (可重复或逗号分隔)")
+    p_imp.add_argument("--exclude-domain", action="append", default=[], help="排除匹配的站点域名及其子域名")
+    p_imp.add_argument("--only-auth-sites", action="store_true", help="仅导入包含登录凭证特征 (Cookie 或 Local Storage) 的站点")
+    p_imp.add_argument("--skip-trackers", action="store_true", help="自动跳过纯广告/统计追踪域名")
+    p_imp.add_argument(
+        "--conflict",
+        choices=("overwrite", "newer", "skip"),
+        default="overwrite",
+        help="写入冲突策略: overwrite=整站原子覆盖并清理旧残余(默认，防登录态撕裂), newer=整站活跃时间较新时替换, skip=仅补缺失",
+    )
+    p_imp.add_argument("--container-map", help="手动指定 Arc Profile 到 Zen userContextId 的映射")
+    p_imp.add_argument("--single-container", type=int, help="将所有选中的 Arc Profile 统一导入同一个 Zen userContextId")
+    p_imp.add_argument("--no-auto-containers", action="store_true", help="禁止为额外的 Arc Profile 自动创建新的 Zen 容器")
+    p_imp.add_argument("--include-session", action="store_true", help="同时迁移无固定过期时间的会话级 Cookie")
+    p_imp.add_argument("--no-cookies", action="store_true", help="跳过 Cookie 解密与迁移（仅迁移 Local Storage & Firebase IDB 并清理 Zen WAF 脏指纹）")
+    p_imp.add_argument("--no-local-storage", action="store_true", help="跳过 Local Storage 与 Firebase IndexedDB 迁移（仅迁移 HTTP Cookie）")
+    p_imp.add_argument("--keep-waf-cookies", action="store_true", help="保留 cf_clearance / __cf_bm 等绑定浏览器指纹的瞬态 WAF Cookie（默认自动剥离防 403）")
+    p_imp.add_argument("--no-sso-link", action="store_true", help="按 --domain 过滤时禁止自动联动 SSO 关联认证主域（如 chatgpt.com <-> openai.com）")
+    p_imp.add_argument("--session-ttl-hours", type=float, default=24.0, help="会话 Cookie 的缓冲有效期小时数")
+    p_imp.add_argument("--partitioned", choices=("convert", "skip"), default="convert", help="CHIPS 分区 Cookie 处理方式")
+    p_imp.add_argument("--json", action="store_true", help="以 JSON 输出导入统计报告（不含任何敏感值）")
+
+    p_rb = sub.add_parser("rollback", help="一键回滚 Zen 的 cookies.sqlite、Local Storage 与 containers.json 到导入前备份")
+    p_rb.add_argument("--backup-dir", help="指定具体备份目录（默认恢复最新一次备份）")
+    p_rb.add_argument("--list", action="store_true", help="仅列出所有历史备份")
+    p_rb.add_argument("--quit-target", "--quit-zen", dest="quit_zen", action="store_true", help="回滚前自动优雅退出运行中的目标浏览器")
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.gui:
+        return launch_local_gui(
+            arc_path=args.arc,
+            zen_path=args.zen,
+            port=args.port,
+            open_browser=not args.no_open,
+        )
+
+    try:
+        if args.command is None:
+            arc_root = resolve_arc_root(args.arc)
+            arc_profs = discover_arc_profiles(arc_root)
+            zen_profs = discover_zen_profiles(args.zen)
+            sel_zen = select_zen_profile(zen_profs, args.zen_profile)
+            mappings = build_profile_mappings(arc_profs, sel_zen)
+            print_scan_overview(arc_root, arc_profs, zen_profs, sel_zen, mappings)
+
+            if not sys.stdin.isatty():
+                print("提示: 可使用 `--gui` 打开可视化工作台，或使用 `sites`、`scan`、`import`、`rollback` 子命令。")
+                return 0
+
+            mode = input("请选择操作: [1] 启动可视化工作台 (--gui, 推荐)  [2] 终端全量预演并导入  [q] 退出 (默认 1): ").strip().lower()
+            if mode in ("", "1", "g", "gui"):
+                return launch_local_gui(arc_path=args.arc, zen_path=args.zen)
+            if mode == "q":
+                return 0
+
+            dry_rep = run_cookie_migration(arc_path=args.arc, zen_path=args.zen, zen_profile_selector=args.zen_profile, dry_run=True)
+            print_import_report(dry_rep)
+            go = input("确认立即备份 Zen 并正式导入以上 Cookie 与 Local Storage 吗? [y/N]: ").strip().lower()
+            if go not in ("y", "yes"):
+                print("已取消写入。")
+                return 0
+            rep = run_cookie_migration(arc_path=args.arc, zen_path=args.zen, zen_profile_selector=args.zen_profile, dry_run=False, quit_zen=True)
+            print_import_report(rep)
+            return 0
+
+        if args.command == "scan":
+            arc_root = resolve_arc_root(args.arc)
+            arc_profs = discover_arc_profiles(arc_root)
+            zen_profs = discover_zen_profiles(args.zen)
+            sel_zen = select_zen_profile(zen_profs, args.zen_profile)
+            mappings = build_profile_mappings(arc_profs, sel_zen)
+            if args.json:
+                payload = {
+                    "arc_root": str(arc_root),
+                    "arc_profiles": [
+                        {
+                            "dir_name": p.dir_name,
+                            "display_name": p.display_name,
+                            "account_email": p.account_email,
+                            "spaces": p.space_names,
+                            "total_rows": p.total_rows,
+                            "encrypted_rows": p.encrypted_rows,
+                            "ls_origins_count": p.ls_origins_count,
+                            "ls_keys_count": p.ls_keys_count,
+                        }
+                        for p in arc_profs
+                    ],
+                    "selected_zen_profile": str(sel_zen.path),
+                    "zen_schema_version": sel_zen.schema_version,
+                    "zen_running": is_zen_running(sel_zen.path),
+                    "mappings": [dataclasses.asdict(m) for m in mappings],
+                }
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+            else:
+                print_scan_overview(arc_root, arc_profs, zen_profs, sel_zen, mappings)
+            return 0
+
+        if args.command == "sites":
+            arc_root = resolve_arc_root(args.arc)
+            arc_profs = discover_arc_profiles(arc_root)
+            zen_profs = discover_zen_profiles(args.zen)
+            sel_zen = select_zen_profile(zen_profs, args.zen_profile)
+            catalog = scan_site_catalog(arc_profs, sel_zen)
+            if args.only_auth:
+                catalog = [s for s in catalog if s.has_auth_signal]
+            if args.only_ls:
+                catalog = [s for s in catalog if s.ls_key_count > 0]
+            if args.missing_in_zen:
+                catalog = [s for s in catalog if s.zen_existing_count == 0 and s.zen_ls_key_count == 0]
+            if args.hide_trackers:
+                catalog = [s for s in catalog if not s.is_tracker_domain]
+            if args.search:
+                kw = args.search.strip().lower()
+                catalog = [
+                    s for s in catalog
+                    if kw in s.base_domain.lower()
+                    or any(kw in h.lower() for h in s.hosts)
+                    or any(kw in n.lower() for n in s.cookie_names)
+                    or any(kw in k.lower() for k in s.ls_auth_keys)
+                ]
+            if args.json:
+                print(json.dumps([dataclasses.asdict(s) for s in catalog], indent=2, ensure_ascii=False))
+            else:
+                print_sites_table(catalog, limit=args.limit)
+            return 0
+
+        if args.command == "import":
+            cmap = parse_container_map_arg(args.container_map)
+            domains: List[str] = []
+            for d_item in args.domain:
+                domains.extend([x.strip() for x in d_item.split(",") if x.strip()])
+            excl_domains: List[str] = []
+            for e_item in args.exclude_domain:
+                excl_domains.extend([x.strip() for x in e_item.split(",") if x.strip()])
+
+            if not args.dry_run and not args.yes and sys.stdin.isatty():
+                arc_root = resolve_arc_root(args.arc)
+                arc_profs = discover_arc_profiles(arc_root)
+                zen_profs = discover_zen_profiles(args.zen)
+                sel_zen = select_zen_profile(zen_profs, args.zen_profile)
+                mappings = build_profile_mappings(
+                    arc_profs, sel_zen, explicit_map=cmap, single_container=args.single_container, auto_create_containers=not args.no_auto_containers
+                )
+                print_scan_overview(arc_root, arc_profs, zen_profs, sel_zen, mappings)
+                confirm = input("确认备份 Zen 并执行导入吗? [y/N]: ").strip().lower()
+                if confirm not in ("y", "yes"):
+                    print("已取消。")
+                    return 0
+
+            rep = run_cookie_migration(
+                arc_path=args.arc,
+                zen_path=args.zen,
+                zen_profile_selector=args.zen_profile,
+                arc_profile_filters=args.arc_profile,
+                domain_filters=domains,
+                exclude_domain_filters=excl_domains,
+                only_auth_sites=args.only_auth_sites,
+                skip_tracker_domains=args.skip_trackers,
+                container_map=cmap,
+                single_container=args.single_container,
+                auto_create_containers=not args.no_auto_containers,
+                conflict_policy=args.conflict,
+                include_cookies=not args.no_cookies,
+                include_session=args.include_session,
+                include_local_storage=not args.no_local_storage,
+                strip_waf_cookies=not args.keep_waf_cookies,
+                auto_link_sso=not args.no_sso_link,
+                session_ttl_hours=args.session_ttl_hours,
+                partitioned_mode=args.partitioned,
+                dry_run=args.dry_run,
+                quit_zen=args.quit_zen,
+            )
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "dry_run": rep.dry_run,
+                            "arc_root": rep.arc_root,
+                            "zen_profile": rep.zen_profile,
+                            "zen_schema_version": rep.zen_schema_version,
+                            "expiry_unit": rep.expiry_unit,
+                            "backup_dir": rep.backup_dir,
+                            "verified_target_total": rep.verified_target_total,
+                            "totals": rep.summary_totals(),
+                            "profile_stats": [dataclasses.asdict(s) for s in rep.profile_stats],
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print_import_report(rep)
+            return 0
+
+        if args.command == "rollback":
+            zen_profs = discover_zen_profiles(args.zen)
+            sel_zen = select_zen_profile(zen_profs, args.zen_profile)
+            if args.list:
+                bks = list_zen_backups(sel_zen)
+                if not bks:
+                    print(f"当前 Zen Profile ({sel_zen.path}) 暂无备份记录。")
+                else:
+                    print(f"可用备份列表 ({sel_zen.path}):")
+                    for b in bks:
+                        print(f"  - {b}")
+                return 0
+            target_bk = Path(args.backup_dir).expanduser().resolve() if args.backup_dir else None
+            restored = rollback_zen_backup(sel_zen, backup_dir=target_bk, quit_zen=args.quit_zen)
+            print(f"已成功从备份恢复 Zen 存储与容器配置: {restored}")
+            return 0
+
+        parser.print_help()
+        return 1
+
+    except MigrationError as exc:
+        print(f"\n[错误/{exc.code}] {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\n操作已中断。", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

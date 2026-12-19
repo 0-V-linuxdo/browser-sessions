@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency unit & integration test suite for arc2zen_cookies.py v1.4.0 (WAF Strip + Firebase IDB + Telegram Dual-Client Backfill + SSO Cohorts + LevelDB->LSNG)."""
+"""Zero-dependency unit & integration test suite for chromium2firefox_sessions.py v2.0.0 (Multi-Browser Chromium->Gecko + WAF Strip + Firebase IDB + Telegram Dual-Client + SSO + Viewport CSS)."""
 
 from __future__ import annotations
 
@@ -21,11 +21,12 @@ import urllib.request
 from pathlib import Path
 
 
-SCRIPT_PATH = Path(__file__).resolve().parent / "arc2zen_cookies.py"
-spec = importlib.util.spec_from_file_location("arc2zen_cookies", SCRIPT_PATH)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+SCRIPT_PATH = Path(__file__).resolve().parent / "chromium2firefox_sessions.py"
+spec = importlib.util.spec_from_file_location("chromium2firefox_sessions", SCRIPT_PATH)
 assert spec and spec.loader
 mod = importlib.util.module_from_spec(spec)
-sys.modules["arc2zen_cookies"] = mod
+sys.modules["chromium2firefox_sessions"] = mod
 spec.loader.exec_module(mod)
 
 
@@ -655,6 +656,79 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         mod.rollback_zen_backup(zen_profs[0])
         self.assertTrue((stale_tg_idb / "12345tt-data.sqlite").is_file())
         self.assertFalse(fb_sq.exists())
+
+
+
+    def test_05_v200_multi_browser_chrome_to_firefox_viewport_css_and_shim(self) -> None:
+        import re
+        import arc2zen_cookies as shim_mod
+
+        self.assertEqual(mod.TOOL_VERSION, "2.0.0")
+        self.assertEqual(shim_mod.TOOL_VERSION, "2.0.0")
+        self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
+        self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
+
+        chrome_ud = self.root / "Google" / "Chrome" / "User Data"
+        ff_root = self.root / "Mozilla" / "Firefox"
+        ff_prof = ff_root / "Profiles" / "f999.default-release"
+        ff_prof.mkdir(parents=True)
+        (ff_root / "profiles.ini").write_text(
+            "[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/f999.default-release\nDefault=1\n",
+            encoding="utf-8",
+        )
+
+        now = time.time()
+        c_ts = self._chromium_ts(now - 60)
+        fut = self._chromium_ts(now + 86400 * 15)
+        self._create_arc_db(
+            chrome_ud / "Default" / "Network" / "Cookies",
+            [
+                (c_ts, ".github.com", "", "user_session", "", encrypt_chromium_v10(self.passphrase, ".github.com", "chrome_to_ff_ok"), "/", fut, 1, 1, c_ts, 1, 1, 2, c_ts),
+                (c_ts + 1, ".github.com", "", "cf_clearance", "", encrypt_chromium_v10(self.passphrase, ".github.com", "waf_skip"), "/", fut, 1, 1, c_ts, 1, 1, 2, c_ts),
+            ],
+        )
+
+        src_spec, resolved_src = mod.resolve_source_browser(chrome_ud)
+        tgt_spec, ff_profs = mod.resolve_target_browser_profiles(ff_root)
+        self.assertEqual(src_spec.browser_id, "chrome")
+        self.assertEqual(tgt_spec.browser_id, "firefox")
+        self.assertEqual(len(ff_profs), 1)
+
+        rep = shim_mod.run_cookie_migration(
+            arc_path=str(resolved_src),
+            zen_path=str(ff_root),
+            explicit_passphrase=self.passphrase,
+        )
+        self.assertEqual(rep.summary_totals()["added"], 1)
+        self.assertEqual(rep.summary_totals()["skipped_waf"], 1)
+
+        # Verify GUI zero-bottom-whitespace viewport CSS & multi-browser API
+        server, csrf = mod.create_gui_http_server(arc_path=str(resolved_src), zen_path=str(ff_root), port=0)
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            with urllib.request.urlopen(url + "/", timeout=5) as r:
+                html = r.read().decode("utf-8")
+            self.assertEqual(re.findall(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", html), [])
+            self.assertNotIn("max-height: 520px", html)
+            self.assertIn("max-height: none", html)
+            self.assertIn("chromium2firefox-sessions", html)
+            self.assertIn("v2.0.0", html)
+
+            req = urllib.request.Request(
+                url + "/api/scan",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "X-C2F-Token": csrf},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as sr:
+                scan = json.loads(sr.read().decode("utf-8"))
+            self.assertEqual(scan["selected_source_name"], "Google Chrome")
+            self.assertEqual(scan["selected_target_name"], "Mozilla Firefox")
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
