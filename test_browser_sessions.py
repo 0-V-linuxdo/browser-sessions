@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency unit & integration test suite for chromium2firefox_sessions.py v2.0.0 (Multi-Browser Chromium->Gecko + WAF Strip + Firebase IDB + Telegram Dual-Client + SSO + Viewport CSS)."""
+"""Zero-dependency unit & integration test suite for browser_sessions.py v0.1.0 (Multi-Browser Chromium->Gecko + WAF Strip + Firebase IDB + Telegram Dual-Client + SSO + Viewport CSS)."""
 
 from __future__ import annotations
 
@@ -22,11 +22,11 @@ from pathlib import Path
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-SCRIPT_PATH = Path(__file__).resolve().parent / "chromium2firefox_sessions.py"
-spec = importlib.util.spec_from_file_location("chromium2firefox_sessions", SCRIPT_PATH)
+SCRIPT_PATH = Path(__file__).resolve().parent / "browser_sessions.py"
+spec = importlib.util.spec_from_file_location("browser_sessions", SCRIPT_PATH)
 assert spec and spec.loader
 mod = importlib.util.module_from_spec(spec)
-sys.modules["chromium2firefox_sessions"] = mod
+sys.modules["browser_sessions"] = mod
 spec.loader.exec_module(mod)
 
 
@@ -663,8 +663,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "2.0.0")
-        self.assertEqual(shim_mod.TOOL_VERSION, "2.0.0")
+        self.assertEqual(mod.TOOL_VERSION, "0.1.0")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.1.0")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -713,8 +713,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertEqual(re.findall(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", html), [])
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
-            self.assertIn("chromium2firefox-sessions", html)
-            self.assertIn("v2.0.0", html)
+            self.assertIn("browser-sessions", html)
+            self.assertIn("v0.1.0", html)
 
             req = urllib.request.Request(
                 url + "/api/scan",
@@ -729,6 +729,130 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+
+    def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
+        import chromium2firefox_sessions as c2f_shim
+
+        self.assertEqual(mod.TOOL_VERSION, "0.1.0")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.1.0")
+        self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
+        self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
+        self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
+
+        now_us = int(time.time() * 1_000_000)
+        exp_us = now_us + 86400 * 30 * 1_000_000
+
+        # 1. Seed Helium (Chromium) with Network/Cookies + Local Storage (with lone surrogate) + Firebase IDB
+        helium_root = self.root / "net.imput.helium"
+        helium_def = helium_root / "Default"
+        (helium_def / "Network").mkdir(parents=True)
+        helium_pw = "helium-storage-key-secret"
+        with mod.EphemeralArcKeyVault(helium_root, explicit_passphrase=helium_pw) as hv:
+            enc_gh = mod.encrypt_chromium_cookie_value(hv, ".github.com", "helium_gh_sess", db_version=24)
+            enc_empty = mod.encrypt_chromium_cookie_value(hv, ".github.com", "", db_version=24)
+            enc_waf = mod.encrypt_chromium_cookie_value(hv, ".github.com", "waf_drop", db_version=24)
+            self.assertEqual(len(enc_empty), 51)
+
+        hconn = sqlite3.connect(str(helium_def / "Network" / "Cookies"))
+        mod._ensure_chromium_cookies_initialized(hconn)
+        c_chr = now_us + mod.CHROMIUM_EPOCH_OFFSET_US - 10_000_000
+        e_chr = exp_us + mod.CHROMIUM_EPOCH_OFFSET_US
+        hconn.execute("INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,?,?,?,1,1,1,1,2,443,?,2,0)", (c_chr, ".github.com", "", "user_session", "", enc_gh, "/", e_chr, 1, 1, c_chr, c_chr))
+        hconn.execute("INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,?,?,?,1,1,1,1,2,443,?,2,0)", (c_chr + 1, ".github.com", "", "empty_flag", "", enc_empty, "/", e_chr, 1, 0, c_chr, c_chr))
+        hconn.execute("INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,?,?,?,1,1,1,1,2,443,?,2,0)", (c_chr + 2, ".github.com", "", "cf_clearance", "", enc_waf, "/", e_chr, 1, 1, c_chr, c_chr))
+        hconn.commit()
+        hconn.close()
+
+        h_prof = mod.discover_arc_profiles(helium_root)[0]
+        lone_str = "discord_tok_\ud83d_lone"
+        st_seed = mod.ProfileImportStats("Default", "Default", 0, "Default")
+        mod.apply_local_storage_to_chromium(
+            h_prof,
+            [([("https://discord.com", {"token": '"live_dc_tok"', "surr": lone_str}, now_us)], st_seed)],
+            now_us=now_us,
+        )
+        fb_obj = {
+            "fbase_key": "firebase:authUser:AIzaSyHelium:[DEFAULT]",
+            "value": {"uid": "u_helium_1", "displayName": "Alice", "stsTokenManager": {"refreshToken": "rt_hel_777"}},
+        }
+        mod.apply_firebase_idb_to_chromium(
+            h_prof,
+            [([("https://www.ampere.sh", {fb_obj["fbase_key"]: fb_obj}, now_us, None)], st_seed)],
+            now_us=now_us,
+        )
+
+        # 2. Chromium -> Chromium: Helium -> ego lite (Default/Cookies direct layout + distinct Keychain password)
+        ego_root = self.root / "Citro Labs" / "ego lite"
+        ego_def = ego_root / "Default"
+        ego_def.mkdir(parents=True)
+        (ego_def / "Preferences").write_text('{"profile":{"name":"Person 1"}}', encoding="utf-8")
+        econn = sqlite3.connect(str(ego_def / "Cookies"))
+        mod._ensure_chromium_cookies_initialized(econn)
+        econn.commit()
+        econn.close()
+        ego_pw = "ego-safe-storage-secret"
+
+        with self.assertRaises(mod.MigrationError) as same_err:
+            mod.run_universal_session_migration(source_selector=str(helium_root), target_selector=str(helium_root), explicit_passphrase=helium_pw)
+        self.assertEqual(same_err.exception.code, "same_profile")
+
+        rep_c2c = mod.run_universal_session_migration(
+            source_selector=str(helium_root),
+            target_selector=str(ego_root),
+            explicit_passphrase=helium_pw,
+            target_explicit_passphrase=ego_pw,
+        )
+        self.assertEqual(rep_c2c.summary_totals()["added"], 2)
+        self.assertEqual(rep_c2c.summary_totals()["skipped_waf"], 1)
+        self.assertEqual(rep_c2c.summary_totals()["ls_origins_written"], 1)
+        self.assertEqual(rep_c2c.summary_totals()["idb_origins_written"], 1)
+
+        ego_prof = mod.discover_arc_profiles(ego_root)[0]
+        self.assertEqual(ego_prof.cookies_db_path, ego_def / "Cookies")
+        with mod.EphemeralArcKeyVault(ego_root, explicit_passphrase=ego_pw) as ev:
+            cks_ego, _ = mod.read_and_convert_arc_profile_cookies(
+                ego_prof, mod.ProfileMapping("Default", "Person 1", [], 0, "Default", "check"), ev, now_us=now_us
+            )
+        self.assertEqual({c.name: c.value for c in cks_ego}, {"user_session": "helium_gh_sess", "empty_flag": ""})
+        ego_ls, _ = mod.read_arc_profile_local_storage(ego_def, use_cache=False)
+        self.assertEqual(ego_ls["https://discord.com"]["surr"], lone_str)
+
+        # 3. Chromium (ego lite) -> Gecko (Firefox) -> Gecko (Zen) -> Chromium (Brave)
+        ff_root = self.root / "FirefoxTmp"
+        (ff_root / "Profiles" / "ff1.default-release").mkdir(parents=True)
+        (ff_root / "profiles.ini").write_text("[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/ff1.default-release\nDefault=1\n", encoding="utf-8")
+        rep_c2g = mod.run_universal_session_migration(source_selector=str(ego_root), target_selector=str(ff_root), explicit_passphrase=ego_pw)
+        self.assertEqual(rep_c2g.summary_totals()["added"], 2)
+
+        zen2_root = self.root / "ZenTmp"
+        (zen2_root / "Profiles" / "z1.Default").mkdir(parents=True)
+        (zen2_root / "profiles.ini").write_text("[Profile0]\nName=Default\nIsRelative=1\nPath=Profiles/z1.Default\nDefault=1\n", encoding="utf-8")
+        rep_g2g = mod.run_universal_session_migration(source_selector=str(ff_root), target_selector=str(zen2_root))
+        self.assertEqual(rep_g2g.summary_totals()["added"], 2)
+        self.assertEqual(rep_g2g.summary_totals()["ls_origins_written"], 1)
+        self.assertEqual(rep_g2g.summary_totals()["idb_origins_written"], 1)
+
+        brave_root = self.root / "BraveSoftware" / "Brave-Browser"
+        (brave_root / "Default").mkdir(parents=True)
+        (brave_root / "Default" / "Preferences").write_text('{"profile":{"name":"Brave Main"}}', encoding="utf-8")
+        rep_g2c = mod.run_universal_session_migration(source_selector=str(zen2_root), target_selector=str(brave_root), target_explicit_passphrase="brave-pw")
+        self.assertEqual(rep_g2c.summary_totals()["added"], 2)
+        self.assertEqual(rep_g2c.summary_totals()["idb_origins_written"], 1)
+
+        # 4. Portable bundle export/import + Chromium SHA-256 rollback
+        b_dict = mod.export_sessions_to_bundle_dict(source_selector=str(zen2_root))
+        b_file = self.root / "portable.psb"
+        mod.write_session_bundle_file(b_file, b_dict, passphrase="bundle-pass")
+        self.assertTrue(b_file.read_bytes().startswith(b"PSBE1\x00"))
+        loaded_b = mod.deserialize_session_bundle_bytes(b_file.read_bytes(), passphrase="bundle-pass")
+        self.assertEqual(loaded_b["profiles"][0]["local_storage"]["https://discord.com"]["surr"], lone_str)
+
+        mod.rollback_any_target(str(ego_root))
+        ec2 = sqlite3.connect(str(ego_def / "Cookies"))
+        self.assertEqual(ec2.execute("SELECT COUNT(*) FROM cookies").fetchone()[0], 0)
+        ec2.close()
 
 
 if __name__ == "__main__":

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Backwards-compatible entry & module alias for chromium2firefox_sessions (formerly arc2zen_cookies)."""
+"""Backwards-compatible alias module for browser_sessions."""
 from __future__ import annotations
 
 import sys
-import chromium2firefox_sessions as _impl
-from chromium2firefox_sessions import *  # noqa: F401,F403
+import browser_sessions as _impl
+from browser_sessions import *  # noqa: F401,F403
 
 for _name in dir(_impl):
     if _name.startswith("_") and not _name.startswith("__"):
