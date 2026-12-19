@@ -1,4 +1,4 @@
-# browser-sessions — 跨浏览器全向登录会话互导与便携导入/导出工作台 (v0.1.0)
+# browser-sessions — 跨浏览器全向登录会话互导与便携导入/导出工作台 (v0.1.1)
 
 > 原 `arc2zen-cookies` / `chromium2firefox-sessions` 统一升级为 **`browser-sessions`**（采用 `0.x.x` 版本规范，保留 `chromium2firefox_sessions.py` 与 `arc2zen_cookies.py` 兼容入口）。
 
@@ -15,7 +15,7 @@
 - **便携会话包（Portable Session Bundle）**：
   支持将勾选站点的三层会话导出为无损代理安全 `.json` 或 `PBKDF2-HMAC-SHA256`（210,000 轮 Encrypt-then-MAC）加密 `.psb` 会话文件，并随时导回任意 Chromium 或 Firefox 浏览器。
 
-## 核心能力 (v0.1.0)
+## 核心能力 (v0.1.1)
 
 1. **三层登录态全向无损转换：HTTP Cookies + DOM `Local Storage` + Firebase `IndexedDB`**
    - **HTTP Cookies（跨钥匙串重编码 + Schema 24 / Gecko Schema 16 双向对齐）**：在 `Helium → ego lite` 等同内核不同浏览器互导时，自动使用来源钥匙串读取并使用目标浏览器专属钥匙串（含 Chromium `meta.version >= 24` 的 32 字节 `SHA-256(host_key)` 域绑定前缀与空值 51 字节密文不变量）重编码写入；跨内核互导自动往返转换 CHIPS 分区（`top_frame_site_key` ↔ `^partitionKey`）与毫秒级过期时间。

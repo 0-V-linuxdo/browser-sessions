@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-browser_sessions.py — Universal Chromium & Firefox/Gecko Session Migrator & Archive Tool (v0.1.0)
+browser_sessions.py — Universal Chromium & Firefox/Gecko Session Migrator & Archive Tool (v0.1.1)
 Supports Google Chrome, Arc, Brave, Microsoft Edge, Helium, Dia, Vivaldi & Chromium
   -> Mozilla Firefox, Zen Browser, Floorp, LibreWolf & Waterfox.
 Modeled after Ardia Browser's open-source Rust migration pipeline (ardia-browser/ardia).
@@ -78,7 +78,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.1.0"
+TOOL_VERSION = "0.1.1"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -8272,48 +8272,51 @@ GUI_TEMPLATE = """<!doctype html>
   color-scheme: dark;
 }
 *, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body {
-  margin: 0; padding: 0; min-height: 100vh;
+  margin: 0; padding: 0; min-height: 100vh; width: 100%; overflow-x: hidden;
   background: var(--bg); color: var(--ink);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
   font-size: 12.5px; line-height: 1.45; -webkit-font-smoothing: antialiased;
 }
 .mono { font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
-.app-shell { min-height: 100vh; display: flex; flex-direction: column; }
+.app-shell { min-height: 100vh; width: 100%; display: flex; flex-direction: column; overflow-x: hidden; }
 
-.topbar { position: sticky; top: 0; z-index: 40; background: var(--surface); border-bottom: 1px solid var(--border); }
+.topbar { position: sticky; top: 0; z-index: 40; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
 .topbar-inner {
-  max-width: 1320px; margin: 0 auto; padding: 8px 18px;
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  max-width: 1360px; margin: 0 auto; padding: 7px 18px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: nowrap;
 }
-.brand-group { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.brand-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink); }
+.brand-group { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; overflow: hidden; }
+.brand-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink); flex-shrink: 0; }
 .version-tag {
   display: inline-flex; align-items: center; height: 18px; padding: 0 5px;
   font-size: 11px; color: var(--ink-secondary); background: var(--surface-subtle);
-  border: 1px solid var(--border); border-radius: 4px;
+  border: 1px solid var(--border); border-radius: 4px; flex-shrink: 0;
 }
 .v-sep { width: 1px; height: 14px; background: var(--border); flex-shrink: 0; }
-.brand-caption { color: var(--ink-secondary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.topbar-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.field-inline { display: inline-flex; align-items: center; gap: 6px; }
-.field-label { color: var(--ink-muted); font-size: 11.5px; white-space: nowrap; }
+.brand-caption { color: var(--ink-secondary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.topbar-controls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.field-inline { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.field-label { color: var(--ink-muted); font-size: 11.5px; white-space: nowrap; flex-shrink: 0; }
 
 select, input[type="text"] {
   height: 28px; padding: 0 8px; font-family: inherit; font-size: 12px;
   color: var(--ink); background: var(--surface); border: 1px solid var(--border);
   border-radius: 4px; outline: none; transition: border-color 0.12s ease;
 }
-select { padding-right: 22px; cursor: pointer; }
+select { padding-right: 22px; cursor: pointer; text-overflow: ellipsis; }
 select:hover, input[type="text"]:hover { border-color: var(--border-strong); }
 select:focus, input[type="text"]:focus { border-color: var(--ink); }
-#zenProfile { min-width: 190px; max-width: 300px; font-size: 11.5px; }
+#sourceBrowser, #targetBrowser { min-width: 124px; max-width: 180px; font-weight: 500; }
+#zenProfile { min-width: 155px; max-width: 235px; font-size: 11.5px; }
 
 .status-badge {
   display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px;
   background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 4px;
-  font-size: 11.5px; color: var(--ink-secondary); white-space: nowrap;
+  font-size: 11.5px; color: var(--ink-secondary); white-space: nowrap; max-width: 185px; overflow: hidden;
 }
+#zenStatusText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-muted); flex-shrink: 0; display: inline-block; }
 .status-dot.is-ok { background: var(--dot-ok); }
 .status-dot.is-warn { background: var(--dot-warn); }
@@ -8346,60 +8349,77 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 [data-theme="light"] .icon-moon { display: inline-block; }
 
 .workspace {
-  flex: 1; width: 100%; max-width: 1320px; margin: 0 auto;
-  padding: 12px 18px 20px; display: flex; flex-direction: column; gap: 10px;
+  flex: 1; width: 100%; max-width: 1360px; margin: 0 auto;
+  padding: 10px 18px 14px; display: flex; flex-direction: column; gap: 8px; min-width: 0;
 }
 
 .notice-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 7px 12px; border-radius: 6px; border: 1px solid var(--border);
-  background: var(--surface); font-size: 12px;
+  background: var(--surface); font-size: 12px; flex-shrink: 0;
 }
 .notice-bar[hidden] { display: none; }
 .notice-bar.is-error { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger-ink); }
 .notice-bar.is-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-ink); }
 .notice-bar.is-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-ink); }
-.notice-content { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.notice-content { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+#noticeText { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+#noticeCloseBtn { flex-shrink: 0; }
 
-.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; min-width: 0; flex-shrink: 0; }
 .workbench-row {
-  padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 6px 12px; display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; min-width: 0;
 }
 .workbench-row + .workbench-row { border-top: 1px solid var(--border); }
-.strip-lead { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; flex-wrap: wrap; }
-.strip-title { color: var(--ink-muted); font-size: 11.5px; font-weight: 500; white-space: nowrap; min-width: 58px; }
-.profiles-list { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1; }
+.browser-route-cluster {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
+}
+.route-endpoint {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+}
+.swap-route-btn {
+  height: 28px; padding: 0 9px; font-size: 11.5px; flex-shrink: 0;
+}
+.route-tools {
+  display: flex; align-items: center; gap: 4px; flex-shrink: 0; margin-left: auto;
+}
+.source-profiles-cluster {
+  display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0;
+}
+.strip-title { color: var(--ink-muted); font-size: 11.5px; font-weight: 500; white-space: nowrap; flex-shrink: 0; }
+.profiles-list { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; flex: 1; max-height: 68px; overflow-y: auto; }
 
 .prof-chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px;
   background: var(--surface); border: 1px solid var(--border); border-radius: 4px;
-  cursor: pointer; user-select: none;
+  cursor: pointer; user-select: none; max-width: 100%; min-width: 0;
 }
 .prof-chip.is-checked { background: var(--surface-subtle); border-color: var(--border-strong); }
-.prof-chip input[type="checkbox"] { margin: 0; width: 13px; height: 13px; accent-color: var(--ink); cursor: pointer; }
-.prof-name { font-weight: 500; color: var(--ink); }
+.prof-chip input[type="checkbox"] { margin: 0; width: 13px; height: 13px; accent-color: var(--ink); cursor: pointer; flex-shrink: 0; }
+.prof-name { font-weight: 500; color: var(--ink); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .prof-container {
   font-size: 11px; padding: 1px 5px; background: var(--surface);
   border: 1px solid var(--border); border-radius: 4px; color: var(--ink-secondary);
+  max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0;
 }
-.prof-metrics { font-size: 11px; color: var(--ink-muted); }
+.prof-metrics { font-size: 11px; color: var(--ink-muted); white-space: nowrap; flex-shrink: 0; }
 
-.mapping-drawer { border-top: 1px solid var(--border); background: var(--surface-subtle); padding: 8px 12px 10px; }
+.mapping-drawer { border-top: 1px solid var(--border); background: var(--surface-subtle); padding: 8px 12px 10px; max-height: 170px; overflow-y: auto; overflow-x: auto; }
 .mapping-drawer[hidden] { display: none; }
-.mapping-table { width: 100%; border-collapse: collapse; font-size: 11.5px; background: var(--surface); border: 1px solid var(--border); }
-.mapping-table th, .mapping-table td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--border); }
+.mapping-table { width: 100%; border-collapse: collapse; font-size: 11.5px; background: var(--surface); border: 1px solid var(--border); table-layout: fixed; }
+.mapping-table th, .mapping-table td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; word-break: break-word; }
 .mapping-table th { font-weight: 500; color: var(--ink-muted); background: var(--surface-subtle); }
 .mapping-table tr:last-child td { border-bottom: none; }
 
-.options-wrap { display: flex; align-items: center; gap: 15px; flex-wrap: wrap; }
-.check-label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-secondary); cursor: pointer; user-select: none; }
+.options-wrap { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; min-width: 0; }
+.check-label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--ink-secondary); cursor: pointer; user-select: none; white-space: nowrap; }
 .check-label:hover { color: var(--ink); }
-.check-label input[type="checkbox"] { margin: 0; width: 13.5px; height: 13.5px; accent-color: var(--ink); cursor: pointer; }
+.check-label input[type="checkbox"] { margin: 0; width: 13.5px; height: 13.5px; accent-color: var(--ink); cursor: pointer; flex-shrink: 0; }
 
-.inspector-panel { display: flex; flex-direction: column; flex: 1; min-height: 320px; }
+.inspector-panel { display: flex; flex-direction: column; flex: 1; min-height: 260px; flex-shrink: 1; }
 .inspector-bar {
-  padding: 8px 12px; display: flex; align-items: center; justify-content: space-between;
-  gap: 10px; flex-wrap: wrap; border-bottom: 1px solid var(--border);
+  padding: 7px 12px; display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap; border-bottom: 1px solid var(--border); flex-shrink: 0;
 }
 .segmented {
   display: inline-flex; align-items: center; padding: 2px; gap: 2px;
@@ -8438,31 +8458,36 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 .quick-btn:hover { color: var(--ink); background: var(--surface-subtle); border-color: var(--border); }
 .quick-sep { color: var(--border-strong); font-size: 11px; user-select: none; }
 
-.table-scroll { width: 100%; flex: 1; min-height: 0; overflow-y: auto; overflow-x: auto; }
+.table-scroll { width: 100%; flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
 @media (min-width: 769px) and (min-height: 640px) {
   html, body { height: 100vh; overflow: hidden; }
   .app-shell { height: 100vh; overflow: hidden; }
   .workspace { flex: 1; min-height: 0; overflow: hidden; }
   .inspector-panel { flex: 1; min-height: 0; overflow: hidden; }
-  .table-scroll { flex: 1; min-height: 0; max-height: none; }
-  .report-panel { max-height: 28vh; overflow-y: auto; flex-shrink: 0; }
+  .table-scroll { flex: 1; min-height: 0; max-height: none; overflow-x: hidden; }
+  .report-panel { max-height: 26vh; overflow-y: auto; flex-shrink: 0; }
 }
 @media (max-width: 768px), (max-height: 639px) {
-  .table-scroll { max-height: 65vh; }
+  .table-scroll { max-height: 65vh; overflow-x: auto; }
+  .site-table { min-width: 680px; }
 }
-.site-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.site-table { width: 100%; max-width: 100%; border-collapse: collapse; table-layout: fixed; }
 .site-table th {
   position: sticky; top: 0; z-index: 5; height: 30px; padding: 0 10px;
   background: var(--surface-subtle); border-bottom: 1px solid var(--border);
-  font-size: 11px; font-weight: 500; color: var(--ink-muted); text-align: left; white-space: nowrap; user-select: none;
+  font-size: 11px; font-weight: 500; color: var(--ink-muted); text-align: left;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: none;
 }
-.site-table td { padding: 6px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; font-size: 12px; }
+.site-table td {
+  padding: 6px 10px; border-bottom: 1px solid var(--border); vertical-align: middle;
+  font-size: 12px; overflow: hidden; text-overflow: ellipsis;
+}
 .col-check { width: 36px; text-align: center !important; padding-left: 8px !important; padding-right: 4px !important; }
-.col-domain { width: 28%; min-width: 210px; }
-.col-signal { width: 24%; min-width: 185px; }
-.col-cookies { width: 15%; min-width: 120px; text-align: right !important; }
-.col-ls { width: 14%; min-width: 110px; text-align: right !important; }
-.col-zen { width: 19%; min-width: 155px; }
+.col-domain { width: 26%; }
+.col-signal { width: auto; }
+.col-cookies { width: 164px; text-align: right !important; }
+.col-ls { width: 114px; text-align: right !important; }
+.col-zen { width: 188px; }
 
 .site-row { cursor: pointer; transition: background-color 0.08s ease; }
 .site-row:hover { background: var(--surface-hover); }
@@ -8471,7 +8496,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
   margin: 0; width: 13.5px; height: 13.5px; accent-color: var(--ink); cursor: pointer; vertical-align: middle;
 }
 
-.domain-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.domain-cell { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; overflow: hidden; }
 .disclose-btn {
   width: 19px; height: 19px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
   background: transparent; border: 1px solid transparent; border-radius: 3px; color: var(--ink-muted); cursor: pointer; flex-shrink: 0;
@@ -8479,31 +8504,43 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 .disclose-btn:hover { color: var(--ink); background: var(--surface-subtle); border-color: var(--border); }
 .disclose-btn .svg-xs { transition: transform 0.12s ease; }
 .disclose-btn.is-open .svg-xs { transform: rotate(90deg); }
-.domain-name { font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.domain-name { font-weight: 500; color: var(--ink); flex: 0 0 auto; max-width: calc(100% - 26px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.domain-cell.has-sso .domain-name { max-width: 68%; }
+.sso-tag { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sso-tag-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; display: block; }
 
+.signal-cell { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; overflow: hidden; }
 .micro-tag {
   display: inline-flex; align-items: center; gap: 5px; height: 18px; padding: 0 6px;
   font-size: 10.5px; border-radius: 3px; border: 1px solid var(--border);
   background: var(--surface-subtle); color: var(--ink-secondary); white-space: nowrap;
+  flex-shrink: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
 }
 .micro-tag.is-auth { background: var(--tag-auth-bg); border-color: var(--tag-auth-border); color: var(--ink); font-weight: 500; }
 .micro-tag.is-muted { color: var(--ink-muted); }
-.signal-keys { color: var(--ink-muted); font-size: 11px; margin-left: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.signal-keys {
+  display: block; flex: 1 1 0%; width: 0; min-width: 0; color: var(--ink-muted); font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
+.num-cell { width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
 .cell-primary { color: var(--ink); font-weight: 500; }
 .cell-sub { color: var(--ink-muted); font-size: 11px; margin-left: 4px; }
-.zen-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.time-text { color: var(--ink-muted); font-size: 11px; white-space: nowrap; }
+.zen-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; min-width: 0; overflow: hidden; }
+.zen-meta .micro-tag { flex-shrink: 1; min-width: 0; }
+.zen-badge-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.time-text { color: var(--ink-muted); font-size: 11px; white-space: nowrap; flex-shrink: 0; }
 
-.detail-row td { padding: 0; background: var(--surface-subtle); border-bottom: 1px solid var(--border); }
-.detail-grid { padding: 10px 16px 12px 42px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.detail-row td { padding: 0; background: var(--surface-subtle); border-bottom: 1px solid var(--border); overflow: hidden; }
+.detail-grid { width: 100%; max-width: 100%; padding: 10px 16px 12px 42px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; overflow: hidden; }
 @media (max-width: 900px) { .detail-grid { grid-template-columns: 1fr; padding-left: 14px; } }
-.detail-block { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 8px 10px; min-width: 0; }
+.detail-block { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 8px 10px; min-width: 0; overflow: hidden; }
 .detail-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 11px; font-weight: 500; color: var(--ink-muted); }
-.chip-list { display: flex; flex-wrap: wrap; gap: 4px; max-height: 110px; overflow-y: auto; }
+.chip-list { display: flex; flex-wrap: wrap; gap: 4px; max-height: 110px; overflow-y: auto; overflow-x: hidden; min-width: 0; }
 .key-chip {
-  display: inline-flex; align-items: center; padding: 1px 6px; font-size: 11px;
-  color: var(--ink-secondary); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 3px; word-break: break-all;
+  display: inline-block; max-width: 100%; padding: 1px 6px; font-size: 11px;
+  color: var(--ink-secondary); background: var(--surface-subtle); border: 1px solid var(--border);
+  border-radius: 3px; overflow-wrap: anywhere; word-break: break-all; white-space: normal;
 }
 .key-chip.is-auth { color: var(--ink); font-weight: 500; background: var(--tag-auth-bg); border-color: var(--tag-auth-border); }
 .detail-note { margin-top: 6px; font-size: 11px; color: var(--warn-ink); }
@@ -8521,11 +8558,12 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 .metric-label { font-size: 11px; color: var(--ink-muted); }
 .metric-val { margin-top: 2px; font-size: 13px; font-weight: 600; color: var(--ink); }
 
-.command-bar { position: sticky; bottom: 0; z-index: 35; background: var(--surface); border-top: 1px solid var(--border); }
+.command-bar { position: sticky; bottom: 0; z-index: 35; background: var(--surface); border-top: 1px solid var(--border); flex-shrink: 0; }
 .command-inner {
-  max-width: 1320px; margin: 0 auto; padding: 9px 18px;
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  max-width: 1360px; margin: 0 auto; padding: 8px 18px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
 }
+@media (max-width: 1140px) { .summary-hint { display: none; } }
 .summary-cluster { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .summary-text { font-size: 12.5px; color: var(--ink); }
 .summary-hint { font-size: 11px; color: var(--ink-muted); }
@@ -8550,19 +8588,6 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
         <span class="brand-caption">Chromium ↔ Firefox 全向登录会话互导与导入/导出工作台</span>
       </div>
       <div class="topbar-controls">
-        <button type="button" class="btn" id="swapBrowsersBtn" title="一键互换来源与目标浏览器">⇄ 互换</button>
-        <label class="field-inline" for="targetBrowser">
-          <span class="field-label">目标浏览器</span>
-          <select id="targetBrowser" aria-label="目标 Firefox/Gecko 浏览器"></select>
-        </label>
-        <label class="field-inline" for="zenProfile">
-          <span class="field-label">配置</span>
-          <select id="zenProfile" class="mono" aria-label="目标浏览器配置文件"></select>
-        </label>
-        <div class="status-badge" id="zenStatusBadge">
-          <span class="status-dot" id="zenStatusDot"></span>
-          <span id="zenStatusText">检测中</span>
-        </div>
         <button type="button" class="btn" id="refreshBtn">
           <svg class="svg-icon" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72"/><path d="M13.5 2.5v2.75h-2.75"/>
@@ -8593,12 +8618,38 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 
     <section class="panel" aria-label="来源配置与策略">
       <div class="workbench-row">
-        <div class="strip-lead">
-          <span class="strip-title">来源浏览器</span>
-          <select id="sourceBrowser" aria-label="来源 Chromium 浏览器"></select>
+        <div class="browser-route-cluster">
+          <label class="route-endpoint" for="sourceBrowser">
+            <span class="strip-title">来源浏览器</span>
+            <select id="sourceBrowser" aria-label="来源浏览器"></select>
+          </label>
+          <button type="button" class="btn swap-route-btn" id="swapBrowsersBtn" title="一键互换来源与目标浏览器">⇄ 互换</button>
+          <label class="route-endpoint" for="targetBrowser">
+            <span class="strip-title">目标浏览器</span>
+            <select id="targetBrowser" aria-label="目标浏览器"></select>
+          </label>
+          <label class="route-endpoint" for="zenProfile">
+            <span class="field-label">配置</span>
+            <select id="zenProfile" class="mono" aria-label="目标浏览器配置文件"></select>
+          </label>
+          <div class="status-badge" id="zenStatusBadge">
+            <span class="status-dot" id="zenStatusDot"></span>
+            <span id="zenStatusText">检测中</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="workbench-row">
+        <div class="source-profiles-cluster">
+          <span class="strip-title">来源配置</span>
           <div class="profiles-list" id="profilesStrip"></div>
         </div>
-        <div style="display:flex;align-items:center;gap:6px;"><input type="file" id="bundleFileInput" accept=".json,.psb" hidden><button type="button" class="btn btn-subtle" id="loadBundleBtn">加载会话文件…</button><button type="button" class="btn btn-subtle" id="clearBundleBtn" hidden>切回本地浏览器</button><button type="button" class="btn btn-subtle" id="toggleMappingBtn">映射详情</button></div>
+        <div class="route-tools">
+          <input type="file" id="bundleFileInput" accept=".json,.psb" hidden>
+          <button type="button" class="btn btn-subtle" id="loadBundleBtn">加载会话文件…</button>
+          <button type="button" class="btn btn-subtle" id="clearBundleBtn" hidden>切回本地浏览器</button>
+          <button type="button" class="btn btn-subtle" id="toggleMappingBtn">映射详情</button>
+        </div>
       </div>
 
       <div class="mapping-drawer" id="mappingDrawer" hidden>
@@ -8615,30 +8666,30 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
           <label class="field-inline" for="conflictPolicy">
             <span class="field-label">写入策略</span>
             <select id="conflictPolicy">
-              <option value="overwrite" selected>整站原子覆盖 (推荐 · 防新旧凭证混杂)</option>
-              <option value="newer">按站点整组活跃时间较新时替换</option>
+              <option value="overwrite" selected>整站原子覆盖 (推荐)</option>
+              <option value="newer">按站点活跃时间较新时替换</option>
               <option value="skip">仅补充缺失键 (保留目标已有项)</option>
             </select>
           </label>
           <label class="check-label">
             <input type="checkbox" id="includeLocalStorage" checked>
-            <span>同步 Local Storage &amp; Firebase IDB</span>
+            <span>同步 LS &amp; Firebase IDB</span>
           </label>
           <label class="check-label">
             <input type="checkbox" id="stripWafCookies" checked>
-            <span>剥离 WAF 指纹 (cf_clearance 等防 403)</span>
+            <span>剥离 WAF 指纹 (防 403)</span>
           </label>
           <label class="check-label">
             <input type="checkbox" id="autoLinkSso" checked>
-            <span>SSO 关联认证域联动</span>
+            <span>SSO 关联域联动</span>
           </label>
           <label class="check-label">
             <input type="checkbox" id="includeSession" checked>
-            <span>包含会话 Cookie (24h 缓冲)</span>
+            <span>含会话 Cookie (24h)</span>
           </label>
           <label class="check-label">
             <input type="checkbox" id="convertPartitioned" checked>
-            <span>CHIPS 分区转换</span>
+            <span>CHIPS 分区</span>
           </label>
           <label class="check-label">
             <input type="checkbox" id="autoQuitZen" checked>
@@ -8701,6 +8752,14 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 
       <div class="table-scroll">
         <table class="site-table">
+          <colgroup>
+            <col class="col-check">
+            <col class="col-domain">
+            <col class="col-signal">
+            <col class="col-cookies">
+            <col class="col-ls">
+            <col class="col-zen">
+          </colgroup>
           <thead>
             <tr>
               <th class="col-check"><input type="checkbox" id="masterCheck" title="全选或取消当前列表"></th>
@@ -8900,7 +8959,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       sel.appendChild(opt);
     });
 
-    document.getElementById("autoQuitLabel").textContent = "导入前自动退出 " + currentTargetName;
+    document.getElementById("autoQuitLabel").textContent = "自动退出 " + currentTargetName;
     document.getElementById("missingTabLabel").textContent = currentTargetName + " 未收录";
     document.getElementById("targetColHeader").textContent = currentTargetName + " 状态 / 活跃";
 
@@ -9057,12 +9116,12 @@ function renderSitesTable() {
       else if (hasCkAuth && hasLsAuth) modeLabel = "Cookie + LS 凭证";
       else if (hasLsAuth) modeLabel = "LS 令牌";
       const sampleKeys = [].concat(s.idb_auth_keys || [], s.ls_auth_keys || [], s.auth_cookie_names || []).slice(0, 2).join(", ");
-      sigHtml = '<span class="micro-tag is-auth"><span class="status-dot is-ok"></span>' + modeLabel + '</span>' +
-                (sampleKeys ? '<span class="signal-keys mono">' + esc(sampleKeys) + '</span>' : '');
+      sigHtml = '<div class="signal-cell"><span class="micro-tag is-auth"><span class="status-dot is-ok"></span>' + modeLabel + '</span>' +
+                (sampleKeys ? '<span class="signal-keys mono" title="' + esc(sampleKeys) + '">' + esc(sampleKeys) + '</span>' : '') + '</div>';
     } else if (s.is_tracker_domain) {
-      sigHtml = '<span class="micro-tag is-muted">追踪域</span>';
+      sigHtml = '<div class="signal-cell"><span class="micro-tag is-muted">追踪域</span></div>';
     } else {
-      sigHtml = '<span class="micro-tag is-muted">常规站点</span>';
+      sigHtml = '<div class="signal-cell"><span class="micro-tag is-muted">常规站点</span></div>';
     }
 
     let ckCell = '<span class="mono cell-primary">' + (s.persistent_count || 0) + '</span>';
@@ -9089,26 +9148,27 @@ function renderSitesTable() {
     const zCk = s.zen_existing_count || 0;
     const zLs = s.zen_ls_key_count || 0;
     if (zCk === 0 && zLs === 0 && !s.zen_idb_exists) {
-      zenBadge = '<span class="micro-tag">未收录</span>';
+      zenBadge = '<span class="micro-tag"><span class="zen-badge-txt">未收录</span></span>';
     } else if (s.arc_has_newer) {
-      zenBadge = '<span class="micro-tag"><span class="status-dot is-warn"></span>' + esc(currentSourceName) + ' 较新</span>';
+      zenBadge = '<span class="micro-tag" title="' + esc(currentSourceName) + ' 较新"><span class="status-dot is-warn"></span><span class="zen-badge-txt">' + esc(currentSourceName) + ' 较新</span></span>';
     } else {
-      zenBadge = '<span class="micro-tag is-muted">' + esc(currentTargetName) + ' 已有 (' + (zCk + zLs) + ')</span>';
+      zenBadge = '<span class="micro-tag is-muted" title="' + esc(currentTargetName) + ' 已有 (' + (zCk + zLs) + ')"><span class="zen-badge-txt">' + esc(currentTargetName) + ' 已有 (' + (zCk + zLs) + ')</span></span>';
     }
 
+    const hasSso = (s.sso_linked_domains || []).length > 0;
     htmlParts.push(
       '<tr class="site-row' + (isSel ? ' is-selected' : '') + '" data-idx="' + idx + '">' +
         '<td class="col-check"><input type="checkbox" class="row-cb" data-idx="' + idx + '"' + (isSel ? ' checked' : '') + '></td>' +
-        '<td class="col-domain"><div class="domain-cell">' +
+        '<td class="col-domain"><div class="domain-cell' + (hasSso ? ' has-sso' : '') + '">' +
           '<button type="button" class="disclose-btn' + (isExp ? ' is-open' : '') + '" data-disclose="' + esc(s.base_domain) + '" title="展开存储明细">' +
             '<svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></svg>' +
           '</button>' +
-          '<span class="domain-name mono">' + esc(s.base_domain) + '</span>' +
-          ((s.sso_linked_domains || []).length ? ('<span class="micro-tag is-muted mono" title="SSO 关联主域">SSO: ' + esc(s.sso_linked_domains.join(", ")) + '</span>') : '') +
+          '<span class="domain-name mono" title="' + esc(s.base_domain) + '">' + esc(s.base_domain) + '</span>' +
+          (hasSso ? ('<span class="micro-tag is-muted mono sso-tag" title="SSO 关联主域: ' + esc(s.sso_linked_domains.join(", ")) + '"><span class="sso-tag-txt">SSO: ' + esc(s.sso_linked_domains.join(", ")) + '</span></span>') : '') +
         '</div></td>' +
         '<td class="col-signal">' + sigHtml + '</td>' +
-        '<td class="col-cookies">' + ckCell + '</td>' +
-        '<td class="col-ls">' + lsCell + '</td>' +
+        '<td class="col-cookies"><div class="num-cell">' + ckCell + '</div></td>' +
+        '<td class="col-ls"><div class="num-cell">' + lsCell + '</div></td>' +
         '<td class="col-zen"><div class="zen-meta">' + zenBadge + '<span class="time-text mono">' + esc(formatRelTime(s.last_active_ms)) + '</span></div></td>' +
       '</tr>'
     );
@@ -9289,8 +9349,10 @@ function renderReportPanel(rep, siteCount) {
       '<div class="metric-box"><div class="metric-label">Firebase IDB 鉴权写入</div><div class="metric-val mono">' + (t.idb_origins_written || 0) + ' 源 (' + (t.idb_records_written || 0) + ' 项)</div></div>' +
       '<div class="metric-box"><div class="metric-label">目标库当前有效 Cookie</div><div class="metric-val mono">' + (rep.verified_target_total != null ? rep.verified_target_total : "预演未落盘") + '</div></div>' +
     '</div>' +
-    (rep.backup_dir ? ('<div class="cell-sub mono" style="margin-left:0;">备份位置: ' + esc(rep.backup_dir) + '</div>') : '');
-  panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    (rep.backup_dir ? ('<div class="cell-sub mono" style="margin-left:0;overflow-wrap:anywhere;word-break:break-all;">备份位置: ' + esc(rep.backup_dir) + '</div>') : '');
+  if (window.innerWidth <= 768 || window.innerHeight < 640) {
+    panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
 }
 
 document.getElementById("refreshBtn").addEventListener("click", function() {

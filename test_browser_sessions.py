@@ -663,8 +663,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.1.0")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.1.0")
+        self.assertEqual(mod.TOOL_VERSION, "0.1.1")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.1.1")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -714,7 +714,13 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.1.0", html)
+            self.assertIn("v0.1.1", html)
+            self.assertIn("[hidden] { display: none !important; }", html)
+            self.assertIn("class=\"browser-route-cluster\"", html)
+            self.assertIn("class=\"signal-cell\"", html)
+            self.assertLess(html.index('id="sourceBrowser"'), html.index('id="swapBrowsersBtn"'))
+            self.assertLess(html.index('id="swapBrowsersBtn"'), html.index('id="targetBrowser"'))
+            self.assertGreater(html.index('id="sourceBrowser"'), html.index('</header>'))
 
             req = urllib.request.Request(
                 url + "/api/scan",
@@ -735,8 +741,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.1.0")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.1.0")
+        self.assertEqual(mod.TOOL_VERSION, "0.1.1")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.1.1")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
