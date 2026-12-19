@@ -57,6 +57,7 @@ import threading
 import ctypes.util
 import dataclasses
 import datetime as dt
+import errno
 import hashlib
 import hmac
 import http.server
@@ -79,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.1.4"
+TOOL_VERSION = "0.1.5"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -1172,6 +1173,7 @@ def canonicalize_web_origin(raw_origin: str) -> Optional[str]:
     return f"{scheme}://{host_fmt}"
 
 
+_CACHE_LOCK = threading.RLock()
 _LS_CACHE: Dict[Tuple[str, Tuple[Tuple[str, int, int], ...]], Tuple[Dict[str, Dict[str, str]], Dict[str, int]]] = {}
 
 
@@ -1198,8 +1200,11 @@ def read_arc_profile_local_storage(
         return {}, {}
 
     cache_key = (str(leveldb_dir), tuple(sig_items))
-    if use_cache and cache_key in _LS_CACHE:
-        return _LS_CACHE[cache_key]
+    if use_cache:
+        with _CACHE_LOCK:
+            cached_ls = _LS_CACHE.get(cache_key)
+        if cached_ls is not None:
+            return cached_ls
 
     active_info = _resolve_leveldb_active_files(leveldb_dir)
     spans = ((b"META:", b"META;"), (b"_http://", b"_http:/0"), (b"_https://", b"_https:/0"))
@@ -1294,9 +1299,10 @@ def read_arc_profile_local_storage(
     origin_items = {orig: kv for orig, kv in origin_items.items() if kv}
     result = (origin_items, origin_ts_us)
     if use_cache:
-        if len(_LS_CACHE) >= 64:
-            _LS_CACHE.clear()
-        _LS_CACHE[cache_key] = result
+        with _CACHE_LOCK:
+            if len(_LS_CACHE) >= 64:
+                _LS_CACHE.clear()
+            _LS_CACHE[cache_key] = result
     return result
 
 
@@ -1582,7 +1588,7 @@ def apply_local_storage_to_zen(
 # ---------------------------------------------------------------------------
 # Pure-Python Snappy Compressor, Chromium IndexedDB V8 Reader & Gecko IDB Writer
 # ---------------------------------------------------------------------------
-_FIREBASE_IDB_CACHE: Dict[Tuple[str, float], Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]] = {}
+_FIREBASE_IDB_CACHE: Dict[Tuple[str, Tuple[Tuple[str, int, int], ...]], Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]] = {}
 
 SCTAG_FLOAT_MAX = 0xFFF00000
 SCTAG_HEADER = 0xFFF10000
@@ -2181,13 +2187,27 @@ def read_arc_profile_firebase_auth(
     if not idb_root.is_dir() or idb_root.is_symlink():
         return {}, {}
 
+    idb_sig: List[Tuple[str, int, int]] = []
     try:
-        root_mtime = idb_root.stat().st_mtime
+        for child_d in sorted(idb_root.iterdir(), key=lambda x: x.name):
+            if not child_d.is_dir() or child_d.is_symlink() or not child_d.name.endswith(".indexeddb.leveldb"):
+                continue
+            c_max_mt = 0
+            c_tot_sz = 0
+            for c_fp in child_d.iterdir():
+                if c_fp.is_file() and c_fp.suffix in (".ldb", ".sst", ".log"):
+                    st_c = c_fp.stat()
+                    c_max_mt = max(c_max_mt, int(st_c.st_mtime_ns))
+                    c_tot_sz += int(st_c.st_size)
+            idb_sig.append((child_d.name, c_max_mt, c_tot_sz))
     except OSError:
-        root_mtime = 0.0
-    cache_key = (str(idb_root), root_mtime)
-    if use_cache and cache_key in _FIREBASE_IDB_CACHE:
-        return _FIREBASE_IDB_CACHE[cache_key]
+        pass
+    cache_key = (str(idb_root), tuple(idb_sig))
+    if use_cache:
+        with _CACHE_LOCK:
+            cached_fb = _FIREBASE_IDB_CACHE.get(cache_key)
+        if cached_fb is not None:
+            return cached_fb
 
     needle_ascii = b"firebaselocalstorage"
     needle_u16be = b"\x00f\x00i\x00r\x00e\x00b\x00a\x00s\x00e\x00l\x00o\x00c\x00a\x00l\x00s\x00t\x00o\x00r\x00a\x00g\x00e"
@@ -2307,7 +2327,10 @@ def read_arc_profile_firebase_auth(
             fb_ts_by_origin[orig_url] = int(max_mtime * 1_000_000) if max_mtime > 0 else int(time.time() * 1_000_000)
 
     if use_cache:
-        _FIREBASE_IDB_CACHE[cache_key] = (fb_by_origin, fb_ts_by_origin)
+        with _CACHE_LOCK:
+            if len(_FIREBASE_IDB_CACHE) >= 32:
+                _FIREBASE_IDB_CACHE.clear()
+            _FIREBASE_IDB_CACHE[cache_key] = (fb_by_origin, fb_ts_by_origin)
     return fb_by_origin, fb_ts_by_origin
 
 
@@ -4460,6 +4483,7 @@ def quit_zen_gracefully(zen_profile_path: Optional[Path] = None, timeout_sec: fl
     while time.monotonic() < deadline:
         if not is_zen_running(zen_profile_path):
             _cleanup_dead_gecko_locks(zen_profile_path)
+            clear_runtime_caches(running_only=True)
             return launch_hint
         time.sleep(0.35)
     raise MigrationError(f"等待 {spec.display_name} 进程退出超时，请手动关闭浏览器后重试。", "zen_running")
@@ -4625,6 +4649,7 @@ def rollback_zen_backup(
                     if target_dir.exists():
                         shutil.rmtree(target_dir)
         _cleanup_dead_gecko_locks(zen_profile.path)
+        clear_runtime_caches()
         return backup_dir
     finally:
         if was_running and relaunch_zen:
@@ -5885,7 +5910,7 @@ def _parse_gecko_storage_origin_dir_name(dir_name: str) -> Optional[Tuple[str, i
     return (norm, cid) if norm else None
 
 
-_GECKO_LS_CACHE: Dict[Tuple[str, int, int], Tuple[Dict[int, Dict[str, Dict[str, str]]], Dict[int, Dict[str, int]]]] = {}
+_GECKO_LS_CACHE: Dict[Tuple[str, int, int, int], Tuple[Dict[int, Dict[str, Dict[str, str]]], Dict[int, Dict[str, int]]]] = {}
 
 
 def _read_gecko_lsng_rows_fast(ls_db: Path) -> List[Tuple[Any, Any, Any, Any]]:
@@ -5917,6 +5942,8 @@ def _read_gecko_lsng_rows_fast(ls_db: Path) -> List[Tuple[Any, Any, Any, Any]]:
 
 def read_gecko_profile_local_storage(
     zen_profile_dir: Path,
+    *,
+    use_cache: bool = True,
 ) -> Tuple[Dict[int, Dict[str, Dict[str, str]]], Dict[int, Dict[str, int]]]:
     """Read Gecko LSNG `storage/default/*/ls/data.sqlite` grouped by `userContextId`."""
     ls_by_cid: Dict[int, Dict[str, Dict[str, str]]] = {}
@@ -5927,6 +5954,7 @@ def read_gecko_profile_local_storage(
 
     entries_valid: List[Tuple[Path, str, int, Path, int]] = []
     max_mtime_ns = 0
+    rolling_sig = 0
     for entry in sorted(default_root.iterdir(), key=lambda p: p.name):
         try:
             if not entry.is_dir():
@@ -5943,20 +5971,26 @@ def read_gecko_profile_local_storage(
         except OSError:
             continue
         db_mt_ns = st_db.st_mtime_ns
+        db_sz = int(st_db.st_size)
         wal_p = entry / "ls" / "data.sqlite-wal"
         try:
             if wal_p.is_file():
-                db_mt_ns = max(db_mt_ns, wal_p.stat().st_mtime_ns)
+                st_wal = wal_p.stat()
+                db_mt_ns = max(db_mt_ns, st_wal.st_mtime_ns)
+                db_sz += int(st_wal.st_size)
         except OSError:
             pass
         if db_mt_ns > max_mtime_ns:
             max_mtime_ns = db_mt_ns
+        rolling_sig = ((rolling_sig * 1315423911) ^ hash((entry.name, db_sz, db_mt_ns))) & 0x7FFFFFFFFFFFFFFF
         entries_valid.append((entry, orig_url, cid, ls_db, int(st_db.st_mtime * 1_000_000)))
 
-    cache_sig = (str(default_root.resolve()), len(entries_valid), max_mtime_ns)
-    cached_res = _GECKO_LS_CACHE.get(cache_sig)
-    if cached_res is not None:
-        return cached_res
+    cache_sig = (str(default_root.resolve()), len(entries_valid), max_mtime_ns, rolling_sig)
+    if use_cache:
+        with _CACHE_LOCK:
+            cached_res = _GECKO_LS_CACHE.get(cache_sig)
+        if cached_res is not None:
+            return cached_res
 
     for entry, orig_url, cid, ls_db, db_ts_us in entries_valid:
         orig_ts = 0
@@ -5994,9 +6028,11 @@ def read_gecko_profile_local_storage(
             ls_by_cid.setdefault(cid, {})[orig_url] = kv
             ts_by_cid.setdefault(cid, {})[orig_url] = orig_ts
 
-    if len(_GECKO_LS_CACHE) >= 8:
-        _GECKO_LS_CACHE.clear()
-    _GECKO_LS_CACHE[cache_sig] = (ls_by_cid, ts_by_cid)
+    if use_cache:
+        with _CACHE_LOCK:
+            if len(_GECKO_LS_CACHE) >= 16:
+                _GECKO_LS_CACHE.clear()
+            _GECKO_LS_CACHE[cache_sig] = (ls_by_cid, ts_by_cid)
     return ls_by_cid, ts_by_cid
 
 
@@ -6362,6 +6398,7 @@ def quit_chromium_gracefully(
         if not is_chromium_running(root_p, eff_spec):
             _cleanup_dead_chromium_locks(root_p)
             _mark_chromium_clean_exit(root_p)
+            clear_runtime_caches(running_only=True)
             return launch_hint
         time.sleep(0.35)
     raise MigrationError(f"等待 {eff_spec.display_name} 退出超时，请手动关闭该浏览器后重试。", "target_running")
@@ -6551,11 +6588,13 @@ def relaunch_gecko_browser(
         target_path=zen_profile_path,
         allow_custom_path_fallback=allow_custom_path_fallback,
     )
-    return launch_browser_target(
+    ok = launch_browser_target(
         target_app,
         running_check=(lambda: is_zen_running(zen_profile_path)) if zen_profile_path is not None else None,
         reopen_url=reopen_url,
     )
+    clear_runtime_caches(running_only=True)
+    return ok
 
 
 def relaunch_chromium_browser(
@@ -6573,11 +6612,13 @@ def relaunch_chromium_browser(
         target_path=root_or_profile_path,
         allow_custom_path_fallback=allow_custom_path_fallback,
     )
-    return launch_browser_target(
+    ok = launch_browser_target(
         target_app,
         running_check=(lambda: is_chromium_running(root_or_profile_path, spec)) if root_or_profile_path is not None else None,
         reopen_url=reopen_url,
     )
+    clear_runtime_caches(running_only=True)
+    return ok
 
 
 def _ensure_chromium_cookies_initialized(conn: sqlite3.Connection) -> int:
@@ -6816,6 +6857,7 @@ def rollback_chromium_backup(
                     shutil.rmtree(td)
 
         _cleanup_dead_chromium_locks(profile_dir)
+        clear_runtime_caches()
         return backup_dir
     finally:
         if was_running and relaunch_target:
@@ -7717,11 +7759,24 @@ _SYS_DEFAULT_BROWSER_CACHE: Tuple[float, Optional[str]] = (0.0, None)
 _RUNNING_BROWSERS_CACHE: Tuple[float, Set[str]] = (0.0, set())
 
 
+def clear_runtime_caches(*, running_only: bool = False) -> None:
+    global _SYS_DEFAULT_BROWSER_CACHE, _RUNNING_BROWSERS_CACHE
+    with _CACHE_LOCK:
+        _RUNNING_BROWSERS_CACHE = (0.0, set())
+        if not running_only:
+            _SYS_DEFAULT_BROWSER_CACHE = (0.0, None)
+            _ENDPOINT_RICHNESS_CACHE.clear()
+            _LS_CACHE.clear()
+            _FIREBASE_IDB_CACHE.clear()
+            _GECKO_LS_CACHE.clear()
+
+
 def _detect_system_default_browser_id() -> Optional[str]:
     global _SYS_DEFAULT_BROWSER_CACHE
     now_mono = time.monotonic()
-    if now_mono - _SYS_DEFAULT_BROWSER_CACHE[0] < 5.0:
-        return _SYS_DEFAULT_BROWSER_CACHE[1]
+    with _CACHE_LOCK:
+        if _SYS_DEFAULT_BROWSER_CACHE[0] > 0.0 and (now_mono - _SYS_DEFAULT_BROWSER_CACHE[0] < 5.0):
+            return _SYS_DEFAULT_BROWSER_CACHE[1]
     detected: Optional[str] = None
     if sys.platform == "darwin":
         try:
@@ -7763,15 +7818,17 @@ def _detect_system_default_browser_id() -> Optional[str]:
                             break
         except Exception:
             pass
-    _SYS_DEFAULT_BROWSER_CACHE = (now_mono, detected)
+    with _CACHE_LOCK:
+        _SYS_DEFAULT_BROWSER_CACHE = (now_mono, detected)
     return detected
 
 
 def _snapshot_running_browser_ids() -> Set[str]:
     global _RUNNING_BROWSERS_CACHE
     now_mono = time.monotonic()
-    if now_mono - _RUNNING_BROWSERS_CACHE[0] < 0.75:
-        return set(_RUNNING_BROWSERS_CACHE[1])
+    with _CACHE_LOCK:
+        if _RUNNING_BROWSERS_CACHE[0] > 0.0 and (now_mono - _RUNNING_BROWSERS_CACHE[0] < 0.75):
+            return set(_RUNNING_BROWSERS_CACHE[1])
     running: Set[str] = set()
     if sys.platform == "darwin":
         try:
@@ -7790,7 +7847,8 @@ def _snapshot_running_browser_ids() -> Set[str]:
         for c_spec in CHROMIUM_BROWSER_SPECS:
             if _find_chromium_main_pids(c_spec):
                 running.add(c_spec.browser_id)
-    _RUNNING_BROWSERS_CACHE = (now_mono, set(running))
+    with _CACHE_LOCK:
+        _RUNNING_BROWSERS_CACHE = (now_mono, set(running))
     return running
 
 
@@ -7948,12 +8006,14 @@ def _score_browser_endpoint(
     is_def = 1 if (d_id and browser_id == d_id) else 0
     mtime = _endpoint_recent_activity_mtime(engine, root_path)
     r_key = (engine, str(root_path), int(mtime * 1000))
-    cached_rich = _ENDPOINT_RICHNESS_CACHE.get(r_key)
+    with _CACHE_LOCK:
+        cached_rich = _ENDPOINT_RICHNESS_CACHE.get(r_key)
     if cached_rich is None:
         cached_rich = _endpoint_session_richness(engine, root_path)
-        if len(_ENDPOINT_RICHNESS_CACHE) >= 64:
-            _ENDPOINT_RICHNESS_CACHE.clear()
-        _ENDPOINT_RICHNESS_CACHE[r_key] = cached_rich
+        with _CACHE_LOCK:
+            if len(_ENDPOINT_RICHNESS_CACHE) >= 64:
+                _ENDPOINT_RICHNESS_CACHE.clear()
+            _ENDPOINT_RICHNESS_CACHE[r_key] = cached_rich
     is_meaningful, is_rich, weight = cached_rich
     if for_source:
         return (is_meaningful, is_rich, is_run, is_def, float(weight), mtime)
@@ -9162,6 +9222,8 @@ def run_universal_session_migration(
                 apply_firebase_idb_to_chromium(tgt_cp, c_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
             write_ok = not dry_run
         finally:
+            if not dry_run:
+                clear_runtime_caches()
             if not dry_run and ((was_running and relaunch_target) or (write_ok and open_target_after)):
                 did_relaunch = relaunch_chromium_browser(tgt_spec, tgt_ep.root_path, launch_hint=captured_hint, reopen_url=target_reopen_url)
 
@@ -9255,6 +9317,8 @@ def run_universal_session_migration(
             apply_firebase_idb_to_zen(tgt_zp, g_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
         write_ok = not dry_run
     finally:
+        if not dry_run:
+            clear_runtime_caches()
         if not dry_run and ((was_running and relaunch_target) or (write_ok and open_target_after)):
             did_relaunch = relaunch_gecko_browser(tgt_g_spec, tgt_zp.path, launch_hint=captured_hint, reopen_url=target_reopen_url)
 
@@ -9475,7 +9539,7 @@ def print_import_report(report: ImportRunReport) -> None:
     print("=" * 78 + "\n")
 
 
-GUI_TEMPLATE = """<!doctype html>
+GUI_TEMPLATE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -9483,16 +9547,14 @@ GUI_TEMPLATE = """<!doctype html>
 <title>browser-sessions v__TOOL_VERSION__ — 可视化站点筛选与跨浏览器全向登录会话互导工作台</title>
 <script>
 (function() {
-  try {
-    var saved = localStorage.getItem("arc2zen_theme");
-    if (saved === "light" || saved === "dark") {
-      document.documentElement.setAttribute("data-theme", saved);
-    } else {
-      var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
-    }
-  } catch (e) {
-    document.documentElement.setAttribute("data-theme", "light");
+  var saved = null;
+  try { saved = localStorage.getItem("arc2zen_theme"); } catch (e) {}
+  if (saved === "light" || saved === "dark") {
+    document.documentElement.setAttribute("data-theme", saved);
+  } else {
+    var dark = false;
+    try { dark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); } catch (e) {}
+    document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
   }
 })();
 </script>
@@ -9524,7 +9586,7 @@ GUI_TEMPLATE = """<!doctype html>
   --ok-ink: #185D3A;
   color-scheme: light;
 }
-[data-theme="dark"] {
+:root[data-theme="dark"], [data-theme="dark"] {
   --bg: #111110;
   --surface: #181817;
   --surface-subtle: #21211F;
@@ -9554,13 +9616,13 @@ GUI_TEMPLATE = """<!doctype html>
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body {
-  margin: 0; padding: 0; min-height: 100vh; width: 100%; overflow-x: hidden;
+  margin: 0; padding: 0; min-height: 100vh; width: 100%; overflow-x: hidden; overflow-x: clip;
   background: var(--bg); color: var(--ink);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
   font-size: 12.5px; line-height: 1.45; -webkit-font-smoothing: antialiased;
 }
 .mono { font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
-.app-shell { min-height: 100vh; width: 100%; display: flex; flex-direction: column; overflow-x: hidden; }
+.app-shell { min-height: 100vh; width: 100%; display: flex; flex-direction: column; overflow-x: hidden; overflow-x: clip; }
 
 .topbar { position: sticky; top: 0; z-index: 40; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
 .topbar-inner {
@@ -9585,16 +9647,26 @@ select, input[type="text"] {
   color: var(--ink); background: var(--surface); border: 1px solid var(--border);
   border-radius: 4px; outline: none; transition: border-color 0.12s ease;
 }
-select { padding-right: 22px; cursor: pointer; text-overflow: ellipsis; }
-select:hover, input[type="text"]:hover { border-color: var(--border-strong); }
+select {
+  -webkit-appearance: none; appearance: none;
+  padding-right: 25px; cursor: pointer; text-overflow: ellipsis;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%2386847E' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 7px center; background-size: 12px 12px;
+}
+select:disabled { opacity: 0.52; cursor: not-allowed; }
+select option, select optgroup { background: var(--surface); color: var(--ink); }
+select optgroup { color: var(--ink-muted); font-weight: 600; }
+select:hover:not(:disabled), input[type="text"]:hover { border-color: var(--border-strong); }
 select:focus, input[type="text"]:focus { border-color: var(--ink); }
-#sourceBrowser, #targetBrowser { min-width: 124px; max-width: 180px; font-weight: 500; }
-#zenProfile { min-width: 155px; max-width: 235px; font-size: 11.5px; }
+#sourceBrowser, #targetBrowser { min-width: 136px; max-width: 245px; font-weight: 500; }
+#zenProfile { min-width: 170px; max-width: 340px; font-size: 12px; }
+#conflictPolicy { max-width: 178px; }
 
 .status-badge {
   display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px;
   background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 4px;
-  font-size: 11.5px; color: var(--ink-secondary); white-space: nowrap; max-width: 185px; overflow: hidden;
+  font-size: 11.5px; color: var(--ink-secondary); white-space: nowrap; max-width: 285px; overflow: hidden;
+  margin-left: auto;
 }
 #zenStatusText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-muted); flex-shrink: 0; display: inline-block; }
@@ -9652,7 +9724,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 }
 .workbench-row + .workbench-row { border-top: 1px solid var(--border); }
 .browser-route-cluster {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; width: 100%;
 }
 .route-endpoint {
   display: inline-flex; align-items: center; gap: 6px; min-width: 0;
@@ -9661,7 +9733,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
   height: 28px; padding: 0 9px; font-size: 11.5px; flex-shrink: 0;
 }
 .route-tools {
-  display: flex; align-items: center; gap: 4px; flex-shrink: 0; margin-left: auto;
+  display: flex; align-items: center; gap: 4px; flex-shrink: 0; flex-wrap: wrap; margin-left: auto;
 }
 .source-profiles-cluster {
   display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0;
@@ -9691,8 +9763,8 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 .mapping-table th { font-weight: 500; color: var(--ink-muted); background: var(--surface-subtle); }
 .mapping-table tr:last-child td { border-bottom: none; }
 
-.options-wrap { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; min-width: 0; }
-.check-label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--ink-secondary); cursor: pointer; user-select: none; white-space: nowrap; }
+.options-wrap { display: flex; align-items: center; gap: 5px 9px; flex-wrap: wrap; min-width: 0; }
+.check-label { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--ink-secondary); cursor: pointer; user-select: none; white-space: nowrap; }
 .check-label:hover { color: var(--ink); }
 .check-label input[type="checkbox"] { margin: 0; width: 13.5px; height: 13.5px; accent-color: var(--ink); cursor: pointer; flex-shrink: 0; }
 
@@ -9740,8 +9812,8 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 
 .table-scroll { width: 100%; flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
 @media (min-width: 769px) and (min-height: 640px) {
-  html, body { height: 100vh; overflow: hidden; }
-  .app-shell { height: 100vh; overflow: hidden; }
+  html, body { height: 100vh; height: 100dvh; overflow: hidden; }
+  .app-shell { height: 100vh; height: 100dvh; overflow: hidden; }
   .workspace { flex: 1; min-height: 0; overflow: hidden; }
   .inspector-panel { flex: 1; min-height: 0; overflow: hidden; }
   .table-scroll { flex: 1; min-height: 0; max-height: none; overflow-x: hidden; }
@@ -9751,10 +9823,17 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
   .table-scroll { max-height: 65vh; overflow-x: auto; }
   .site-table { min-width: 680px; }
 }
+@media (max-width: 640px) {
+  .topbar .v-sep, .topbar .brand-caption { display: none; }
+  .route-endpoint { flex: 1 1 100%; }
+  #sourceBrowser, #targetBrowser, #zenProfile { flex: 1 1 auto; max-width: none; min-width: 0; }
+  .status-badge { margin-left: 0; max-width: 100%; }
+}
 .site-table { width: 100%; max-width: 100%; border-collapse: collapse; table-layout: fixed; }
 .site-table th {
   position: sticky; top: 0; z-index: 5; height: 30px; padding: 0 10px;
   background: var(--surface-subtle); border-bottom: 1px solid var(--border);
+  box-shadow: inset 0 -1px 0 var(--border);
   font-size: 11px; font-weight: 500; color: var(--ink-muted); text-align: left;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: none;
 }
@@ -9901,16 +9980,21 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
         <div class="browser-route-cluster">
           <label class="route-endpoint" for="sourceBrowser">
             <span class="strip-title">来源浏览器</span>
-            <select id="sourceBrowser" aria-label="来源浏览器"></select>
+            <select id="sourceBrowser" aria-label="来源浏览器"><option value="">正在检测…</option></select>
           </label>
-          <button type="button" class="btn swap-route-btn" id="swapBrowsersBtn" title="一键互换来源与目标浏览器">⇄ 互换</button>
+          <button type="button" class="btn swap-route-btn" id="swapBrowsersBtn" title="一键互换来源与目标浏览器">
+            <svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2.5 5.5h11M10.5 2.5l3 3-3 3M13.5 10.5h-11M5.5 7.5l-3 3 3 3"/>
+            </svg>
+            <span>互换</span>
+          </button>
           <label class="route-endpoint" for="targetBrowser">
             <span class="strip-title">目标浏览器</span>
-            <select id="targetBrowser" aria-label="目标浏览器"></select>
+            <select id="targetBrowser" aria-label="目标浏览器"><option value="">正在检测…</option></select>
           </label>
           <label class="route-endpoint" for="zenProfile">
             <span class="field-label">配置</span>
-            <select id="zenProfile" class="mono" aria-label="目标浏览器配置文件"></select>
+            <select id="zenProfile" aria-label="目标浏览器配置文件"><option value="">正在检测…</option></select>
           </label>
           <div class="status-badge" id="zenStatusBadge">
             <span class="status-dot" id="zenStatusDot"></span>
@@ -9922,7 +10006,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
       <div class="workbench-row">
         <div class="source-profiles-cluster">
           <span class="strip-title">来源配置</span>
-          <div class="profiles-list" id="profilesStrip"></div>
+          <div class="profiles-list" id="profilesStrip"><span class="field-label">正在扫描配置…</span></div>
         </div>
         <div class="route-tools">
           <input type="file" id="bundleFileInput" accept=".json,.psb" hidden>
@@ -10161,6 +10245,7 @@ async function api(path, payload) {
     if (path === "/api/scan") return PRELOADED.scan;
     if (path === "/api/sites") return PRELOADED.sites;
     if (path === "/api/import") return PRELOADED.report;
+    if (path === "/api/export") return { bundle: PRELOADED.bundle || { format: "browser-sessions-bundle", version: 1, profiles: [] }, filename: "preview-export.json" };
     if (path === "/api/rollback") return { restored_from: "backup-20261218-preview", target_relaunched: false };
     if (path === "/api/open_target") return { browser_name: currentTargetName, launched: true };
     if (path === "/api/decode_bundle") return { bundle: PRELOADED.bundle || { format: "browser-sessions-bundle", version: 1, profiles: [] } };
@@ -10173,8 +10258,16 @@ async function api(path, payload) {
     headers: hdrs,
     body: JSON.stringify(payload || {})
   });
-  const data = await res.json();
-  if (!res.ok || data.error) throw new Error(data.error || ("HTTP " + res.status));
+  const rawText = await res.text();
+  let data = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch (e) {
+      throw new Error("服务端响应异常 (HTTP " + res.status + ")");
+    }
+  }
+  if (!res.ok || (data && data.error)) throw new Error((data && data.error) || ("HTTP " + res.status));
   return data;
 }
 
@@ -10203,7 +10296,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       zen_profile: selectedZenPath || null,
       bundle_data: loadedBundleData
     });
-    if (myScanSeq !== scanReqSeq) return;
+    if (myScanSeq !== scanReqSeq) return false;
 
     currentViewerId = scan.viewer_browser_id || "";
     currentSourceId = scan.selected_source_id || "";
@@ -10216,6 +10309,12 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
 
     function formatEndpointOptionLabel(item, viewerId) {
       return item.name + (viewerId && item.id === viewerId ? " (当前浏览器)" : "");
+    }
+
+    function syncSelectTitle(selEl) {
+      if (!selEl) return;
+      const opt = selEl.options && selEl.selectedIndex >= 0 ? selEl.options[selEl.selectedIndex] : null;
+      selEl.title = opt ? (opt.textContent || "") : "";
     }
 
     function fillEndpointSelect(selEl, items, selectedVal, extraTop, viewerId) {
@@ -10256,6 +10355,16 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
           selEl.appendChild(o);
         });
       }
+      if (!selEl.options.length) {
+        const emptyOpt = document.createElement("option");
+        emptyOpt.value = "";
+        emptyOpt.textContent = "未检测到浏览器";
+        emptyOpt.disabled = true;
+        emptyOpt.selected = true;
+        selEl.appendChild(emptyOpt);
+      }
+      selEl.disabled = busy;
+      syncSelectTitle(selEl);
     }
 
     const bundleOpt = loadedBundleData ? { id: "__bundle__", name: "会话包: " + loadedBundleName } : null;
@@ -10272,6 +10381,16 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       if (zp.path === scan.selected_zen_path) opt.selected = true;
       sel.appendChild(opt);
     });
+    if (!sel.options.length) {
+      const pEmpty = document.createElement("option");
+      pEmpty.value = "";
+      pEmpty.textContent = "无可用配置";
+      pEmpty.disabled = true;
+      pEmpty.selected = true;
+      sel.appendChild(pEmpty);
+    }
+    sel.disabled = busy;
+    syncSelectTitle(sel);
 
     currentTargetRunning = Boolean(scan.zen_running);
     document.getElementById("autoQuitLabel").textContent = "自动关闭并重启 " + currentTargetName;
@@ -10285,6 +10404,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
 
     const dot = document.getElementById("zenStatusDot");
     const stxt = document.getElementById("zenStatusText");
+    const badgeEl = document.getElementById("zenStatusBadge");
     if (scan.zen_running) {
       dot.className = "status-dot is-warn";
       stxt.textContent = currentTargetName + ((currentViewerId && currentTargetId === currentViewerId) ? " 运行中 · 当前窗口" : " 运行中");
@@ -10292,11 +10412,15 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       dot.className = "status-dot is-ok";
       stxt.textContent = currentTargetName + " 已关闭";
     }
+    if (badgeEl) badgeEl.title = stxt.textContent;
 
     const strip = document.getElementById("profilesStrip");
     const mbody = document.getElementById("mappingTableBody");
     strip.innerHTML = "";
     mbody.innerHTML = "";
+    if (!(scan.rows && scan.rows.length)) {
+      strip.innerHTML = '<span class="field-label">暂无可迁移配置</span>';
+    }
 
     (scan.rows || []).forEach(function(r) {
       const cidLabel = r.user_context_id === 0 ? "Default #0" : (r.container_name + " #" + r.user_context_id);
@@ -10327,8 +10451,30 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
     });
 
     await loadSitesCatalog();
+    return true;
   } catch (err) {
+    if (myScanSeq !== scanReqSeq) return false;
+    const dot = document.getElementById("zenStatusDot");
+    const stxt = document.getElementById("zenStatusText");
+    const badgeEl = document.getElementById("zenStatusBadge");
+    if (dot) dot.className = "status-dot is-danger";
+    if (stxt) stxt.textContent = "检测失败";
+    if (badgeEl) badgeEl.title = (err && err.message) || "检测失败";
+    ["sourceBrowser", "targetBrowser", "zenProfile"].forEach(function(id) {
+      const el = document.getElementById(id);
+      if (el && el.options.length === 1 && !el.options[0].value) {
+        el.options[0].textContent = "加载失败";
+      }
+    });
+    const strip = document.getElementById("profilesStrip");
+    if (strip && !strip.querySelector(".profCheck")) {
+      strip.innerHTML = '<span class="field-label">未能读取来源配置</span>';
+    }
+    if (!allSites.length) {
+      document.getElementById("sitesBody").innerHTML = '<tr><td colspan="6" class="empty-state">加载失败：请查看上方提示或点击右上角「刷新」重试</td></tr>';
+    }
     showNotice("error", err.message);
+    return false;
   }
 }
 
@@ -10362,7 +10508,12 @@ async function loadSitesCatalog() {
     }
     renderSitesTable();
   } catch (err) {
-    if (mySitesSeq === sitesReqSeq) showNotice("error", err.message);
+    if (mySitesSeq === sitesReqSeq) {
+      if (!allSites.length) {
+        document.getElementById("sitesBody").innerHTML = '<tr><td colspan="6" class="empty-state">加载站点列表失败：请查看上方提示或点击右上角「刷新」重试</td></tr>';
+      }
+      showNotice("error", err.message);
+    }
   }
 }
 
@@ -10422,7 +10573,7 @@ function renderSitesTable() {
         ? "本地仅检测到一款浏览器，可点击上方「加载会话文件...」导入会话包"
         : "当前来源浏览器暂无可迁移的站点会话，可在左上角切换其他来源浏览器或加载会话文件";
     }
-    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + emptyMsg + '</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + esc(emptyMsg) + '</td></tr>';
     master.checked = false;
     updateSummaryBar();
     return;
@@ -10580,10 +10731,16 @@ function updateSummaryBar() {
   document.getElementById("btnRollback").disabled = busy;
 }
 
-function setBusy(state, isDry) {
+function setBusy(state, mode) {
   busy = state;
-  document.getElementById("spinDry").hidden = !(state && isDry);
-  document.getElementById("spinImp").hidden = !(state && !isDry);
+  const spinMode = (mode === true) ? "dry" : (mode === false ? "import" : (mode || "none"));
+  document.getElementById("spinDry").hidden = !(state && spinMode === "dry");
+  document.getElementById("spinImp").hidden = !(state && spinMode === "import");
+  ["sourceBrowser", "targetBrowser", "zenProfile", "swapBrowsersBtn", "refreshBtn", "loadBundleBtn", "clearBundleBtn"].forEach(function(id) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = Boolean(state);
+  });
+  document.querySelectorAll(".profCheck").forEach(function(cb) { cb.disabled = Boolean(state); });
   updateSummaryBar();
 }
 
@@ -10649,10 +10806,12 @@ async function pollLiveSelfJobUntilExitOrDone(jobId, fallbackSiteCount) {
       const rbNote = st.target_relaunched ? ("（已自动重启 " + tName + "）") : "";
       showNotice("ok", "已无损恢复至最近备份: " + (st.restored_from || "") + rbNote);
     }
-    setBusy(false, false);
+    setBusy(false, "none");
     return;
   }
-  setBusy(false, false);
+  clearPendingSelfJob(jobId);
+  setBusy(false, "none");
+  showNotice("warn", "等待后台任务响应超时，请点击右上角「刷新」确认迁移状态。");
 }
 
 async function executeMigration(dryRun) {
@@ -10728,7 +10887,7 @@ async function handleRollbackClick() {
   }
   resetRollbackButton();
   if (!confirmTargetQuitIfNeeded("回滚上次备份")) return;
-  setBusy(true, true);
+  setBusy(true, "none");
   let awaitingSelfRelaunch = false;
   try {
     const tgtLabel = currentTargetName;
@@ -10749,7 +10908,7 @@ async function handleRollbackClick() {
   } catch (err) {
     showNotice("error", err.message);
   } finally {
-    if (!awaitingSelfRelaunch) setBusy(false, true);
+    if (!awaitingSelfRelaunch) setBusy(false, "none");
   }
 }
 
@@ -10821,7 +10980,7 @@ document.getElementById("closeReportBtn").addEventListener("click", function() {
 });
 document.getElementById("openTargetBtn").addEventListener("click", async function() {
   if (busy) return;
-  setBusy(true, true);
+  setBusy(true, "none");
   try {
     const res = await api("/api/open_target", {
       target_browser: currentTargetId || null,
@@ -10833,7 +10992,7 @@ document.getElementById("openTargetBtn").addEventListener("click", async functio
   } catch (err) {
     showNotice("error", err.message);
   } finally {
-    setBusy(false, true);
+    setBusy(false, "none");
   }
 });
 
@@ -11005,7 +11164,7 @@ document.getElementById("btnExport").addEventListener("click", async function() 
     return selectedDomains.has(s.base_domain) && usableCountsForSite(s).total > 0;
   }).map(function(s) { return s.base_domain; });
   if (!chosen.length) { showNotice("warn", "请先勾选要导出的站点。"); return; }
-  setBusy(true, true);
+  setBusy(true, "none");
   try {
     const res = await api("/api/export", {
       source_browser: loadedBundleData ? null : (currentSourceId || null),
@@ -11029,7 +11188,7 @@ document.getElementById("btnExport").addEventListener("click", async function() 
   } catch (err) {
     showNotice("error", err.message);
   } finally {
-    setBusy(false, true);
+    setBusy(false, "none");
   }
 });
 
@@ -11118,6 +11277,7 @@ async function bootWorkbench() {
     }
     return;
   }
+  clearPendingSelfJob(jobId);
   await refreshAll();
 }
 
@@ -11175,7 +11335,11 @@ def create_gui_http_server(
             return det
 
         def do_GET(self) -> None:
-            if urllib.parse.urlsplit(self.path).path != "/":
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path == "/api/health":
+                self._send_json(200, {"ok": True, "app": "browser-sessions", "version": TOOL_VERSION, "pid": os.getpid()})
+                return
+            if req_path != "/":
                 self.send_error(404)
                 return
             body = rendered_html.encode("utf-8")
@@ -11194,34 +11358,61 @@ def create_gui_http_server(
             if tok_hdr != csrf_token:
                 self._send_json(403, {"error": "Invalid CSRF token"})
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            req = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
-            raw_bundle_in = req.get("bundle_data")
-            bundle_in = _decode_bundle_obj(raw_bundle_in) if raw_bundle_in else None
-            raw_req_src = req.get("source_browser")
-            raw_req_tgt = req.get("target_browser")
-            eff_source = raw_req_src or arc_path
-            eff_target = raw_req_tgt or zen_path
-            all_choices_cached = discover_all_browser_endpoints()
-            installed_ids = {c["id"] for c in all_choices_cached}
-            viewer_bid = self._resolve_viewer_browser_id(installed_ids)
+            try:
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length < 0:
+                        raise ValueError("Negative Content-Length")
+                    req = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                except (ValueError, UnicodeDecodeError) as parse_exc:
+                    self._send_json(400, {"error": f"无效的 JSON 请求体: {parse_exc}", "code": "bad_json"})
+                    return
+                if not isinstance(req, dict):
+                    self._send_json(400, {"error": "请求体必须为 JSON 对象。", "code": "bad_json"})
+                    return
+                raw_bundle_in = req.get("bundle_data")
+                bundle_in = _decode_bundle_obj(raw_bundle_in) if raw_bundle_in else None
+                raw_req_src = req.get("source_browser")
+                raw_req_tgt = req.get("target_browser")
+                eff_source = raw_req_src or arc_path
+                eff_target = raw_req_tgt or zen_path
+                all_choices_cached = discover_all_browser_endpoints()
+                installed_ids = {c["id"] for c in all_choices_cached}
+                viewer_bid = self._resolve_viewer_browser_id(installed_ids)
 
-            if not eff_target and viewer_bid:
-                norm_src = _normalize_browser_id_alias(str(eff_source)) if eff_source else ""
-                if not norm_src or norm_src != viewer_bid or len(all_choices_cached) <= 1:
-                    eff_target = viewer_bid
+                if not eff_target and viewer_bid:
+                    norm_src = _normalize_browser_id_alias(str(eff_source)) if eff_source else ""
+                    if not norm_src or norm_src != viewer_bid or len(all_choices_cached) <= 1:
+                        eff_target = viewer_bid
 
-            def _resolve_gui_endpoints() -> Tuple[Optional[ResolvedEndpoint], ResolvedEndpoint]:
-                multi = len(all_choices_cached) > 1
-                if bundle_in:
-                    t_only = resolve_any_endpoint(eff_target, prefer_engine=("gecko" if not eff_target else None), include_storage_counts=False)
-                    return None, t_only
-                if eff_target and not eff_source:
-                    t_res = resolve_any_endpoint(eff_target, include_storage_counts=False)
-                    s_res = resolve_any_endpoint(None, exclude_id=(t_res.browser_id if multi else None), for_source=True)
-                    return s_res, t_res
-                if eff_source and not eff_target:
-                    s_res = resolve_any_endpoint(eff_source, for_source=True)
+                def _resolve_gui_endpoints() -> Tuple[Optional[ResolvedEndpoint], ResolvedEndpoint]:
+                    multi = len(all_choices_cached) > 1
+                    if bundle_in:
+                        t_only = resolve_any_endpoint(eff_target, prefer_engine=("gecko" if not eff_target else None), include_storage_counts=False)
+                        return None, t_only
+                    if eff_target and not eff_source:
+                        t_res = resolve_any_endpoint(eff_target, include_storage_counts=False)
+                        s_res = resolve_any_endpoint(None, exclude_id=(t_res.browser_id if multi else None), for_source=True)
+                        return s_res, t_res
+                    if eff_source and not eff_target:
+                        s_res = resolve_any_endpoint(eff_source, for_source=True)
+                        t_res = resolve_any_endpoint(
+                            None,
+                            prefer_engine=("gecko" if s_res.engine == "chromium" else None),
+                            exclude_id=(s_res.browser_id if multi else None),
+                            include_storage_counts=False,
+                        )
+                        return s_res, t_res
+                    if eff_source and eff_target:
+                        s_res = resolve_any_endpoint(eff_source, for_source=True)
+                        t_res = resolve_any_endpoint(eff_target, include_storage_counts=False)
+                        if s_res.browser_id == t_res.browser_id and not arc_path and not zen_path and multi:
+                            if raw_req_tgt or (not raw_req_src and eff_target == viewer_bid):
+                                s_res = resolve_any_endpoint(None, exclude_id=t_res.browser_id, for_source=True)
+                            else:
+                                t_res = resolve_any_endpoint(None, exclude_id=s_res.browser_id, include_storage_counts=False)
+                        return s_res, t_res
+                    s_res = resolve_any_endpoint(None, for_source=True)
                     t_res = resolve_any_endpoint(
                         None,
                         prefer_engine=("gecko" if s_res.engine == "chromium" else None),
@@ -11229,25 +11420,7 @@ def create_gui_http_server(
                         include_storage_counts=False,
                     )
                     return s_res, t_res
-                if eff_source and eff_target:
-                    s_res = resolve_any_endpoint(eff_source, for_source=True)
-                    t_res = resolve_any_endpoint(eff_target, include_storage_counts=False)
-                    if s_res.browser_id == t_res.browser_id and not arc_path and not zen_path and multi:
-                        if raw_req_tgt or (not raw_req_src and eff_target == viewer_bid):
-                            s_res = resolve_any_endpoint(None, exclude_id=t_res.browser_id, for_source=True)
-                        else:
-                            t_res = resolve_any_endpoint(None, exclude_id=s_res.browser_id, include_storage_counts=False)
-                    return s_res, t_res
-                s_res = resolve_any_endpoint(None, for_source=True)
-                t_res = resolve_any_endpoint(
-                    None,
-                    prefer_engine=("gecko" if s_res.engine == "chromium" else None),
-                    exclude_id=(s_res.browser_id if multi else None),
-                    include_storage_counts=False,
-                )
-                return s_res, t_res
 
-            try:
                 if self.path == "/api/job_status":
                     jid = str(req.get("job_id") or "")
                     with jobs_lock:
@@ -11618,21 +11791,62 @@ def launch_local_gui(
 ) -> int:
     try:
         server, _ = create_gui_http_server(arc_path=arc_path, zen_path=zen_path, port=port)
-    except OSError:
-        if port > 0:
+    except OSError as bind_exc:
+        is_in_use = bind_exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", 10048))
+        if port > 0 and is_in_use:
             existing_url = f"http://127.0.0.1:{port}/"
+            html_probe = ""
+            probe_ver = ""
             try:
                 import urllib.request
-                with urllib.request.urlopen(existing_url, timeout=2) as resp:
-                    html_probe = resp.read(4096).decode("utf-8", errors="ignore")
-                if "browser-sessions" in html_probe:
-                    print(f"检测到本地迁移工作台已在运行，直接复用: {existing_url}", flush=True)
+                with urllib.request.urlopen(existing_url + "api/health", timeout=1.5) as h_resp:
+                    h_obj = json.loads(h_resp.read(4096).decode("utf-8", errors="ignore"))
+                    if isinstance(h_obj, dict) and h_obj.get("app") == "browser-sessions":
+                        html_probe = "browser-sessions"
+                        probe_ver = str(h_obj.get("version") or "")
+            except Exception:
+                pass
+            if not html_probe:
+                try:
+                    import urllib.request
+                    with urllib.request.urlopen(existing_url, timeout=2) as resp:
+                        html_probe = resp.read(8192).decode("utf-8", errors="ignore")
+                except Exception:
+                    html_probe = ""
+            if "browser-sessions" in html_probe:
+                if probe_ver == TOOL_VERSION or f"v{TOOL_VERSION}" in html_probe:
+                    print(f"检测到本地迁移工作台 (v{TOOL_VERSION}) 已在运行，直接复用: {existing_url}", flush=True)
                     if open_browser:
                         webbrowser.open(existing_url)
                     return 0
-            except Exception:
-                pass
-        raise
+                rebound = False
+                if os.name != "nt":
+                    lsof_bin = "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else (shutil.which("lsof") or "")
+                    if lsof_bin:
+                        try:
+                            lr = subprocess.run([lsof_bin, f"-tiTCP:{port}", "-sTCP:LISTEN"], capture_output=True, text=True, timeout=2.0)
+                            for pid_tok in (lr.stdout or "").split():
+                                if pid_tok.isdigit() and int(pid_tok) != os.getpid():
+                                    try:
+                                        os.kill(int(pid_tok), signal.SIGTERM)
+                                    except OSError:
+                                        pass
+                            for _ in range(15):
+                                time.sleep(0.1)
+                                try:
+                                    server, _ = create_gui_http_server(arc_path=arc_path, zen_path=zen_path, port=port)
+                                    rebound = True
+                                    break
+                                except OSError:
+                                    continue
+                        except Exception:
+                            rebound = False
+                if not rebound:
+                    server, _ = create_gui_http_server(arc_path=arc_path, zen_path=zen_path, port=0)
+            else:
+                raise
+        else:
+            raise
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"已启动本地可视化站点筛选迁移工作台: {url}", flush=True)
