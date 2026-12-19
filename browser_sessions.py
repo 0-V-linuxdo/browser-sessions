@@ -79,7 +79,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.1.3"
+TOOL_VERSION = "0.1.4"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -799,13 +799,18 @@ def _read_varint(buf: bytes, pos: int, limit: Optional[int] = None) -> Tuple[int
 
 
 def snappy_decompress(src: bytes) -> bytes:
-    if not src:
+    n = len(src)
+    if not n:
         return b""
-    uncomp_len, pos = _read_varint(src, 0)
+    uncomp_len, pos = _read_varint(src, 0, n)
     if uncomp_len > 32 * 1024 * 1024:
         raise ValueError(f"Oversized Snappy block ({uncomp_len} bytes)")
+    if uncomp_len == 0:
+        return b""
     out = bytearray()
-    n = len(src)
+    extend = out.extend
+    from_bytes = int.from_bytes
+    op = 0
     while pos < n:
         tag = src[pos]
         pos += 1
@@ -814,16 +819,28 @@ def snappy_decompress(src: bytes) -> bytes:
             length_code = tag >> 2
             if length_code < 60:
                 lit_len = length_code + 1
+            elif length_code == 60:
+                if pos >= n:
+                    raise ValueError("Truncated Snappy literal length")
+                lit_len = src[pos] + 1
+                pos += 1
+            elif length_code == 61:
+                if pos + 2 > n:
+                    raise ValueError("Truncated Snappy literal length")
+                lit_len = (src[pos] | (src[pos + 1] << 8)) + 1
+                pos += 2
             else:
                 extra = length_code - 59
                 if pos + extra > n:
                     raise ValueError("Truncated Snappy literal length")
-                lit_len = int.from_bytes(src[pos : pos + extra], "little") + 1
+                lit_len = from_bytes(src[pos : pos + extra], "little") + 1
                 pos += extra
-            if pos + lit_len > n:
+            end_pos = pos + lit_len
+            if end_pos > n:
                 raise ValueError("Truncated Snappy literal payload")
-            out.extend(src[pos : pos + lit_len])
-            pos += lit_len
+            extend(src[pos:end_pos])
+            pos = end_pos
+            op += lit_len
         else:
             if ttype == 1:
                 if pos >= n:
@@ -841,22 +858,23 @@ def snappy_decompress(src: bytes) -> bytes:
                 if pos + 4 > n:
                     raise ValueError("Truncated Snappy copy-4")
                 length = (tag >> 2) + 1
-                offset = int.from_bytes(src[pos : pos + 4], "little")
+                offset = from_bytes(src[pos : pos + 4], "little")
                 pos += 4
-            if offset <= 0 or offset > len(out):
+            if offset <= 0 or offset > op:
                 raise ValueError(f"Invalid Snappy offset {offset}")
-            start = len(out) - offset
+            start = op - offset
             if length <= offset:
-                out.extend(out[start : start + length])
+                extend(out[start : start + length])
             else:
                 chunk = bytes(out[start:])
                 q, r = divmod(length, offset)
                 if q:
-                    out.extend(chunk * q)
+                    extend(chunk * q)
                 if r:
-                    out.extend(chunk[:r])
-    if len(out) != uncomp_len:
-        raise ValueError(f"Snappy size mismatch: {len(out)} != {uncomp_len}")
+                    extend(chunk[:r])
+            op += length
+    if op != uncomp_len:
+        raise ValueError(f"Snappy size mismatch: {op} != {uncomp_len}")
     return bytes(out)
 
 
@@ -971,30 +989,57 @@ def _resolve_leveldb_active_files(leveldb_dir: Path) -> Optional[Tuple[Set[int],
 
 
 def _parse_sstable_block(raw_block: bytes) -> List[Tuple[bytes, bytes]]:
-    if len(raw_block) < 4:
+    blen = len(raw_block)
+    if blen < 4:
         return []
-    num_restarts = struct.unpack_from("<I", raw_block, len(raw_block) - 4)[0]
-    if num_restarts > (len(raw_block) - 4) // 4:
+    num_restarts = struct.unpack_from("<I", raw_block, blen - 4)[0]
+    if num_restarts > (blen - 4) // 4:
         return []
-    limit = len(raw_block) - 4 * (1 + num_restarts)
+    limit = blen - 4 * (1 + num_restarts)
     pos = 0
     prev_key = b""
     entries: List[Tuple[bytes, bytes]] = []
+    append = entries.append
     while pos < limit:
-        try:
-            shared, pos = _read_varint(raw_block, pos, limit)
-            non_shared, pos = _read_varint(raw_block, pos, limit)
-            val_len, pos = _read_varint(raw_block, pos, limit)
-        except ValueError:
+        b0 = raw_block[pos]
+        if b0 < 0x80:
+            shared = b0
+            pos += 1
+        else:
+            try:
+                shared, pos = _read_varint(raw_block, pos, limit)
+            except ValueError:
+                break
+        if pos >= limit:
             break
+        b1 = raw_block[pos]
+        if b1 < 0x80:
+            non_shared = b1
+            pos += 1
+        else:
+            try:
+                non_shared, pos = _read_varint(raw_block, pos, limit)
+            except ValueError:
+                break
+        if pos >= limit:
+            break
+        b2 = raw_block[pos]
+        if b2 < 0x80:
+            val_len = b2
+            pos += 1
+        else:
+            try:
+                val_len, pos = _read_varint(raw_block, pos, limit)
+            except ValueError:
+                break
         if shared > len(prev_key) or pos + non_shared + val_len > limit:
             break
-        key = prev_key[:shared] + raw_block[pos : pos + non_shared]
+        key = (prev_key[:shared] + raw_block[pos : pos + non_shared]) if shared else raw_block[pos : pos + non_shared]
         pos += non_shared
         val = raw_block[pos : pos + val_len]
         pos += val_len
         prev_key = key
-        entries.append((key, val))
+        append((key, val))
     return entries
 
 
@@ -1156,101 +1201,103 @@ def read_arc_profile_local_storage(
     if use_cache and cache_key in _LS_CACHE:
         return _LS_CACHE[cache_key]
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="arc2zen-ls-snap-"))
-    if os.name != "nt":
-        tmp_dir.chmod(0o700)
+    active_info = _resolve_leveldb_active_files(leveldb_dir)
+    spans = ((b"META:", b"META;"), (b"_http://", b"_http:/0"), (b"_https://", b"_https:/0"))
+    best: Dict[bytes, Tuple[int, int, bytes]] = {}
+
     try:
-        for entry in leveldb_dir.iterdir():
-            if entry.is_file() and entry.name != "LOCK":
-                dst = tmp_dir / entry.name
-                shutil.copyfile(entry, dst)
-                if os.name != "nt":
-                    dst.chmod(0o600)
+        dir_names = sorted(os.listdir(leveldb_dir))
+    except OSError:
+        return {}, {}
 
-        active_info = _resolve_leveldb_active_files(tmp_dir)
-        spans = ((b"META:", b"META;"), (b"_http://", b"_http:/0"), (b"_https://", b"_https:/0"))
-        best: Dict[bytes, Tuple[int, int, bytes]] = {}
-
-        for fn in sorted(os.listdir(tmp_dir)):
-            fp = tmp_dir / fn
-            if fn.endswith((".ldb", ".sst")):
-                stem = fn.rsplit(".", 1)[0]
-                if active_info is not None and stem.isdigit() and int(stem) not in active_info[0]:
+    for fn in dir_names:
+        if fn == "LOCK":
+            continue
+        fp = leveldb_dir / fn
+        if fn.endswith((".ldb", ".sst")):
+            stem = fn.rsplit(".", 1)[0]
+            if active_info is not None and stem.isdigit() and int(stem) not in active_info[0]:
+                continue
+            try:
+                raw_bytes = fp.read_bytes()
+            except OSError:
+                continue
+            records = _iter_sstable_records(raw_bytes, spans)
+        elif fn.endswith(".log"):
+            stem = fn.rsplit(".", 1)[0]
+            if active_info is not None and stem.isdigit():
+                fnum = int(stem)
+                min_log = min(active_info[1]) if active_info[1] else 0
+                if fnum < min_log and fnum not in active_info[1]:
                     continue
-                records = _iter_sstable_records(fp.read_bytes(), spans)
-            elif fn.endswith(".log"):
-                stem = fn.rsplit(".", 1)[0]
-                if active_info is not None and stem.isdigit():
-                    fnum = int(stem)
-                    min_log = min(active_info[1]) if active_info[1] else 0
-                    if fnum < min_log and fnum not in active_info[1]:
-                        continue
-                records = _iter_wal_records(fp.read_bytes())
-            else:
+            try:
+                raw_bytes = fp.read_bytes()
+            except OSError:
                 continue
+            records = _iter_wal_records(raw_bytes)
+        else:
+            continue
 
-            for seq, vtype, ukey, val in records:
-                if not (ukey.startswith(b"_http") or ukey.startswith(b"META:http")):
-                    continue
-                prev = best.get(ukey)
-                if prev is None or seq >= prev[0]:
-                    best[ukey] = (seq, vtype, val)
-
-        origin_items: Dict[str, Dict[str, str]] = {}
-        origin_ts_us: Dict[str, int] = {}
-
-        for ukey, (_, vtype, val) in best.items():
-            if vtype != 1:
+        for seq, vtype, ukey, val in records:
+            if not (ukey.startswith(b"_http") or ukey.startswith(b"META:http")):
                 continue
-            if ukey.startswith(b"META:"):
-                raw_orig = ukey[5:].decode("utf-8", errors="ignore").strip()
-                norm_orig = canonicalize_web_origin(raw_orig)
-                if norm_orig and val:
-                    try:
-                        p = 0
-                        while p < len(val):
-                            ftag, p = _read_varint(val, p)
-                            wtype = ftag & 0x07
-                            fno = ftag >> 3
-                            if wtype == 0:
-                                fval, p = _read_varint(val, p)
-                                if fno == 1 and fval > CHROMIUM_EPOCH_OFFSET_US:
-                                    origin_ts_us[norm_orig] = int(fval - CHROMIUM_EPOCH_OFFSET_US)
-                            elif wtype == 1:
-                                p += 8
-                            elif wtype == 2:
-                                sl, p = _read_varint(val, p)
-                                p += sl
-                            elif wtype == 5:
-                                p += 4
-                            else:
-                                break
-                    except Exception:
-                        pass
-                continue
+            prev = best.get(ukey)
+            if prev is None or seq >= prev[0]:
+                best[ukey] = (seq, vtype, val)
 
-            nul = ukey.find(b"\x00", 1)
-            if nul <= 1:
-                continue
-            raw_orig = ukey[1:nul].decode("utf-8", errors="ignore").strip()
+    origin_items: Dict[str, Dict[str, str]] = {}
+    origin_ts_us: Dict[str, int] = {}
+
+    for ukey, (_, vtype, val) in best.items():
+        if vtype != 1:
+            continue
+        if ukey.startswith(b"META:"):
+            raw_orig = ukey[5:].decode("utf-8", errors="ignore").strip()
             norm_orig = canonicalize_web_origin(raw_orig)
-            if not norm_orig:
-                continue
-            k_str = decode_chromium_domstorage_string(ukey[nul + 1 :])
-            v_str = decode_chromium_domstorage_string(val)
-            if k_str is None or v_str is None:
-                continue
-            origin_items.setdefault(norm_orig, {})[k_str] = v_str
+            if norm_orig and val:
+                try:
+                    p = 0
+                    while p < len(val):
+                        ftag, p = _read_varint(val, p)
+                        wtype = ftag & 0x07
+                        fno = ftag >> 3
+                        if wtype == 0:
+                            fval, p = _read_varint(val, p)
+                            if fno == 1 and fval > CHROMIUM_EPOCH_OFFSET_US:
+                                origin_ts_us[norm_orig] = int(fval - CHROMIUM_EPOCH_OFFSET_US)
+                        elif wtype == 1:
+                            p += 8
+                        elif wtype == 2:
+                            sl, p = _read_varint(val, p)
+                            p += sl
+                        elif wtype == 5:
+                            p += 4
+                        else:
+                            break
+                except Exception:
+                    pass
+            continue
 
-        origin_items = {orig: kv for orig, kv in origin_items.items() if kv}
-        result = (origin_items, origin_ts_us)
-        if use_cache:
-            if len(_LS_CACHE) >= 8:
-                _LS_CACHE.clear()
-            _LS_CACHE[cache_key] = result
-        return result
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        nul = ukey.find(b"\x00", 1)
+        if nul <= 1:
+            continue
+        raw_orig = ukey[1:nul].decode("utf-8", errors="ignore").strip()
+        norm_orig = canonicalize_web_origin(raw_orig)
+        if not norm_orig:
+            continue
+        k_str = decode_chromium_domstorage_string(ukey[nul + 1 :])
+        v_str = decode_chromium_domstorage_string(val)
+        if k_str is None or v_str is None:
+            continue
+        origin_items.setdefault(norm_orig, {})[k_str] = v_str
+
+    origin_items = {orig: kv for orig, kv in origin_items.items() if kv}
+    result = (origin_items, origin_ts_us)
+    if use_cache:
+        if len(_LS_CACHE) >= 64:
+            _LS_CACHE.clear()
+        _LS_CACHE[cache_key] = result
+    return result
 
 
 def utf16_code_unit_len(text: str) -> int:
@@ -3479,7 +3526,7 @@ def resolve_source_browser(explicit_source: Any = None) -> Tuple[ChromiumBrowser
     if installed:
         ranked = sorted(
             installed,
-            key=lambda item: _score_browser_endpoint("chromium", item[0].browser_id, item[1]),
+            key=lambda item: _score_browser_endpoint("chromium", item[0].browser_id, item[1], for_source=True),
             reverse=True,
         )
         spec, root = ranked[0]
@@ -3549,7 +3596,7 @@ def _is_safe_child_dir(root: Path, candidate: Path) -> bool:
         return False
 
 
-def discover_arc_profiles(arc_root: Path) -> List[ArcProfileInfo]:
+def discover_arc_profiles(arc_root: Path, *, include_storage_counts: bool = True) -> List[ArcProfileInfo]:
     user_data = arc_root / "User Data" if (arc_root / "User Data").is_dir() else arc_root
     info_cache: Dict[str, Any] = {}
     local_state = user_data / "Local State"
@@ -3609,26 +3656,41 @@ def discover_arc_profiles(arc_root: Path) -> List[ArcProfileInfo]:
 
         total_rows = 0
         encrypted_rows = 0
-        if cookie_db.is_file():
-          try:
-            with SQLiteSnapshot(cookie_db) as snap_db:
-                conn = SQLiteSnapshot.connect_readonly(snap_db)
+        ls_orig_cnt = 0
+        ls_key_cnt = 0
+        fb_orig_cnt = 0
+        if include_storage_counts:
+            if cookie_db.is_file():
+                q_sql = "SELECT COUNT(*), SUM(CASE WHEN LENGTH(encrypted_value) > 0 AND (value IS NULL OR value = '') THEN 1 ELSE 0 END) FROM cookies"
+                row = None
                 try:
-                    cur = conn.cursor()
-                    cur.execute(
-                        "SELECT COUNT(*), SUM(CASE WHEN LENGTH(encrypted_value) > 0 AND (value IS NULL OR value = '') THEN 1 ELSE 0 END) FROM cookies"
-                    )
-                    row = cur.fetchone()
-                    if row:
-                        total_rows = int(row[0] or 0)
-                        encrypted_rows = int(row[1] or 0)
-                finally:
-                    conn.close()
-          except Exception:
-            pass
+                    uri = cookie_db.resolve().as_uri() + "?mode=ro"
+                    c_ro = sqlite3.connect(uri, uri=True, timeout=0.15)
+                    try:
+                        row = c_ro.execute(q_sql).fetchone()
+                    finally:
+                        c_ro.close()
+                except sqlite3.OperationalError:
+                    try:
+                        with SQLiteSnapshot(cookie_db) as snap_db:
+                            conn = SQLiteSnapshot.connect_readonly(snap_db)
+                            try:
+                                row = conn.execute(q_sql).fetchone()
+                            finally:
+                                conn.close()
+                    except Exception:
+                        row = None
+                except Exception:
+                    row = None
+                if row:
+                    total_rows = int(row[0] or 0)
+                    encrypted_rows = int(row[1] or 0)
 
-        ls_origins_preview, _ = read_arc_profile_local_storage(prof_dir)
-        fb_origins_preview, _ = read_arc_profile_firebase_auth(prof_dir)
+            ls_origins_preview, _ = read_arc_profile_local_storage(prof_dir)
+            fb_origins_preview, _ = read_arc_profile_firebase_auth(prof_dir)
+            ls_orig_cnt = len(ls_origins_preview)
+            ls_key_cnt = sum(len(kv) for kv in ls_origins_preview.values())
+            fb_orig_cnt = len(fb_origins_preview)
         profiles.append(
             ArcProfileInfo(
                 dir_name=dir_name,
@@ -3639,9 +3701,9 @@ def discover_arc_profiles(arc_root: Path) -> List[ArcProfileInfo]:
                 space_names=spaces_by_profile.get(dir_name, []),
                 total_rows=total_rows,
                 encrypted_rows=encrypted_rows,
-                ls_origins_count=len(ls_origins_preview),
-                ls_keys_count=sum(len(kv) for kv in ls_origins_preview.values()),
-                firebase_idb_origins_count=len(fb_origins_preview),
+                ls_origins_count=ls_orig_cnt,
+                ls_keys_count=ls_key_cnt,
+                firebase_idb_origins_count=fb_orig_cnt,
             )
         )
 
@@ -4246,18 +4308,26 @@ def _find_zen_main_pids() -> List[int]:
     return _find_gecko_main_pids(GECKO_SPECS_BY_ID["zen"])
 
 
+def _is_gecko_profile_locked(zen_profile_path: Optional[Path]) -> bool:
+    if zen_profile_path is None:
+        return False
+    lock_symlink = zen_profile_path / "lock"
+    if lock_symlink.is_symlink():
+        try:
+            target = os.readlink(lock_symlink)
+            if ":+" in target:
+                if _is_pid_alive_not_zombie(int(target.split(":+", 1)[1])):
+                    return True
+        except (ValueError, OSError):
+            pass
+    return False
+
+
 def is_zen_running(zen_profile_path: Optional[Path] = None) -> bool:
     spec = infer_gecko_browser_spec(zen_profile_path)
     if zen_profile_path is not None:
-        lock_symlink = zen_profile_path / "lock"
-        if lock_symlink.is_symlink():
-            try:
-                target = os.readlink(lock_symlink)
-                if ":+" in target:
-                    if _is_pid_alive_not_zombie(int(target.split(":+", 1)[1])):
-                        return True
-            except (ValueError, OSError):
-                pass
+        if _is_gecko_profile_locked(zen_profile_path):
+            return True
         try:
             resolved_prof = zen_profile_path.expanduser().resolve()
             in_default_root = any(
@@ -5083,7 +5153,18 @@ def parse_container_map_arg(raw_arg: Optional[str]) -> Dict[str, int]:
 
 def select_zen_profile(zen_profiles: Sequence[ZenProfileInfo], selector: Optional[str] = None) -> ZenProfileInfo:
     if not selector:
-        return next((p for p in zen_profiles if p.is_default), zen_profiles[0])
+        def _gecko_prof_rank(zp: ZenProfileInfo) -> Tuple[int, int, float]:
+            locked = 1 if _is_gecko_profile_locked(zp.path) else 0
+            is_def = 1 if zp.is_default else 0
+            mt = 0.0
+            for cand in (zp.path / "cookies.sqlite-wal", zp.cookies_db_path, zp.path / "prefs.js"):
+                try:
+                    mt = max(mt, cand.stat().st_mtime)
+                except OSError:
+                    pass
+            return (locked, is_def, mt)
+
+        return max(zen_profiles, key=_gecko_prof_rank)
     needle = selector.strip().lower()
     for p in zen_profiles:
         if needle in (p.name.lower(), p.path.name.lower(), str(p.path).lower()):
@@ -5804,6 +5885,36 @@ def _parse_gecko_storage_origin_dir_name(dir_name: str) -> Optional[Tuple[str, i
     return (norm, cid) if norm else None
 
 
+_GECKO_LS_CACHE: Dict[Tuple[str, int, int], Tuple[Dict[int, Dict[str, Dict[str, str]]], Dict[int, Dict[str, int]]]] = {}
+
+
+def _read_gecko_lsng_rows_fast(ls_db: Path) -> List[Tuple[Any, Any, Any, Any]]:
+    def _query(conn: sqlite3.Connection) -> List[Tuple[Any, Any, Any, Any]]:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(data)").fetchall()}
+        has_comp = "compression_type" in cols
+        has_conv = "conversion_type" in cols
+        sel_sql = (
+            f"SELECT key, {'conversion_type' if has_conv else '1'}, "
+            f"{'compression_type' if has_comp else '0'}, value FROM data"
+        )
+        return conn.execute(sel_sql).fetchall()
+
+    try:
+        uri = ls_db.resolve().as_uri() + "?mode=ro"
+        conn_ro = sqlite3.connect(uri, uri=True, timeout=0.1)
+        try:
+            return _query(conn_ro)
+        finally:
+            conn_ro.close()
+    except sqlite3.OperationalError:
+        with SQLiteSnapshot(ls_db, prefix="c2f-gls-") as snap:
+            conn_sn = SQLiteSnapshot.connect_readonly(snap)
+            try:
+                return _query(conn_sn)
+            finally:
+                conn_sn.close()
+
+
 def read_gecko_profile_local_storage(
     zen_profile_dir: Path,
 ) -> Tuple[Dict[int, Dict[str, Dict[str, str]]], Dict[int, Dict[str, int]]]:
@@ -5814,6 +5925,8 @@ def read_gecko_profile_local_storage(
     if not default_root.is_dir():
         return ls_by_cid, ts_by_cid
 
+    entries_valid: List[Tuple[Path, str, int, Path, int]] = []
+    max_mtime_ns = 0
     for entry in sorted(default_root.iterdir(), key=lambda p: p.name):
         try:
             if not entry.is_dir():
@@ -5825,9 +5938,27 @@ def read_gecko_profile_local_storage(
             continue
         orig_url, cid = parsed
         ls_db = entry / "ls" / "data.sqlite"
-        if not ls_db.is_file():
+        try:
+            st_db = ls_db.stat()
+        except OSError:
             continue
+        db_mt_ns = st_db.st_mtime_ns
+        wal_p = entry / "ls" / "data.sqlite-wal"
+        try:
+            if wal_p.is_file():
+                db_mt_ns = max(db_mt_ns, wal_p.stat().st_mtime_ns)
+        except OSError:
+            pass
+        if db_mt_ns > max_mtime_ns:
+            max_mtime_ns = db_mt_ns
+        entries_valid.append((entry, orig_url, cid, ls_db, int(st_db.st_mtime * 1_000_000)))
 
+    cache_sig = (str(default_root.resolve()), len(entries_valid), max_mtime_ns)
+    cached_res = _GECKO_LS_CACHE.get(cache_sig)
+    if cached_res is not None:
+        return cached_res
+
+    for entry, orig_url, cid, ls_db, db_ts_us in entries_valid:
         orig_ts = 0
         mv2 = entry / ".metadata-v2"
         if mv2.is_file():
@@ -5838,39 +5969,24 @@ def read_gecko_profile_local_storage(
             except Exception:
                 orig_ts = 0
         if orig_ts <= 0:
-            try:
-                orig_ts = int(ls_db.stat().st_mtime * 1_000_000)
-            except OSError:
-                orig_ts = 0
+            orig_ts = db_ts_us
 
         kv: Dict[str, str] = {}
         try:
-            with SQLiteSnapshot(ls_db, prefix="c2f-gls-") as snap:
-                conn = SQLiteSnapshot.connect_readonly(snap)
-                try:
-                    cols = {r[1] for r in conn.execute("PRAGMA table_info(data)").fetchall()}
-                    has_comp = "compression_type" in cols
-                    has_conv = "conversion_type" in cols
-                    sel_sql = (
-                        f"SELECT key, {'conversion_type' if has_conv else '1'}, "
-                        f"{'compression_type' if has_comp else '0'}, value FROM data"
-                    )
-                    for k_str, conv_t, comp_t, val_blob in conn.execute(sel_sql).fetchall():
-                        if k_str is None:
-                            continue
-                        raw_b = bytes(val_blob) if val_blob is not None else b""
-                        if int(comp_t or 0) == 1 and raw_b:
-                            raw_b = snappy_decompress(raw_b)
-                        if int(conv_t if conv_t is not None else 1) == 0:
-                            v_str = raw_b.decode("utf-16-le", errors="surrogatepass")
-                        else:
-                            try:
-                                v_str = raw_b.decode("utf-8")
-                            except UnicodeDecodeError:
-                                v_str = raw_b.decode("latin-1")
-                        kv[str(k_str)] = v_str
-                finally:
-                    conn.close()
+            for k_str, conv_t, comp_t, val_blob in _read_gecko_lsng_rows_fast(ls_db):
+                if k_str is None:
+                    continue
+                raw_b = bytes(val_blob) if val_blob is not None else b""
+                if int(comp_t or 0) == 1 and raw_b:
+                    raw_b = snappy_decompress(raw_b)
+                if int(conv_t if conv_t is not None else 1) == 0:
+                    v_str = raw_b.decode("utf-16-le", errors="surrogatepass")
+                else:
+                    try:
+                        v_str = raw_b.decode("utf-8")
+                    except UnicodeDecodeError:
+                        v_str = raw_b.decode("latin-1")
+                kv[str(k_str)] = v_str
         except Exception:
             continue
 
@@ -5878,6 +5994,9 @@ def read_gecko_profile_local_storage(
             ls_by_cid.setdefault(cid, {})[orig_url] = kv
             ts_by_cid.setdefault(cid, {})[orig_url] = orig_ts
 
+    if len(_GECKO_LS_CACHE) >= 8:
+        _GECKO_LS_CACHE.clear()
+    _GECKO_LS_CACHE[cache_sig] = (ls_by_cid, ts_by_cid)
     return ls_by_cid, ts_by_cid
 
 
@@ -6181,6 +6300,44 @@ def _cleanup_dead_chromium_locks(root_or_profile_path: Optional[Path]) -> None:
             pass
 
 
+def _mark_chromium_clean_exit(root_path: Path) -> None:
+    ud = root_path / "User Data" if (root_path / "User Data").is_dir() else root_path
+    ls_path = ud / "Local State"
+    if ls_path.is_file() and not ls_path.is_symlink():
+        try:
+            if ls_path.stat().st_size <= 16 * 1024 * 1024:
+                ls_obj = json.loads(ls_path.read_text(encoding="utf-8"))
+                stab = ls_obj.get("user_experience_metrics", {}).get("stability")
+                if isinstance(stab, dict) and stab.get("exited_cleanly") is False:
+                    stab["exited_cleanly"] = True
+                    tmp_ls = ls_path.with_name(f".LocalState.tmp.{os.getpid()}")
+                    tmp_ls.write_text(json.dumps(ls_obj, ensure_ascii=False), encoding="utf-8")
+                    os.replace(tmp_ls, ls_path)
+        except Exception:
+            pass
+    pdirs = [d for d in ([ud / "Default"] + sorted(ud.glob("Profile *"))) if d.is_dir()][:12]
+    for pd in pdirs:
+        pref_p = pd / "Preferences"
+        if not pref_p.is_file() or pref_p.is_symlink():
+            continue
+        try:
+            if pref_p.stat().st_size > 16 * 1024 * 1024:
+                continue
+            pref_obj = json.loads(pref_p.read_text(encoding="utf-8"))
+            prof_sec = pref_obj.get("profile")
+            if isinstance(prof_sec, dict) and (
+                prof_sec.get("exit_type") not in (None, "Normal")
+                or prof_sec.get("exited_cleanly") is False
+            ):
+                prof_sec["exit_type"] = "Normal"
+                prof_sec["exited_cleanly"] = True
+                tmp_pf = pref_p.with_name(f".Preferences.tmp.{os.getpid()}")
+                tmp_pf.write_text(json.dumps(pref_obj, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp_pf, pref_p)
+        except Exception:
+            continue
+
+
 def quit_chromium_gracefully(
     root_or_profile_path: Path,
     spec: Optional[ChromiumBrowserSpec] = None,
@@ -6204,6 +6361,7 @@ def quit_chromium_gracefully(
     while time.monotonic() < deadline:
         if not is_chromium_running(root_p, eff_spec):
             _cleanup_dead_chromium_locks(root_p)
+            _mark_chromium_clean_exit(root_p)
             return launch_hint
         time.sleep(0.35)
     raise MigrationError(f"等待 {eff_spec.display_name} 退出超时，请手动关闭该浏览器后重试。", "target_running")
@@ -7555,7 +7713,16 @@ def _identify_browser_id_from_exec_or_app(exec_or_app_path: str) -> Optional[str
     return exe_map.get(base)
 
 
+_SYS_DEFAULT_BROWSER_CACHE: Tuple[float, Optional[str]] = (0.0, None)
+_RUNNING_BROWSERS_CACHE: Tuple[float, Set[str]] = (0.0, set())
+
+
 def _detect_system_default_browser_id() -> Optional[str]:
+    global _SYS_DEFAULT_BROWSER_CACHE
+    now_mono = time.monotonic()
+    if now_mono - _SYS_DEFAULT_BROWSER_CACHE[0] < 5.0:
+        return _SYS_DEFAULT_BROWSER_CACHE[1]
+    detected: Optional[str] = None
     if sys.platform == "darwin":
         try:
             import plistlib
@@ -7592,13 +7759,19 @@ def _detect_system_default_browser_id() -> Optional[str]:
                     if h.get("LSHandlerURLScheme") in ("https", "http") or h.get("LSHandlerContentType") == "public.html":
                         role = str(h.get("LSHandlerRoleAll") or "").strip().lower()
                         if role in bundle_map:
-                            return bundle_map[role]
+                            detected = bundle_map[role]
+                            break
         except Exception:
             pass
-    return None
+    _SYS_DEFAULT_BROWSER_CACHE = (now_mono, detected)
+    return detected
 
 
 def _snapshot_running_browser_ids() -> Set[str]:
+    global _RUNNING_BROWSERS_CACHE
+    now_mono = time.monotonic()
+    if now_mono - _RUNNING_BROWSERS_CACHE[0] < 0.75:
+        return set(_RUNNING_BROWSERS_CACHE[1])
     running: Set[str] = set()
     if sys.platform == "darwin":
         try:
@@ -7617,22 +7790,30 @@ def _snapshot_running_browser_ids() -> Set[str]:
         for c_spec in CHROMIUM_BROWSER_SPECS:
             if _find_chromium_main_pids(c_spec):
                 running.add(c_spec.browser_id)
+    _RUNNING_BROWSERS_CACHE = (now_mono, set(running))
     return running
 
 
 def _endpoint_recent_activity_mtime(engine: str, root_path: Path) -> float:
     best = 0.0
-    candidates: List[Path] = []
+    candidates: List[Path] = [root_path]
     if engine == "chromium":
         ud = root_path / "User Data" if (root_path / "User Data").is_dir() else root_path
-        candidates.extend([
-            ud / "Default" / "Network" / "Cookies",
-            ud / "Default" / "Network" / "Cookies-wal",
-            ud / "Default" / "Cookies",
-            ud / "Default" / "Cookies-wal",
-            ud / "Default" / "Preferences",
-            ud / "Local State",
-        ])
+        candidates.append(ud / "Local State")
+        pdirs = [ud / "Default"]
+        try:
+            pdirs.extend(sorted(ud.glob("Profile *"))[:12])
+        except OSError:
+            pass
+        for pd in pdirs:
+            if pd.is_dir():
+                candidates.extend([
+                    pd / "Network" / "Cookies",
+                    pd / "Network" / "Cookies-wal",
+                    pd / "Cookies",
+                    pd / "Cookies-wal",
+                    pd / "Preferences",
+                ])
     else:
         candidates.extend([
             root_path / "cookies.sqlite",
@@ -7658,19 +7839,125 @@ def _endpoint_recent_activity_mtime(engine: str, root_path: Path) -> float:
     return best
 
 
+def _quick_sqlite_row_count(db_path: Path, table: str) -> int:
+    if table not in ("cookies", "moz_cookies"):
+        return 0
+    try:
+        st = db_path.stat()
+        if st.st_size < 4096:
+            return 0
+    except OSError:
+        return 0
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=0.15)
+        try:
+            row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+            return int(row[0]) if row and row[0] is not None else 0
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        try:
+            with SQLiteSnapshot(db_path) as snap:
+                conn2 = SQLiteSnapshot.connect_readonly(snap)
+                try:
+                    row = conn2.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+                    return int(row[0]) if row and row[0] is not None else 0
+                finally:
+                    conn2.close()
+        except Exception:
+            return 0
+    except Exception:
+        return 0
+
+
+def _endpoint_session_richness(engine: str, root_path: Path) -> Tuple[int, int, int]:
+    ck_total = 0
+    ls_signal = 0
+    if engine == "chromium":
+        ud = root_path / "User Data" if (root_path / "User Data").is_dir() else root_path
+        pdirs = [ud / "Default"]
+        try:
+            pdirs.extend(sorted(ud.glob("Profile *"))[:12])
+        except OSError:
+            pass
+        for pd in pdirs:
+            if not pd.is_dir():
+                continue
+            cdb = pd / "Network" / "Cookies"
+            if not cdb.is_file():
+                cdb = pd / "Cookies"
+            if cdb.is_file():
+                ck_total += _quick_sqlite_row_count(cdb, "cookies")
+            lsd = pd / "Local Storage" / "leveldb"
+            if lsd.is_dir():
+                try:
+                    for f in lsd.iterdir():
+                        if f.suffix in (".ldb", ".sst"):
+                            ls_signal += 2
+                        elif f.suffix == ".log" and f.stat().st_size > 4096:
+                            ls_signal += 1
+                except OSError:
+                    pass
+    else:
+        g_dirs: List[Path] = []
+        if (root_path / "cookies.sqlite").is_file() or (root_path / "storage" / "default").is_dir():
+            g_dirs.append(root_path)
+        profs_sub = root_path / "Profiles"
+        if profs_sub.is_dir():
+            try:
+                g_dirs.extend([d for d in sorted(profs_sub.iterdir()) if d.is_dir()][:12])
+            except OSError:
+                pass
+        if not g_dirs:
+            try:
+                g_dirs.extend([d for d in sorted(root_path.iterdir()) if d.is_dir() and ((d / "cookies.sqlite").is_file() or (d / "prefs.js").is_file())][:12])
+            except OSError:
+                pass
+        for gd in g_dirs:
+            cdb = gd / "cookies.sqlite"
+            if cdb.is_file():
+                ck_total += _quick_sqlite_row_count(cdb, "moz_cookies")
+            sd = gd / "storage" / "default"
+            if sd.is_dir():
+                try:
+                    ls_signal += sum(1 for d in sd.iterdir() if d.name.startswith(("https+++", "http+++")))
+                except OSError:
+                    pass
+    is_meaningful = 1 if (ck_total >= 5 or ls_signal >= 2) else 0
+    is_rich = 1 if (ck_total >= 25 or ls_signal >= 6) else 0
+    weight = ck_total * 2 + ls_signal * 5
+    return (is_meaningful, is_rich, weight)
+
+
+_ENDPOINT_RICHNESS_CACHE: Dict[Tuple[str, str, int], Tuple[int, int, int]] = {}
+
+
 def _score_browser_endpoint(
     engine: str,
     browser_id: str,
     root_path: Path,
     running_ids: Optional[Set[str]] = None,
     sys_default_id: Optional[str] = None,
-) -> Tuple[int, int, float]:
+    *,
+    for_source: bool = False,
+) -> Tuple[int, int, int, int, float, float]:
     r_ids = running_ids if running_ids is not None else _snapshot_running_browser_ids()
     d_id = sys_default_id if sys_default_id is not None else _detect_system_default_browser_id()
     is_run = 1 if browser_id in r_ids else 0
     is_def = 1 if (d_id and browser_id == d_id) else 0
     mtime = _endpoint_recent_activity_mtime(engine, root_path)
-    return (is_run, is_def, mtime)
+    r_key = (engine, str(root_path), int(mtime * 1000))
+    cached_rich = _ENDPOINT_RICHNESS_CACHE.get(r_key)
+    if cached_rich is None:
+        cached_rich = _endpoint_session_richness(engine, root_path)
+        if len(_ENDPOINT_RICHNESS_CACHE) >= 64:
+            _ENDPOINT_RICHNESS_CACHE.clear()
+        _ENDPOINT_RICHNESS_CACHE[r_key] = cached_rich
+    is_meaningful, is_rich, weight = cached_rich
+    if for_source:
+        return (is_meaningful, is_rich, is_run, is_def, float(weight), mtime)
+    return (is_run, is_def, is_meaningful, is_rich, float(weight), mtime)
 
 
 def _detect_http_request_browser_id(
@@ -7796,15 +8083,15 @@ def _detect_http_request_browser_id(
     return None
 
 
-def discover_all_browser_endpoints() -> List[Dict[str, str]]:
+def discover_all_browser_endpoints(*, for_source: bool = False) -> List[Dict[str, str]]:
     running_ids = _snapshot_running_browser_ids()
     sys_def_id = _detect_system_default_browser_id()
-    scored: List[Tuple[Tuple[int, int, float], Dict[str, str]]] = []
+    scored: List[Tuple[Tuple[int, int, int, int, float, float], Dict[str, str]]] = []
     for c_spec, c_root in discover_installed_chromium_browsers():
-        score = _score_browser_endpoint("chromium", c_spec.browser_id, c_root, running_ids, sys_def_id)
+        score = _score_browser_endpoint("chromium", c_spec.browser_id, c_root, running_ids, sys_def_id, for_source=for_source)
         scored.append((score, {"id": c_spec.browser_id, "name": c_spec.display_name, "engine": "chromium", "root": str(c_root)}))
     for g_spec, g_root, _ in discover_installed_gecko_browsers():
-        score = _score_browser_endpoint("gecko", g_spec.browser_id, g_root, running_ids, sys_def_id)
+        score = _score_browser_endpoint("gecko", g_spec.browser_id, g_root, running_ids, sys_def_id, for_source=for_source)
         scored.append((score, {"id": g_spec.browser_id, "name": g_spec.display_name, "engine": "gecko", "root": str(g_root)}))
     scored.sort(key=lambda item: item[0], reverse=True)
     return [item[1] for item in scored]
@@ -7848,14 +8135,21 @@ def _normalize_browser_id_alias(raw: str) -> str:
     return alias_map.get(compact, s)
 
 
-def resolve_any_endpoint(selector: Any = None, *, prefer_engine: Optional[str] = None, exclude_id: Optional[str] = None) -> ResolvedEndpoint:
+def resolve_any_endpoint(
+    selector: Any = None,
+    *,
+    prefer_engine: Optional[str] = None,
+    exclude_id: Optional[str] = None,
+    for_source: bool = False,
+    include_storage_counts: bool = True,
+) -> ResolvedEndpoint:
     if selector:
         sel_str = str(selector).strip()
         low = _normalize_browser_id_alias(sel_str)
         p_cand = Path(sel_str).expanduser()
         if low in CHROMIUM_SPECS_BY_ID and not p_cand.exists():
             c_spec, c_root = resolve_source_browser(low)
-            c_profs = discover_arc_profiles(c_root)
+            c_profs = discover_arc_profiles(c_root, include_storage_counts=include_storage_counts)
             return ResolvedEndpoint("chromium", c_spec.browser_id, c_spec.display_name, c_root, chromium_spec=c_spec, chromium_profiles=c_profs)
         if low in GECKO_SPECS_BY_ID and not p_cand.exists():
             g_spec, g_profs = resolve_target_browser_profiles(low)
@@ -7870,31 +8164,70 @@ def resolve_any_endpoint(selector: Any = None, *, prefer_engine: Optional[str] =
                 return ResolvedEndpoint("gecko", str(rp), g_spec.display_name, rp, gecko_spec=g_spec, gecko_profiles=g_profs)
             if ((rp / "Network" / "Cookies").is_file() or (rp / "Cookies").is_file() or (rp / "Preferences").is_file()) and not (rp / "Default").is_dir() and not (rp / "User Data").is_dir():
                 c_spec = infer_chromium_browser_spec(rp.parent)
-                all_p = discover_arc_profiles(rp.parent)
+                all_p = discover_arc_profiles(rp.parent, include_storage_counts=include_storage_counts)
                 matched_p = [x for x in all_p if x.profile_dir.resolve() == rp] or all_p
                 return ResolvedEndpoint("chromium", str(rp.parent), c_spec.display_name, rp.parent, chromium_spec=c_spec, chromium_profiles=matched_p)
             c_spec, c_root = resolve_source_browser(rp)
-            c_profs = discover_arc_profiles(c_root)
+            c_profs = discover_arc_profiles(c_root, include_storage_counts=include_storage_counts)
             return ResolvedEndpoint("chromium", str(c_root), c_spec.display_name, c_root, chromium_spec=c_spec, chromium_profiles=c_profs)
 
         raise MigrationError(f"未找到指定的浏览器或路径: {sel_str}", "browser_not_found")
 
-    all_eps = discover_all_browser_endpoints()
+    all_eps = discover_all_browser_endpoints(for_source=for_source)
     if prefer_engine:
         pref = [e for e in all_eps if e["engine"] == prefer_engine and e["id"] != exclude_id]
         if pref:
-            return resolve_any_endpoint(pref[0]["id"])
+            return resolve_any_endpoint(pref[0]["id"], for_source=for_source, include_storage_counts=include_storage_counts)
     non_excl = [e for e in all_eps if e["id"] != exclude_id]
     if non_excl:
-        return resolve_any_endpoint(non_excl[0]["id"])
+        return resolve_any_endpoint(non_excl[0]["id"], for_source=for_source, include_storage_counts=include_storage_counts)
     if all_eps:
-        return resolve_any_endpoint(all_eps[0]["id"])
+        return resolve_any_endpoint(all_eps[0]["id"], for_source=for_source, include_storage_counts=include_storage_counts)
     raise MigrationError("本地未检测到任何受支持的 Chromium 或 Firefox/Gecko 浏览器目录。", "browser_not_found")
+
+
+def _chromium_profile_activity_mtime(prof: ArcProfileInfo) -> float:
+    best = 0.0
+    for cand in (
+        prof.profile_dir / "Network" / "Cookies-wal",
+        prof.profile_dir / "Cookies-wal",
+        prof.cookies_db_path,
+        prof.profile_dir / "Preferences",
+        prof.profile_dir / "Local Storage" / "leveldb",
+    ):
+        try:
+            best = max(best, cand.stat().st_mtime)
+        except OSError:
+            pass
+    return best
 
 
 def select_chromium_profile(profiles: Sequence[ArcProfileInfo], selector: Optional[str] = None) -> ArcProfileInfo:
     if not selector:
-        return next((p for p in profiles if p.dir_name == "Default"), profiles[0])
+        if len(profiles) <= 1:
+            return profiles[0]
+        by_dir = {p.dir_name: p for p in profiles}
+        ls_path = profiles[0].profile_dir.parent / "Local State"
+        if ls_path.is_file() and not ls_path.is_symlink():
+            try:
+                if ls_path.stat().st_size <= 16 * 1024 * 1024:
+                    ls_obj = json.loads(ls_path.read_text(encoding="utf-8"))
+                    prof_meta = ls_obj.get("profile") or {}
+                    last_used = prof_meta.get("last_used")
+                    if isinstance(last_used, str) and last_used in by_dir:
+                        return by_dir[last_used]
+                    last_active = prof_meta.get("last_active_profiles")
+                    if isinstance(last_active, list):
+                        act_cands = [by_dir[d] for d in last_active if isinstance(d, str) and d in by_dir]
+                        if act_cands:
+                            return max(act_cands, key=_chromium_profile_activity_mtime)
+            except Exception:
+                pass
+        default_prof = by_dir.get("Default")
+        best_prof = max(profiles, key=_chromium_profile_activity_mtime)
+        if default_prof is not None and _chromium_profile_activity_mtime(best_prof) <= _chromium_profile_activity_mtime(default_prof):
+            return default_prof
+        return best_prof if _chromium_profile_activity_mtime(best_prof) > 0 else (default_prof or profiles[0])
     needle = str(selector).strip().lower()
     for p in profiles:
         if needle in (p.dir_name.lower(), p.display_name.lower(), str(p.profile_dir).lower()):
@@ -8247,7 +8580,7 @@ def export_sessions_to_bundle_dict(
     auto_link_sso: bool = True,
     explicit_passphrase: Optional[str] = None,
 ) -> Dict[str, Any]:
-    src_ep = resolve_any_endpoint(source_selector)
+    src_ep = resolve_any_endpoint(source_selector, for_source=True)
     if auto_link_sso and domain_filters:
         domain_filters = expand_domain_filters_with_sso(domain_filters)
 
@@ -8525,17 +8858,42 @@ def run_universal_session_migration(
     target_explicit_passphrase: Optional[str] = None,
 ) -> ImportRunReport:
     """Universal 4-Way Session Migrator: (Chromium | Gecko | Bundle) -> (Chromium | Gecko)."""
-    src_ep = None if bundle_data is not None else resolve_any_endpoint(source_selector)
-    tgt_ep = resolve_any_endpoint(
-        target_selector,
-        prefer_engine=("gecko" if (src_ep and src_ep.engine == "chromium") else None),
-        exclude_id=(src_ep.browser_id if (src_ep and not target_selector) else None),
-    )
+    if bundle_data is not None:
+        src_ep = None
+        tgt_ep = resolve_any_endpoint(target_selector, prefer_engine=("gecko" if not target_selector else None))
+    elif source_selector and not target_selector:
+        src_ep = resolve_any_endpoint(source_selector, for_source=True)
+        tgt_ep = resolve_any_endpoint(
+            None,
+            prefer_engine=("gecko" if src_ep.engine == "chromium" else None),
+            exclude_id=src_ep.browser_id,
+        )
+    elif target_selector and not source_selector:
+        tgt_ep = resolve_any_endpoint(target_selector)
+        src_ep = resolve_any_endpoint(None, exclude_id=tgt_ep.browser_id, for_source=True)
+    elif source_selector and target_selector:
+        src_ep = resolve_any_endpoint(source_selector, for_source=True)
+        tgt_ep = resolve_any_endpoint(target_selector)
+    else:
+        src_ep = resolve_any_endpoint(None, for_source=True)
+        tgt_ep = resolve_any_endpoint(
+            None,
+            prefer_engine=("gecko" if src_ep.engine == "chromium" else None),
+            exclude_id=src_ep.browser_id,
+        )
+
+    if (
+        bundle_data is None
+        and src_ep is not None
+        and (not source_selector or not target_selector)
+        and src_ep.browser_id == tgt_ep.browser_id
+    ):
+        raise MigrationError("来源浏览器与目标浏览器不能相同。", "same_browser")
 
     if bundle_data is None and src_ep is not None and src_ep.engine == "chromium" and tgt_ep.engine == "gecko":
         return _run_chromium_to_gecko_migration(
-            arc_path=source_selector,
-            zen_path=target_selector,
+            arc_path=(str(source_selector) if source_selector else src_ep.browser_id),
+            zen_path=(str(target_selector) if target_selector else tgt_ep.browser_id),
             zen_profile_selector=target_profile_selector,
             arc_profile_filters=source_profile_filters,
             domain_filters=domain_filters,
@@ -9910,7 +10268,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
     (scan.zen_profiles || []).forEach(function(zp) {
       const opt = document.createElement("option");
       opt.value = zp.path;
-      opt.textContent = zp.name + " · Schema v" + zp.schema_version;
+      opt.textContent = zp.name + " · Schema v" + zp.schema_version + (zp.running ? " · 使用中" : "");
       if (zp.path === scan.selected_zen_path) opt.selected = true;
       sel.appendChild(opt);
     });
@@ -9929,7 +10287,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
     const stxt = document.getElementById("zenStatusText");
     if (scan.zen_running) {
       dot.className = "status-dot is-warn";
-      stxt.textContent = currentTargetName + " 运行中";
+      stxt.textContent = currentTargetName + ((currentViewerId && currentTargetId === currentViewerId) ? " 运行中 · 当前窗口" : " 运行中");
     } else {
       dot.className = "status-dot is-ok";
       stxt.textContent = currentTargetName + " 已关闭";
@@ -10058,7 +10416,13 @@ function renderSitesTable() {
   const tbody = document.getElementById("sitesBody");
   const master = document.getElementById("masterCheck");
   if (!filtered.length) {
-    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">当前筛选条件下无匹配站点</td></tr>';
+    let emptyMsg = "当前筛选条件下无匹配站点";
+    if (!allSites.length && !loadedBundleData) {
+      emptyMsg = (currentSourceId && currentSourceId === currentTargetId)
+        ? "本地仅检测到一款浏览器，可点击上方「加载会话文件...」导入会话包"
+        : "当前来源浏览器暂无可迁移的站点会话，可在左上角切换其他来源浏览器或加载会话文件";
+    }
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + emptyMsg + '</td></tr>';
     master.checked = false;
     updateSummaryBar();
     return;
@@ -10223,6 +10587,74 @@ function setBusy(state, isDry) {
   updateSummaryBar();
 }
 
+function confirmTargetQuitIfNeeded(actionText) {
+  const autoQuit = document.getElementById("autoQuitZen").checked;
+  if (!currentTargetRunning || !autoQuit) return true;
+  if (currentViewerId && currentTargetId === currentViewerId) {
+    return window.confirm(
+      "目标浏览器「" + currentTargetName + "」正是当前打开本页面的浏览器。\n\n" +
+      "确认后将短暂关闭当前浏览器以安全" + actionText + "，完成后会自动重启并恢复结果报告页面。是否继续？"
+    );
+  }
+  return window.confirm(
+    "目标浏览器「" + currentTargetName + "」正在后台运行。\n\n" +
+    "确认后将自动关闭该浏览器完成" + actionText + "，并在完成后自动重启（不影响当前窗口）。是否继续？"
+  );
+}
+
+function markPendingSelfJob(jobId) {
+  if (!jobId) return;
+  try { sessionStorage.setItem("bs_pending_job_id", jobId); } catch (e) {}
+  try { localStorage.setItem("bs_last_pending_job", JSON.stringify({ id: jobId, ts: Date.now() })); } catch (e) {}
+}
+
+function clearPendingSelfJob(jobId) {
+  try { sessionStorage.removeItem("bs_pending_job_id"); } catch (e) {}
+  try {
+    if (jobId) localStorage.setItem("bs_consumed_job_id", jobId);
+    localStorage.removeItem("bs_last_pending_job");
+  } catch (e) {}
+}
+
+async function pollLiveSelfJobUntilExitOrDone(jobId, fallbackSiteCount) {
+  markPendingSelfJob(jobId);
+  for (let i = 0; i < 120; i++) {
+    await new Promise(function(r) { setTimeout(r, 350); });
+    let st = null;
+    try {
+      st = await api("/api/job_status", { job_id: jobId });
+    } catch (e) {
+      continue;
+    }
+    if (!st || st.status === "running") continue;
+    clearPendingSelfJob(jobId);
+    if (st.status === "not_found") {
+      setBusy(false, false);
+      return;
+    }
+    if (st.status === "error") {
+      setBusy(false, false);
+      showNotice("error", st.error || "执行失败。");
+      return;
+    }
+    if (st.kind === "import" && st.report) {
+      await refreshAll(st.target_profile || document.getElementById("zenProfile").value, st.source_browser || currentSourceId || null, st.target_browser || currentTargetId || null);
+      const tName = st.target_name || currentTargetName;
+      const rNote = st.report.target_relaunched ? ("，已自动重启 " + tName) : "";
+      showNotice("ok", "迁移完成：所选 " + (st.site_count || fallbackSiteCount || 0) + " 个站点的 Cookie 与 Local Storage 已写入并通过完整性自检" + rNote + "。");
+      renderReportPanel(st.report, st.site_count || fallbackSiteCount || 0);
+    } else if (st.kind === "rollback") {
+      await refreshAll(st.target_profile || document.getElementById("zenProfile").value, currentSourceId || null, st.target_browser || currentTargetId || null);
+      const tName = st.target_name || currentTargetName;
+      const rbNote = st.target_relaunched ? ("（已自动重启 " + tName + "）") : "";
+      showNotice("ok", "已无损恢复至最近备份: " + (st.restored_from || "") + rbNote);
+    }
+    setBusy(false, false);
+    return;
+  }
+  setBusy(false, false);
+}
+
 async function executeMigration(dryRun) {
   if (busy) return;
   const profs = getCheckedProfiles();
@@ -10231,12 +10663,14 @@ async function executeMigration(dryRun) {
     return selectedDomains.has(s.base_domain) && usableCountsForSite(s).total > 0;
   }).map(function(s) { return s.base_domain; });
   if (!chosen.length) { showNotice("warn", "请至少勾选一个含有效数据的站点。"); return; }
+  if (!dryRun && !confirmTargetQuitIfNeeded("写入所选站点登录会话")) return;
 
   setBusy(true, dryRun);
   showNotice("warn", dryRun
     ? ("正在预演所选 " + chosen.length + " 个站点的解密与存储映射（如弹出钥匙串授权请点击允许）…")
     : ("正在创建 SHA-256 快照备份并迁移所选 " + chosen.length + " 个站点的 Cookie 与 Local Storage…"));
 
+  let awaitingSelfRelaunch = false;
   try {
     const rep = await api("/api/import", {
       dry_run: dryRun,
@@ -10256,7 +10690,9 @@ async function executeMigration(dryRun) {
     });
     const tgtLabel = currentTargetName;
     if (rep && rep.deferred_self_relaunch) {
-      showNotice("warn", "正在安全关闭并自动重启当前浏览器 (" + (rep.target_name || tgtLabel) + ")，迁移完成后将自动恢复结果报告页面…");
+      awaitingSelfRelaunch = true;
+      showNotice("warn", "正在安全关闭并自动重启当前浏览器 (" + (rep.target_name || tgtLabel) + ")，如弹出钥匙串授权请点击允许，迁移完成后将自动恢复结果报告页面…");
+      pollLiveSelfJobUntilExitOrDone(rep.job_id, chosen.length);
       return;
     }
     const relaunchNote = (!dryRun && rep.target_relaunched) ? ("，已自动重启 " + tgtLabel) : "";
@@ -10268,7 +10704,7 @@ async function executeMigration(dryRun) {
   } catch (err) {
     showNotice("error", err.message);
   } finally {
-    setBusy(false, dryRun);
+    if (!awaitingSelfRelaunch) setBusy(false, dryRun);
   }
 }
 
@@ -10291,7 +10727,9 @@ async function handleRollbackClick() {
     return;
   }
   resetRollbackButton();
+  if (!confirmTargetQuitIfNeeded("回滚上次备份")) return;
   setBusy(true, true);
+  let awaitingSelfRelaunch = false;
   try {
     const tgtLabel = currentTargetName;
     const res = await api("/api/rollback", {
@@ -10300,7 +10738,9 @@ async function handleRollbackClick() {
       quit_zen: document.getElementById("autoQuitZen").checked
     });
     if (res && res.deferred_self_relaunch) {
+      awaitingSelfRelaunch = true;
       showNotice("warn", "正在安全关闭并自动重启当前浏览器 (" + (res.target_name || tgtLabel) + ")，回滚完成后将自动恢复页面…");
+      pollLiveSelfJobUntilExitOrDone(res.job_id, 0);
       return;
     }
     const rbNote = res.target_relaunched ? ("（已自动重启 " + tgtLabel + "）") : "";
@@ -10309,7 +10749,7 @@ async function handleRollbackClick() {
   } catch (err) {
     showNotice("error", err.message);
   } finally {
-    setBusy(false, true);
+    if (!awaitingSelfRelaunch) setBusy(false, true);
   }
 }
 
@@ -10348,8 +10788,11 @@ document.getElementById("sourceBrowser").addEventListener("change", function(e) 
   if (e.target.value !== "__bundle__") { loadedBundleData = null; loadedBundleName = ""; }
   initializedSelection = false;
   const nextSrc = e.target.value === "__bundle__" ? null : e.target.value;
-  const nextTgt = (nextSrc && nextSrc === currentTargetId) ? null : currentTargetId;
-  refreshAll(nextTgt ? document.getElementById("zenProfile").value : null, nextSrc, nextTgt);
+  const nextTgt = (nextSrc && nextSrc === currentTargetId)
+    ? ((currentSourceId && currentSourceId !== "__bundle__" && currentSourceId !== nextSrc) ? currentSourceId : null)
+    : currentTargetId;
+  const keepProf = (nextTgt && nextTgt === currentTargetId) ? document.getElementById("zenProfile").value : null;
+  refreshAll(keepProf, nextSrc, nextTgt);
 });
 document.getElementById("targetBrowser").addEventListener("change", function(e) {
   const nextTgt = e.target.value;
@@ -10498,11 +10941,11 @@ document.getElementById("loadBundleBtn").addEventListener("click", function() {
 document.getElementById("clearBundleBtn").addEventListener("click", function() {
   loadedBundleData = null;
   loadedBundleName = "";
-  const restoredSrc = lastLocalSourceId || null;
+  const keepTgt = currentTargetId || null;
+  const restoredSrc = (lastLocalSourceId && lastLocalSourceId !== keepTgt) ? lastLocalSourceId : null;
   currentSourceId = restoredSrc || "";
-  const nextTgt = (restoredSrc && restoredSrc === currentTargetId) ? null : currentTargetId;
   initializedSelection = false;
-  refreshAll(nextTgt ? document.getElementById("zenProfile").value : null, restoredSrc, nextTgt);
+  refreshAll(keepTgt ? document.getElementById("zenProfile").value : null, restoredSrc, keepTgt);
 });
 function arrayBufferToBase64(buf) {
   const bytes = new Uint8Array(buf);
@@ -10591,46 +11034,94 @@ document.getElementById("btnExport").addEventListener("click", async function() 
 });
 
 
-async function restoreDeferredJobIfPresent() {
-  try {
-    const params = new URLSearchParams(window.location.search || "");
-    const jobId = params.get("job");
-    if (!jobId) return;
-    try {
-      const cleanUrl = window.location.pathname + window.location.hash;
-      window.history.replaceState(null, "", cleanUrl || "/");
-    } catch (e) {}
-    for (let attempt = 0; attempt < 15; attempt++) {
-      const st = await api("/api/job_status", { job_id: jobId });
-      if (!st || st.status === "not_found") return;
-      if (st.status === "running") {
-        await new Promise(function(r) { setTimeout(r, 250); });
-        continue;
-      }
-      if (st.status === "error") {
-        showNotice("error", st.error || "迁移或回滚执行失败。");
-        return;
-      }
-      if (st.kind === "import" && st.report) {
-        if (st.source_browser || st.target_browser) {
-          await refreshAll(null, st.source_browser || currentSourceId || null, st.target_browser || currentTargetId || null);
-        }
-        const tName = st.target_name || currentTargetName;
-        showNotice("ok", "迁移完成：所选 " + (st.site_count || 0) + " 个站点的 Cookie 与 Local Storage 已写入并通过完整性自检，已自动重启 " + tName + "。");
-        renderReportPanel(st.report, st.site_count || 0);
-      } else if (st.kind === "rollback") {
-        if (st.target_browser) {
-          await refreshAll(null, currentSourceId || null, st.target_browser);
-        }
-        const tName = st.target_name || currentTargetName;
-        showNotice("ok", "已无损恢复至最近备份: " + (st.restored_from || "") + "（已自动重启 " + tName + "）");
-      }
-      return;
+const jobChannel = (typeof BroadcastChannel !== "undefined") ? new BroadcastChannel("browser_sessions_job_v1") : null;
+if (jobChannel) {
+  jobChannel.onmessage = function(ev) {
+    const d = ev && ev.data;
+    if (d && d.type === "job_claimed" && !window.__bsHasUrlJob) {
+      try { sessionStorage.removeItem("bs_pending_job_id"); } catch (e) {}
     }
-  } catch (e) {}
+  };
 }
 
-refreshAll().then(restoreDeferredJobIfPresent);
+function detectPendingBootJobId() {
+  try {
+    const params = new URLSearchParams(window.location.search || "");
+    const urlJob = params.get("job");
+    if (urlJob) {
+      window.__bsHasUrlJob = true;
+      try {
+        const cleanUrl = window.location.pathname + window.location.hash;
+        window.history.replaceState(null, "", cleanUrl || "/");
+      } catch (e) {}
+      if (jobChannel) {
+        try { jobChannel.postMessage({ type: "job_claimed", job_id: urlJob }); } catch (e) {}
+      }
+      return urlJob;
+    }
+  } catch (e) {}
+  try {
+    const ssJob = sessionStorage.getItem("bs_pending_job_id");
+    if (ssJob) return ssJob;
+  } catch (e) {}
+  try {
+    const rawLast = localStorage.getItem("bs_last_pending_job");
+    const consumed = localStorage.getItem("bs_consumed_job_id") || "";
+    if (rawLast) {
+      const parsed = JSON.parse(rawLast);
+      if (parsed && parsed.id && parsed.id !== consumed && (Date.now() - (parsed.ts || 0)) < 90000) {
+        return parsed.id;
+      }
+    }
+  } catch (e) {}
+  return "";
+}
+
+async function bootWorkbench() {
+  const jobId = detectPendingBootJobId();
+  if (!jobId) {
+    await refreshAll();
+    return;
+  }
+  for (let attempt = 0; attempt < 60; attempt++) {
+    let st = null;
+    try {
+      st = await api("/api/job_status", { job_id: jobId });
+    } catch (e) {
+      await new Promise(function(r) { setTimeout(r, 350); });
+      continue;
+    }
+    if (!st || st.status === "not_found") {
+      clearPendingSelfJob(jobId);
+      await refreshAll();
+      return;
+    }
+    if (st.status === "running") {
+      showNotice("warn", "正在等待后台写入任务收尾…");
+      await new Promise(function(r) { setTimeout(r, 350); });
+      continue;
+    }
+    clearPendingSelfJob(jobId);
+    if (st.status === "error") {
+      await refreshAll(st.target_profile || null, st.source_browser || null, st.target_browser || null);
+      showNotice("error", st.error || "迁移或回滚执行失败。");
+      return;
+    }
+    await refreshAll(st.target_profile || null, st.source_browser || null, st.target_browser || null);
+    if (st.kind === "import" && st.report) {
+      const tName = st.target_name || currentTargetName;
+      showNotice("ok", "迁移完成：所选 " + (st.site_count || 0) + " 个站点的 Cookie 与 Local Storage 已写入并通过完整性自检，已自动重启 " + tName + "。");
+      renderReportPanel(st.report, st.site_count || 0);
+    } else if (st.kind === "rollback") {
+      const tName = st.target_name || currentTargetName;
+      showNotice("ok", "已无损恢复至最近备份: " + (st.restored_from || "") + "（已自动重启 " + tName + "）");
+    }
+    return;
+  }
+  await refreshAll();
+}
+
+bootWorkbench();
 </script>
 </body>
 </html>
@@ -10707,14 +11198,54 @@ def create_gui_http_server(
             req = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
             raw_bundle_in = req.get("bundle_data")
             bundle_in = _decode_bundle_obj(raw_bundle_in) if raw_bundle_in else None
-            eff_source = req.get("source_browser") or arc_path
-            eff_target = req.get("target_browser") or zen_path
+            raw_req_src = req.get("source_browser")
+            raw_req_tgt = req.get("target_browser")
+            eff_source = raw_req_src or arc_path
+            eff_target = raw_req_tgt or zen_path
             all_choices_cached = discover_all_browser_endpoints()
             installed_ids = {c["id"] for c in all_choices_cached}
             viewer_bid = self._resolve_viewer_browser_id(installed_ids)
 
-            if not eff_source and not bundle_in and viewer_bid:
-                eff_source = viewer_bid
+            if not eff_target and viewer_bid:
+                norm_src = _normalize_browser_id_alias(str(eff_source)) if eff_source else ""
+                if not norm_src or norm_src != viewer_bid or len(all_choices_cached) <= 1:
+                    eff_target = viewer_bid
+
+            def _resolve_gui_endpoints() -> Tuple[Optional[ResolvedEndpoint], ResolvedEndpoint]:
+                multi = len(all_choices_cached) > 1
+                if bundle_in:
+                    t_only = resolve_any_endpoint(eff_target, prefer_engine=("gecko" if not eff_target else None), include_storage_counts=False)
+                    return None, t_only
+                if eff_target and not eff_source:
+                    t_res = resolve_any_endpoint(eff_target, include_storage_counts=False)
+                    s_res = resolve_any_endpoint(None, exclude_id=(t_res.browser_id if multi else None), for_source=True)
+                    return s_res, t_res
+                if eff_source and not eff_target:
+                    s_res = resolve_any_endpoint(eff_source, for_source=True)
+                    t_res = resolve_any_endpoint(
+                        None,
+                        prefer_engine=("gecko" if s_res.engine == "chromium" else None),
+                        exclude_id=(s_res.browser_id if multi else None),
+                        include_storage_counts=False,
+                    )
+                    return s_res, t_res
+                if eff_source and eff_target:
+                    s_res = resolve_any_endpoint(eff_source, for_source=True)
+                    t_res = resolve_any_endpoint(eff_target, include_storage_counts=False)
+                    if s_res.browser_id == t_res.browser_id and not arc_path and not zen_path and multi:
+                        if raw_req_tgt or (not raw_req_src and eff_target == viewer_bid):
+                            s_res = resolve_any_endpoint(None, exclude_id=t_res.browser_id, for_source=True)
+                        else:
+                            t_res = resolve_any_endpoint(None, exclude_id=s_res.browser_id, include_storage_counts=False)
+                    return s_res, t_res
+                s_res = resolve_any_endpoint(None, for_source=True)
+                t_res = resolve_any_endpoint(
+                    None,
+                    prefer_engine=("gecko" if s_res.engine == "chromium" else None),
+                    exclude_id=(s_res.browser_id if multi else None),
+                    include_storage_counts=False,
+                )
+                return s_res, t_res
 
             try:
                 if self.path == "/api/job_status":
@@ -10726,18 +11257,13 @@ def create_gui_http_server(
                     else:
                         self._send_json(200, j_entry)
                 elif self.path == "/api/scan":
-                    src_ep = None if bundle_in else resolve_any_endpoint(eff_source)
-                    tgt_ep = resolve_any_endpoint(
-                        eff_target,
-                        exclude_id=(src_ep.browser_id if (src_ep and not eff_target) else None),
-                    )
-                    if src_ep and tgt_ep.browser_id == src_ep.browser_id and not arc_path and not zen_path and len(all_choices_cached) > 1:
-                        tgt_ep = resolve_any_endpoint(None, exclude_id=src_ep.browser_id)
+                    src_ep, tgt_ep = _resolve_gui_endpoints()
                     all_choices = all_choices_cached
+                    src_choices_ranked = discover_all_browser_endpoints(for_source=True)
                     src_choices = (
                         [{"id": src_ep.browser_id, "name": src_ep.display_name, "engine": src_ep.engine, "root": str(src_ep.root_path)}]
                         if (arc_path and src_ep)
-                        else (all_choices or ([{"id": src_ep.browser_id, "name": src_ep.display_name, "engine": src_ep.engine, "root": str(src_ep.root_path)}] if src_ep else []))
+                        else (src_choices_ranked or ([{"id": src_ep.browser_id, "name": src_ep.display_name, "engine": src_ep.engine, "root": str(src_ep.root_path)}] if src_ep else []))
                     )
                     tgt_choices = (
                         [{"id": tgt_ep.browser_id, "name": tgt_ep.display_name, "engine": tgt_ep.engine, "root": str(tgt_ep.root_path)}]
@@ -10749,8 +11275,14 @@ def create_gui_http_server(
                         sel_zp = select_zen_profile(tgt_ep.gecko_profiles, req.get("zen_profile"))
                         sel_tgt_path = str(sel_zp.path)
                         tgt_running = is_zen_running(sel_zp.path)
+                        single_g = len(tgt_ep.gecko_profiles) == 1
                         tgt_prof_list = [
-                            {"name": zp.name, "path": str(zp.path), "schema_version": zp.schema_version, "running": is_zen_running(zp.path)}
+                            {
+                                "name": zp.name,
+                                "path": str(zp.path),
+                                "schema_version": zp.schema_version,
+                                "running": (_is_gecko_profile_locked(zp.path) or (tgt_running and single_g)),
+                            }
                             for zp in tgt_ep.gecko_profiles
                         ]
                     else:
@@ -10758,7 +11290,12 @@ def create_gui_http_server(
                         sel_tgt_path = str(sel_cp.profile_dir)
                         tgt_running = is_chromium_running(tgt_ep.root_path, tgt_ep.chromium_spec)
                         tgt_prof_list = [
-                            {"name": f"{cp.display_name} ({cp.dir_name})", "path": str(cp.profile_dir), "schema_version": 24, "running": tgt_running}
+                            {
+                                "name": f"{cp.display_name} ({cp.dir_name})",
+                                "path": str(cp.profile_dir),
+                                "schema_version": 24,
+                                "running": (tgt_running and cp.profile_dir == sel_cp.profile_dir),
+                            }
                             for cp in tgt_ep.chromium_profiles
                         ]
 
@@ -10796,15 +11333,7 @@ def create_gui_http_server(
                             ls_c, _ = read_gecko_profile_local_storage(gp.path)
                             ls_orig_cnt = sum(len(om) for om in ls_c.values())
                             ls_key_cnt = sum(len(kv) for om in ls_c.values() for kv in om.values())
-                            ck_cnt = 0
-                            if gp.cookies_db_path.is_file():
-                                try:
-                                    with SQLiteSnapshot(gp.cookies_db_path) as sp:
-                                        cc = SQLiteSnapshot.connect_readonly(sp)
-                                        ck_cnt = int(cc.execute("SELECT COUNT(*) FROM moz_cookies").fetchone()[0])
-                                        cc.close()
-                                except Exception:
-                                    ck_cnt = 0
+                            ck_cnt = _quick_sqlite_row_count(gp.cookies_db_path, "moz_cookies") if gp.cookies_db_path.is_file() else 0
                             rows.append({
                                 "dir_name": gp.name, "display_name": gp.name,
                                 "spaces": [w.name for w in gp.workspaces if w.name],
@@ -10833,13 +11362,7 @@ def create_gui_http_server(
                         },
                     )
                 elif self.path == "/api/sites":
-                    src_ep = None if bundle_in else resolve_any_endpoint(eff_source)
-                    tgt_ep = resolve_any_endpoint(
-                        eff_target,
-                        exclude_id=(src_ep.browser_id if (src_ep and not eff_target) else None),
-                    )
-                    if src_ep and tgt_ep.browser_id == src_ep.browser_id and not arc_path and not zen_path and len(all_choices_cached) > 1:
-                        tgt_ep = resolve_any_endpoint(None, exclude_id=src_ep.browser_id)
+                    src_ep, tgt_ep = _resolve_gui_endpoints()
                     catalog = scan_any_site_catalog(
                         src_ep,
                         source_profile_filters=req.get("arc_profiles") or (),
@@ -10852,8 +11375,10 @@ def create_gui_http_server(
                     if bundle_in:
                         b_dict = bundle_in
                     else:
+                        exp_src_ep, _ = _resolve_gui_endpoints()
+                        exp_src_sel = eff_source or (exp_src_ep.browser_id if exp_src_ep else None)
                         b_dict = export_sessions_to_bundle_dict(
-                            source_selector=eff_source,
+                            source_selector=exp_src_sel,
                             source_profile_filters=req.get("arc_profiles") or (),
                             selected_base_domains=req.get("selected_base_domains"),
                             include_session=bool(req.get("include_session", True)),
@@ -10886,7 +11411,9 @@ def create_gui_http_server(
                     is_dry = bool(req.get("dry_run"))
                     do_quit = bool(req.get("quit_zen"))
                     do_relaunch = True if relaunch_flag is None else bool(relaunch_flag)
-                    tgt_ep_pre = resolve_any_endpoint(eff_target)
+                    src_ep_pre, tgt_ep_pre = _resolve_gui_endpoints()
+                    resolved_src_sel = None if bundle_in else (eff_source or (src_ep_pre.browser_id if src_ep_pre else None))
+                    resolved_tgt_sel = eff_target or tgt_ep_pre.browser_id
 
                     if not is_dry and do_quit and do_relaunch and viewer_bid and tgt_ep_pre.browser_id == viewer_bid:
                         job_id = secrets.token_urlsafe(12)
@@ -10900,8 +11427,9 @@ def create_gui_http_server(
                                 "status": "running",
                                 "kind": "import",
                                 "target_name": tgt_ep_pre.display_name,
-                                "source_browser": eff_source,
+                                "source_browser": resolved_src_sel,
                                 "target_browser": tgt_ep_pre.browser_id,
+                                "target_profile": req.get("zen_profile"),
                                 "site_count": site_cnt,
                             }
 
@@ -10909,8 +11437,8 @@ def create_gui_http_server(
                             time.sleep(0.25)
                             try:
                                 r_bg = run_universal_session_migration(
-                                    source_selector=eff_source,
-                                    target_selector=eff_target,
+                                    source_selector=resolved_src_sel,
+                                    target_selector=resolved_tgt_sel,
                                     target_profile_selector=req.get("zen_profile"),
                                     source_profile_filters=req.get("arc_profiles") or (),
                                     bundle_data=bundle_in,
@@ -10945,8 +11473,9 @@ def create_gui_http_server(
                                         "status": "done",
                                         "kind": "import",
                                         "target_name": tgt_ep_pre.display_name,
-                                        "source_browser": eff_source,
+                                        "source_browser": resolved_src_sel,
                                         "target_browser": tgt_ep_pre.browser_id,
+                                        "target_profile": r_bg.zen_profile or req.get("zen_profile"),
                                         "site_count": site_cnt,
                                         "report": rep_dict,
                                     }
@@ -10955,6 +11484,9 @@ def create_gui_http_server(
                                     completed_jobs[job_id] = {
                                         "status": "error",
                                         "kind": "import",
+                                        "source_browser": resolved_src_sel,
+                                        "target_browser": tgt_ep_pre.browser_id,
+                                        "target_profile": req.get("zen_profile"),
                                         "error": str(bg_exc),
                                     }
 
@@ -10963,8 +11495,8 @@ def create_gui_http_server(
                         return
 
                     rep = run_universal_session_migration(
-                        source_selector=eff_source,
-                        target_selector=eff_target,
+                        source_selector=resolved_src_sel,
+                        target_selector=resolved_tgt_sel,
                         target_profile_selector=req.get("zen_profile"),
                         source_profile_filters=req.get("arc_profiles") or (),
                         bundle_data=bundle_in,
@@ -11000,7 +11532,7 @@ def create_gui_http_server(
                     relaunch_flag = req.get("relaunch_target")
                     do_quit = bool(req.get("quit_zen"))
                     do_relaunch = True if relaunch_flag is None else bool(relaunch_flag)
-                    tgt_ep_pre = resolve_any_endpoint(eff_target, prefer_engine="gecko")
+                    tgt_ep_pre = resolve_any_endpoint(eff_target, prefer_engine=("gecko" if not eff_target else None))
 
                     if do_quit and do_relaunch and viewer_bid and tgt_ep_pre.browser_id == viewer_bid:
                         job_id = secrets.token_urlsafe(12)
@@ -11014,13 +11546,14 @@ def create_gui_http_server(
                                 "kind": "rollback",
                                 "target_name": tgt_ep_pre.display_name,
                                 "target_browser": tgt_ep_pre.browser_id,
+                                "target_profile": req.get("zen_profile"),
                             }
 
                         def _bg_rollback() -> None:
                             time.sleep(0.25)
                             try:
                                 rb_path, rb_rel = rollback_any_target_with_status(
-                                    eff_target,
+                                    eff_target or tgt_ep_pre.browser_id,
                                     target_profile_selector=req.get("zen_profile"),
                                     quit_target=True,
                                     relaunch_target=True,
@@ -11032,6 +11565,7 @@ def create_gui_http_server(
                                         "kind": "rollback",
                                         "target_name": tgt_ep_pre.display_name,
                                         "target_browser": tgt_ep_pre.browser_id,
+                                        "target_profile": req.get("zen_profile"),
                                         "restored_from": str(rb_path),
                                         "target_relaunched": rb_rel,
                                     }
@@ -11040,6 +11574,8 @@ def create_gui_http_server(
                                     completed_jobs[job_id] = {
                                         "status": "error",
                                         "kind": "rollback",
+                                        "target_browser": tgt_ep_pre.browser_id,
+                                        "target_profile": req.get("zen_profile"),
                                         "error": str(bg_exc),
                                     }
 
@@ -11216,14 +11752,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             open_browser=not args.no_open,
         )
 
+    def _resolve_cli_pair(src_arg: Any, tgt_arg: Any) -> Tuple[ResolvedEndpoint, ResolvedEndpoint]:
+        if src_arg and not tgt_arg:
+            s = resolve_any_endpoint(src_arg, for_source=True)
+            t = resolve_any_endpoint(None, prefer_engine=("gecko" if s.engine == "chromium" else None), exclude_id=s.browser_id)
+            return s, t
+        if tgt_arg and not src_arg:
+            t = resolve_any_endpoint(tgt_arg)
+            s = resolve_any_endpoint(None, exclude_id=t.browser_id, for_source=True)
+            return s, t
+        if src_arg and tgt_arg:
+            return resolve_any_endpoint(src_arg, for_source=True), resolve_any_endpoint(tgt_arg)
+        s = resolve_any_endpoint(None, for_source=True)
+        t = resolve_any_endpoint(None, prefer_engine=("gecko" if s.engine == "chromium" else None), exclude_id=s.browser_id)
+        return s, t
+
     try:
         if args.command is None:
-            s_ep = resolve_any_endpoint(args.arc)
-            t_ep = resolve_any_endpoint(
-                args.zen,
-                prefer_engine=("gecko" if (s_ep.engine == "chromium" and not args.zen) else None),
-                exclude_id=(s_ep.browser_id if not args.zen else None),
-            )
+            s_ep, t_ep = _resolve_cli_pair(args.arc, args.zen)
             if s_ep.engine == "chromium" and t_ep.engine == "gecko":
                 sel_zen = select_zen_profile(t_ep.gecko_profiles, args.zen_profile)
                 mappings = build_profile_mappings(s_ep.chromium_profiles, sel_zen)
@@ -11282,12 +11828,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "scan":
-            s_ep = resolve_any_endpoint(args.arc)
-            t_ep = resolve_any_endpoint(
-                args.zen,
-                prefer_engine=("gecko" if (s_ep.engine == "chromium" and not args.zen) else None),
-                exclude_id=(s_ep.browser_id if not args.zen else None),
-            )
+            s_ep, t_ep = _resolve_cli_pair(args.arc, args.zen)
             if s_ep.engine == "chromium" and t_ep.engine == "gecko":
                 sel_zen = select_zen_profile(t_ep.gecko_profiles, args.zen_profile)
                 mappings = build_profile_mappings(s_ep.chromium_profiles, sel_zen)
@@ -11371,11 +11912,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.command == "sites":
             b_in = deserialize_session_bundle_bytes(Path(args.from_bundle).expanduser().read_bytes(), passphrase=args.bundle_passphrase) if args.from_bundle else None
-            s_ep = None if b_in else resolve_any_endpoint(args.arc)
-            try:
-                t_ep = resolve_any_endpoint(args.zen, prefer_engine=("gecko" if (s_ep and s_ep.engine == "chromium" and not args.zen) else None), exclude_id=(s_ep.browser_id if (s_ep and not args.zen) else None))
-            except MigrationError:
-                t_ep = None
+            if b_in:
+                s_ep = None
+                try:
+                    t_ep = resolve_any_endpoint(args.zen, prefer_engine="gecko")
+                except MigrationError:
+                    t_ep = None
+            else:
+                try:
+                    s_ep, t_ep = _resolve_cli_pair(args.arc, args.zen)
+                except MigrationError:
+                    s_ep = resolve_any_endpoint(args.arc, for_source=True)
+                    t_ep = None
             catalog = scan_any_site_catalog(s_ep, target_ep=t_ep, target_profile_selector=args.zen_profile, bundle_data=b_in)
             if args.only_auth:
                 catalog = [s for s in catalog if s.has_auth_signal]

@@ -663,8 +663,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.1.3")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.1.3")
+        self.assertEqual(mod.TOOL_VERSION, "0.1.4")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.1.4")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -714,7 +714,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.1.3", html)
+            self.assertIn("v0.1.4", html)
             self.assertIn("自动关闭并重启目标浏览器", html)
             self.assertIn('id="openTargetBtn"', html)
             self.assertIn("/api/decode_bundle", html)
@@ -744,8 +744,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.1.3")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.1.3")
+        self.assertEqual(mod.TOOL_VERSION, "0.1.4")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.1.4")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -949,10 +949,18 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             explicit_passphrase=self.passphrase,
             target_explicit_passphrase="target-chr-pass",
         )
+        def _wait_true(pred, timeout: float = 3.0) -> bool:
+            dl = time.monotonic() + timeout
+            while time.monotonic() < dl:
+                if pred():
+                    return True
+                time.sleep(0.05)
+            return bool(pred())
+
         p1.wait(timeout=3)
         self.assertTrue(rep_imp.target_was_running)
         self.assertTrue(rep_imp.target_relaunched)
-        self.assertTrue(mod.is_chromium_running(chr_tgt))
+        self.assertTrue(_wait_true(lambda: mod.is_chromium_running(chr_tgt)))
         events_after_imp = relaunch_events.read_text(encoding="utf-8").splitlines()
         self.assertEqual(events_after_imp, ["2|http://127.0.0.1:18924/?job=test123"])
 
@@ -964,7 +972,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         )
         self.assertTrue(restored_bk.is_dir())
         self.assertTrue(rb_relaunched)
-        self.assertTrue(mod.is_chromium_running(chr_tgt))
+        self.assertTrue(_wait_true(lambda: mod.is_chromium_running(chr_tgt)))
         events_after_rb = relaunch_events.read_text(encoding="utf-8").splitlines()
         self.assertEqual(events_after_rb, ["2|http://127.0.0.1:18924/?job=test123", "0"])
 
@@ -1012,7 +1020,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         g_proc.wait(timeout=3)
         self.assertTrue(rep_g.target_was_running)
         self.assertTrue(rep_g.target_relaunched)
-        self.assertTrue(mod.is_zen_running(self.zen_prof_dir))
+        self.assertTrue(_wait_true(lambda: mod.is_zen_running(self.zen_prof_dir)))
         self.assertEqual(g_events.read_text(encoding="utf-8").splitlines(), ["gecko_up"])
 
         # 4. Live HTTP /api/decode_bundle for encrypted PSBE1\x00 .psb with lone surrogate + /api/open_target
@@ -1121,6 +1129,99 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             "brave",
         )
         self.assertIn("Library/Application Support/app.zen-browser.zen", mod.GECKO_SPECS_BY_ID["zen"].darwin_rels)
+
+        # 6. v0.1.4 Viewer-as-Default-Target + Rich-Source Ranking + Active Profile + Collision Preservation
+        now_us_14 = int(time.time() * 1_000_000)
+        exp_us = now_us_14 + 86400 * 30 * 1_000_000
+        c_chr = now_us_14 + mod.CHROMIUM_EPOCH_OFFSET_US
+        fake_home = self.root / "v014_fake_home"
+        ego_empty = fake_home / "Library" / "Application Support" / "ego(lite)" / "Default" / "Network"
+        ego_empty.mkdir(parents=True)
+        ec = sqlite3.connect(str(ego_empty / "Cookies"))
+        mod._ensure_chromium_cookies_initialized(ec)
+        ec.commit()
+        ec.close()
+
+        hel_ud = fake_home / "Library" / "Application Support" / "net.imput.helium"
+        (hel_ud / "Default" / "Network").mkdir(parents=True)
+        (hel_ud / "Profile 1" / "Network").mkdir(parents=True)
+        (hel_ud / "Local State").write_text(
+            json.dumps({"profile": {"last_used": "Profile 1", "info_cache": {"Default": {"name": "P0"}, "Profile 1": {"name": "Work"}}}}),
+            encoding="utf-8",
+        )
+        hc0 = sqlite3.connect(str(hel_ud / "Default" / "Network" / "Cookies"))
+        mod._ensure_chromium_cookies_initialized(hc0)
+        hc0.commit()
+        hc0.close()
+        hc1 = sqlite3.connect(str(hel_ud / "Profile 1" / "Network" / "Cookies"))
+        mod._ensure_chromium_cookies_initialized(hc1)
+        for idx_c in range(30):
+            hc1.execute(
+                "INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,1,1,?,1,1,1,1,2,443,?,2,0)",
+                (c_chr + idx_c, f".site{idx_c}.example", "", "sid", f"v{idx_c}", b"", "/", exp_us + mod.CHROMIUM_EPOCH_OFFSET_US, c_chr, c_chr),
+            )
+        hc1.commit()
+        hc1.close()
+
+        zen_home = fake_home / "Library" / "Application Support" / "zen"
+        zp1 = zen_home / "Profiles" / "p1.default"
+        zp2 = zen_home / "Profiles" / "p2.active"
+        zp1.mkdir(parents=True)
+        zp2.mkdir(parents=True)
+        (zen_home / "profiles.ini").write_text(
+            "[Profile0]\nName=OldDefault\nIsRelative=1\nPath=Profiles/p1.default\nDefault=1\n\n"
+            "[Profile1]\nName=LiveWork\nIsRelative=1\nPath=Profiles/p2.active\n",
+            encoding="utf-8",
+        )
+        os.symlink(f"127.0.0.1:+{os.getpid()}", str(zp2 / "lock"))
+
+        crashed_pref = hel_ud / "Profile 1" / "Preferences"
+        crashed_pref.write_text(json.dumps({"profile": {"exit_type": "Crashed", "exited_cleanly": False}}), encoding="utf-8")
+        mod._mark_chromium_clean_exit(hel_ud)
+        fixed_pref = json.loads(crashed_pref.read_text(encoding="utf-8"))
+        self.assertEqual(fixed_pref["profile"]["exit_type"], "Normal")
+        self.assertTrue(fixed_pref["profile"]["exited_cleanly"])
+
+        hel_profs = mod.discover_arc_profiles(hel_ud)
+        self.assertEqual(mod.select_chromium_profile(hel_profs, None).dir_name, "Profile 1")
+
+        zen_profs_parsed = mod._parse_zen_root(zen_home)
+        self.assertEqual(mod.select_zen_profile(zen_profs_parsed, None).name, "LiveWork")
+
+        import unittest.mock
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(fake_home)}), \
+             unittest.mock.patch.object(mod, "_snapshot_running_browser_ids", return_value={"ego-lite", "zen"}), \
+             unittest.mock.patch.object(mod, "_detect_system_default_browser_id", return_value="zen"), \
+             unittest.mock.patch.object(mod, "_detect_http_request_browser_id", return_value="zen"):
+            srv_v14, tok_v14 = mod.create_gui_http_server(port=0)
+            th_v14 = threading.Thread(target=srv_v14.serve_forever, daemon=True)
+            th_v14.start()
+            try:
+                u14 = f"http://127.0.0.1:{srv_v14.server_address[1]}"
+                r_scan = urllib.request.Request(
+                    u14 + "/api/scan",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json", "X-C2F-Token": tok_v14},
+                    method="POST",
+                )
+                sc14 = json.loads(urllib.request.urlopen(r_scan, timeout=5).read().decode("utf-8"))
+                self.assertEqual(sc14["viewer_browser_id"], "zen")
+                self.assertEqual(sc14["selected_target_id"], "zen")
+                self.assertEqual(sc14["selected_source_id"], "helium")
+                self.assertTrue(sc14["selected_zen_path"].endswith("p2.active"))
+
+                r_col = urllib.request.Request(
+                    u14 + "/api/scan",
+                    data=json.dumps({"source_browser": "helium", "target_browser": "helium"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-C2F-Token": tok_v14},
+                    method="POST",
+                )
+                sc_col = json.loads(urllib.request.urlopen(r_col, timeout=5).read().decode("utf-8"))
+                self.assertEqual(sc_col["selected_target_id"], "helium")
+                self.assertNotEqual(sc_col["selected_source_id"], "helium")
+            finally:
+                srv_v14.shutdown()
+                srv_v14.server_close()
 
 
 if __name__ == "__main__":
