@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-browser_sessions.py — Universal Chromium & Firefox/Gecko Session Migrator & Archive Tool (v0.1.1)
+browser_sessions.py — Universal Chromium & Firefox/Gecko Session Migrator & Archive Tool (v0.1.2)
 Supports Google Chrome, Arc, Brave, Microsoft Edge, Helium, Dia, Vivaldi & Chromium
   -> Mozilla Firefox, Zen Browser, Floorp, LibreWolf & Waterfox.
 Modeled after Ardia Browser's open-source Rust migration pipeline (ardia-browser/ardia).
@@ -53,6 +53,7 @@ from __future__ import annotations
 import argparse
 import configparser
 import ctypes
+import threading
 import ctypes.util
 import dataclasses
 import datetime as dt
@@ -78,7 +79,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.1.1"
+TOOL_VERSION = "0.1.2"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -515,6 +516,8 @@ class ImportRunReport:
     created_containers: List[ZenContainerInfo]
     profile_stats: List[ProfileImportStats]
     verified_target_total: Optional[int] = None
+    target_was_running: bool = False
+    target_relaunched: bool = False
 
     def summary_totals(self) -> Dict[str, int]:
         keys = (
@@ -3110,7 +3113,7 @@ GECKO_BROWSER_SPECS: Tuple[GeckoBrowserSpec, ...] = (
         darwin_rels=("Library/Application Support/Firefox",),
         win_rels=("Mozilla/Firefox",),
         linux_rels=(".mozilla/firefox", "snap/firefox/common/.mozilla/firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox"),
-        macos_app_suffixes=("/Firefox.app/Contents/MacOS/firefox", "/Firefox Nightly.app/Contents/MacOS/firefox", "/Firefox Developer Edition.app/Contents/MacOS/firefox"),
+        macos_app_suffixes=("/Firefox.app/Contents/MacOS/firefox", "/Firefox Nightly.app/Contents/MacOS/firefox", "/Firefox Developer Edition.app/Contents/MacOS/firefox", "/Firefox Beta.app/Contents/MacOS/firefox"),
         linux_proc_names=("firefox", "firefox-bin", "firefox-esr"),
         win_exe_names=("firefox.exe",),
     ),
@@ -3406,25 +3409,25 @@ def infer_chromium_browser_spec(root_path: Path) -> ChromiumBrowserSpec:
                     return spec
             except OSError:
                 continue
-    low = str(resolved).lower()
+    low = str(resolved).lower().replace("\\", "/") + "/"
     for token, bid in (
-        ("ego lite", "ego-lite"),
-        ("ego-lite", "ego-lite"),
-        ("citro labs/ego", "ego"),
-        ("net.imput.helium", "helium"),
-        ("helium", "helium"),
-        ("/comet", "comet"),
-        ("/tabbit", "tabbit"),
-        ("bravesoftware", "brave"),
-        ("brave-browser", "brave"),
-        ("microsoft edge", "edge"),
-        ("microsoft/edge", "edge"),
-        ("google/chrome", "chrome"),
-        ("google-chrome", "chrome"),
-        ("vivaldi", "vivaldi"),
-        ("/dia", "dia"),
-        ("/arc", "arc"),
-        ("chromium", "chromium"),
+        ("/ego lite/", "ego-lite"),
+        ("/ego-lite/", "ego-lite"),
+        ("citro labs/ego/", "ego"),
+        ("net.imput.helium/", "helium"),
+        ("/helium/", "helium"),
+        ("/comet/", "comet"),
+        ("/tabbit/", "tabbit"),
+        ("bravesoftware/", "brave"),
+        ("brave-browser/", "brave"),
+        ("microsoft edge/", "edge"),
+        ("microsoft/edge/", "edge"),
+        ("google/chrome/", "chrome"),
+        ("google-chrome/", "chrome"),
+        ("/vivaldi/", "vivaldi"),
+        ("/dia/", "dia"),
+        ("/arc/", "arc"),
+        ("/chromium/", "chromium"),
     ):
         if token in low:
             return CHROMIUM_SPECS_BY_ID[bid]
@@ -4220,8 +4223,8 @@ def is_zen_running(zen_profile_path: Optional[Path] = None) -> bool:
             try:
                 target = os.readlink(lock_symlink)
                 if ":+" in target:
-                    os.kill(int(target.split(":+", 1)[1]), 0)
-                    return True
+                    if _is_pid_alive_not_zombie(int(target.split(":+", 1)[1])):
+                        return True
             except (ValueError, OSError):
                 pass
         try:
@@ -4249,25 +4252,114 @@ def is_zen_running(zen_profile_path: Optional[Path] = None) -> bool:
     return bool(_find_gecko_main_pids(spec))
 
 
+def _is_pid_alive_not_zombie(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    if os.name != "nt":
+        try:
+            res = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True, timeout=2)
+            st = (res.stdout or "").strip().upper()
+            if not st or st.startswith("Z"):
+                return False
+        except Exception:
+            pass
+    return True
+
+
 is_gecko_running = is_zen_running
 
 
-def quit_zen_gracefully(zen_profile_path: Optional[Path] = None, timeout_sec: float = 12.0) -> None:
+def _extract_outermost_macos_app_bundle(exec_or_app_path: str) -> Optional[Path]:
+    p = Path(exec_or_app_path)
+    app_ancestors = [anc for anc in (p, *p.parents) if anc.name.lower().endswith(".app")]
+    if app_ancestors:
+        outermost = app_ancestors[-1]
+        if outermost.is_dir():
+            return outermost
+    return None
+
+
+def _capture_running_gecko_launch_hint(spec: GeckoBrowserSpec) -> Optional[str]:
+    try:
+        if sys.platform == "darwin":
+            res = subprocess.run(["ps", "-ax", "-o", "pid=,comm="], capture_output=True, text=True, timeout=3)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.strip().split(None, 1)
+                    if len(parts) == 2 and any(parts[1].endswith(sfx) for sfx in spec.macos_app_suffixes):
+                        bundle = _extract_outermost_macos_app_bundle(parts[1])
+                        return str(bundle) if bundle else parts[1]
+        elif os.name != "nt":
+            for pid in _find_gecko_main_pids(spec):
+                try:
+                    exe_p = os.readlink(f"/proc/{pid}/exe")
+                    if exe_p and Path(exe_p).is_file():
+                        return exe_p
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return None
+
+
+def _cleanup_dead_gecko_locks(zen_profile_path: Optional[Path]) -> None:
+    if zen_profile_path is None or not zen_profile_path.is_dir():
+        return
+    lock_sym = zen_profile_path / "lock"
+    if lock_sym.is_symlink():
+        try:
+            target = os.readlink(lock_sym)
+            if ":+" in target:
+                pid_val = int(target.split(":+", 1)[1])
+                if _is_pid_alive_not_zombie(pid_val):
+                    return
+                lock_sym.unlink(missing_ok=True)
+        except (ValueError, OSError):
+            pass
+
+
+def quit_zen_gracefully(zen_profile_path: Optional[Path] = None, timeout_sec: float = 12.0) -> Optional[str]:
     spec = infer_gecko_browser_spec(zen_profile_path)
-    if os.name == "nt":
-        for exe in spec.win_exe_names:
-            subprocess.run(["taskkill", "/IM", exe], capture_output=True, timeout=5)
-    else:
-        for pid in _find_gecko_main_pids(spec):
+    in_known_root = (
+        True
+        if zen_profile_path is None
+        else _is_path_under_known_browser_roots("gecko", spec.browser_id, zen_profile_path)
+    )
+    launch_hint = _capture_running_gecko_launch_hint(spec) if in_known_root else None
+    if zen_profile_path is not None:
+        lock_sym = zen_profile_path / "lock"
+        if lock_sym.is_symlink():
             try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
+                target = os.readlink(lock_sym)
+                if ":+" in target:
+                    lpid = int(target.split(":+", 1)[1])
+                    os.kill(lpid, signal.SIGTERM)
+            except (ValueError, OSError):
                 pass
+    if in_known_root:
+        if os.name == "nt":
+            for exe in spec.win_exe_names:
+                subprocess.run(["taskkill", "/IM", exe], capture_output=True, timeout=5)
+        else:
+            for pid in _find_gecko_main_pids(spec):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
 
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         if not is_zen_running(zen_profile_path):
-            return
+            _cleanup_dead_gecko_locks(zen_profile_path)
+            return launch_hint
         time.sleep(0.35)
     raise MigrationError(f"等待 {spec.display_name} 进程退出超时，请手动关闭浏览器后重试。", "zen_running")
 
@@ -4296,9 +4388,11 @@ def create_zen_backup(
         "cookies.sqlite",
         "cookies.sqlite-wal",
         "cookies.sqlite-shm",
+        "cookies.sqlite-journal",
         "containers.json",
         "storage.sqlite",
         "storage.sqlite-wal",
+        "storage.sqlite-shm",
     ]
     for rel in core_files:
         src = zen_profile.path / rel
@@ -4357,64 +4451,83 @@ def list_zen_backups(zen_profile: ZenProfileInfo) -> List[Path]:
     return sorted(found, key=lambda d: d.name, reverse=True)
 
 
-def rollback_zen_backup(zen_profile: ZenProfileInfo, backup_dir: Optional[Path] = None, quit_zen: bool = False) -> Path:
+def rollback_zen_backup(
+    zen_profile: ZenProfileInfo,
+    backup_dir: Optional[Path] = None,
+    quit_zen: bool = False,
+    relaunch_zen: bool = True,
+    launch_hint: Optional[str] = None,
+) -> Path:
+    spec = infer_gecko_browser_spec(zen_profile.path)
+    was_running = False
+    captured_hint = launch_hint
     if is_zen_running(zen_profile.path):
         if quit_zen:
-            quit_zen_gracefully(zen_profile.path)
+            was_running = True
+            captured_hint = quit_zen_gracefully(zen_profile.path) or captured_hint
         else:
-            raise MigrationError("Zen 浏览器正在运行！回滚前请先退出 Zen（或附加 --quit-zen）。", "zen_running")
+            raise MigrationError(f"{spec.display_name} 正在运行！回滚前请先退出该浏览器（或附加 --quit-target）。", "zen_running")
 
-    candidates = list_zen_backups(zen_profile)
-    if backup_dir is None:
-        if not candidates:
-            raise MigrationError(f"在 {zen_profile.path} 下未找到任何可回滚的备份。", "backup_not_found")
-        backup_dir = candidates[0]
+    try:
+        candidates = list_zen_backups(zen_profile)
+        if backup_dir is None:
+            if not candidates:
+                raise MigrationError(f"在 {zen_profile.path} 下未找到任何可回滚的备份。", "backup_not_found")
+            backup_dir = candidates[0]
 
-    manifest_path = backup_dir / "manifest.json"
-    if not manifest_path.is_file():
-        raise MigrationError(f"无效的备份目录（缺少 manifest.json）: {backup_dir}", "backup_invalid")
+        manifest_path = backup_dir / "manifest.json"
+        if not manifest_path.is_file():
+            raise MigrationError(f"无效的备份目录（缺少 manifest.json）: {backup_dir}", "backup_invalid")
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    for entry in manifest.get("files", []):
-        rel = entry["name"]
-        dst = zen_profile.path / rel
-        if entry.get("existed"):
-            src = backup_dir / rel
-            if not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != entry.get("sha256"):
-                raise MigrationError(f"备份文件缺失或 SHA-256 校验失败: {src}", "backup_corrupt")
-            tmp_dst = zen_profile.path / f".{rel}.restore-tmp"
-            shutil.copy2(src, tmp_dst)
-            if os.name != "nt":
-                tmp_dst.chmod(0o600)
-            os.replace(tmp_dst, dst)
-        else:
-            dst.unlink(missing_ok=True)
-
-    ls_records = manifest.get("ls_origins", [])
-    if ls_records:
-        ls_backup_root = backup_dir / "ls_origins"
-        default_root = zen_profile.path / "storage" / "default"
-        for rec in ls_records:
-            dname = str(rec["dir_name"])
-            target_dir = default_root / dname
-            if rec.get("existed"):
-                src_dir = ls_backup_root / dname
-                exp_files = rec.get("files") or {}
-                if not src_dir.is_dir() or not isinstance(exp_files, dict):
-                    raise MigrationError(f"Local Storage 备份目录缺失: {src_dir}", "backup_corrupt")
-                for rel_p, exp_sha in exp_files.items():
-                    sf = src_dir / rel_p
-                    if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != exp_sha:
-                        raise MigrationError(f"Local Storage 备份文件校验失败: {sf}", "backup_corrupt")
-                if target_dir.exists():
-                    shutil.rmtree(target_dir)
-                target_dir.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(src_dir, target_dir)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        restored_names: Set[str] = set()
+        for entry in manifest.get("files", []):
+            rel = entry["name"]
+            restored_names.add(rel)
+            dst = zen_profile.path / rel
+            if entry.get("existed"):
+                src = backup_dir / rel
+                if not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != entry.get("sha256"):
+                    raise MigrationError(f"备份文件缺失或 SHA-256 校验失败: {src}", "backup_corrupt")
+                tmp_dst = zen_profile.path / f".{rel}.restore-tmp"
+                shutil.copy2(src, tmp_dst)
+                if os.name != "nt":
+                    tmp_dst.chmod(0o600)
+                os.replace(tmp_dst, dst)
             else:
-                if target_dir.exists():
-                    shutil.rmtree(target_dir)
+                dst.unlink(missing_ok=True)
+        for extra_shm in ("cookies.sqlite-shm", "cookies.sqlite-journal", "storage.sqlite-shm", "storage.sqlite-journal"):
+            if extra_shm not in restored_names:
+                (zen_profile.path / extra_shm).unlink(missing_ok=True)
 
-    return backup_dir
+        ls_records = manifest.get("ls_origins", [])
+        if ls_records:
+            ls_backup_root = backup_dir / "ls_origins"
+            default_root = zen_profile.path / "storage" / "default"
+            for rec in ls_records:
+                dname = str(rec["dir_name"])
+                target_dir = default_root / dname
+                if rec.get("existed"):
+                    src_dir = ls_backup_root / dname
+                    exp_files = rec.get("files") or {}
+                    if not src_dir.is_dir() or not isinstance(exp_files, dict):
+                        raise MigrationError(f"Local Storage 备份目录缺失: {src_dir}", "backup_corrupt")
+                    for rel_p, exp_sha in exp_files.items():
+                        sf = src_dir / rel_p
+                        if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != exp_sha:
+                            raise MigrationError(f"Local Storage 备份文件校验失败: {sf}", "backup_corrupt")
+                    if target_dir.exists():
+                        shutil.rmtree(target_dir)
+                    target_dir.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(src_dir, target_dir)
+                else:
+                    if target_dir.exists():
+                        shutil.rmtree(target_dir)
+        _cleanup_dead_gecko_locks(zen_profile.path)
+        return backup_dir
+    finally:
+        if was_running and relaunch_zen:
+            relaunch_gecko_browser(spec, zen_profile.path, launch_hint=captured_hint)
 
 
 # ---------------------------------------------------------------------------
@@ -4975,6 +5088,9 @@ def _run_chromium_to_gecko_migration(
     partitioned_mode: str = "convert",
     dry_run: bool = False,
     quit_zen: bool = False,
+    relaunch_target: bool = True,
+    open_target_after: bool = False,
+    target_launch_hint: Optional[str] = None,
     explicit_passphrase: Optional[str] = None,
 ) -> ImportRunReport:
     source_spec, arc_root = resolve_source_browser(arc_path)
@@ -5022,14 +5138,11 @@ def _run_chromium_to_gecko_migration(
     )
     mapping_by_dir = {m.arc_dir_name: m for m in mappings}
 
-    if not dry_run and is_zen_running(zen_prof.path):
-        if quit_zen:
-            quit_zen_gracefully(zen_prof.path)
-        else:
-            raise MigrationError(
-                f"检测到 {target_spec.display_name} 正在运行！浏览器退出时会覆盖内存中的存储库。请先退出 {target_spec.display_name}，或添加 `--quit-target` 参数自动优雅退出后再导入。",
-                "zen_running",
-            )
+    if not dry_run and not quit_zen and is_zen_running(zen_prof.path):
+        raise MigrationError(
+            f"检测到 {target_spec.display_name} 正在运行！浏览器退出时会覆盖内存中的存储库。请先退出 {target_spec.display_name}，或添加 `--quit-target` 参数自动关闭并在完成后自动重启。",
+            "zen_running",
+        )
 
     user_data_dir = arc_root / "User Data" if (arc_root / "User Data").is_dir() else arc_root
     now_us = int(time.time() * 1_000_000)
@@ -5126,43 +5239,63 @@ def _run_chromium_to_gecko_migration(
 
     backup_dir: Optional[Path] = None
     created_containers: List[ZenContainerInfo] = []
-    if not dry_run:
-        backup_dir = create_zen_backup(zen_prof, touched_ls_dir_names=touched_ls_dirs)
-        created_containers = ensure_zen_containers_written(zen_prof.containers_path, mappings)
+    was_running = False
+    did_relaunch = False
+    captured_hint = target_launch_hint
+    write_ok = False
 
-    if include_cookies:
-        schema_ver, verified_total = apply_cookies_to_zen(zen_prof, batches, conflict_policy=conflict_policy, dry_run=dry_run)
-    else:
-        schema_ver, verified_total = zen_prof.schema_version, None
+    if not dry_run and is_zen_running(zen_prof.path):
+        if quit_zen:
+            was_running = True
+            captured_hint = quit_zen_gracefully(zen_prof.path) or captured_hint
+        else:
+            raise MigrationError(
+                f"检测到 {target_spec.display_name} 正在运行！请先退出 {target_spec.display_name}，或开启自动关闭并重启后再导入。",
+                "zen_running",
+            )
 
-    if strip_waf_cookies and batches:
-        cohorts_filter = waf_target_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
-        purged_waf_cnt = purge_zen_waf_cookies(zen_prof, target_cohorts=cohorts_filter, dry_run=dry_run)
-        if purged_waf_cnt > 0:
-            batches[0][1].purged_waf += purged_waf_cnt
-            if not dry_run and zen_prof.cookies_db_path.is_file():
-                c_chk = sqlite3.connect(str(zen_prof.cookies_db_path), timeout=10.0)
-                try:
-                    verified_total = int(c_chk.execute("SELECT COUNT(*) FROM moz_cookies").fetchone()[0])
-                finally:
-                    c_chk.close()
+    try:
+        if not dry_run:
+            backup_dir = create_zen_backup(zen_prof, touched_ls_dir_names=touched_ls_dirs)
+            created_containers = ensure_zen_containers_written(zen_prof.containers_path, mappings)
 
-    if include_local_storage and ls_batches:
-        apply_local_storage_to_zen(
-            zen_prof,
-            ls_batches,
-            conflict_policy=conflict_policy,
-            now_us=now_us,
-            dry_run=dry_run,
-        )
-    if include_local_storage and fb_batches:
-        apply_firebase_idb_to_zen(
-            zen_prof,
-            fb_batches,
-            conflict_policy=conflict_policy,
-            now_us=now_us,
-            dry_run=dry_run,
-        )
+        if include_cookies:
+            schema_ver, verified_total = apply_cookies_to_zen(zen_prof, batches, conflict_policy=conflict_policy, dry_run=dry_run)
+        else:
+            schema_ver, verified_total = zen_prof.schema_version, None
+
+        if strip_waf_cookies and batches:
+            cohorts_filter = waf_target_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
+            purged_waf_cnt = purge_zen_waf_cookies(zen_prof, target_cohorts=cohorts_filter, dry_run=dry_run)
+            if purged_waf_cnt > 0:
+                batches[0][1].purged_waf += purged_waf_cnt
+                if not dry_run and zen_prof.cookies_db_path.is_file():
+                    c_chk = sqlite3.connect(str(zen_prof.cookies_db_path), timeout=10.0)
+                    try:
+                        verified_total = int(c_chk.execute("SELECT COUNT(*) FROM moz_cookies").fetchone()[0])
+                    finally:
+                        c_chk.close()
+
+        if include_local_storage and ls_batches:
+            apply_local_storage_to_zen(
+                zen_prof,
+                ls_batches,
+                conflict_policy=conflict_policy,
+                now_us=now_us,
+                dry_run=dry_run,
+            )
+        if include_local_storage and fb_batches:
+            apply_firebase_idb_to_zen(
+                zen_prof,
+                fb_batches,
+                conflict_policy=conflict_policy,
+                now_us=now_us,
+                dry_run=dry_run,
+            )
+        write_ok = not dry_run
+    finally:
+        if not dry_run and ((was_running and relaunch_target) or (write_ok and open_target_after)):
+            did_relaunch = relaunch_gecko_browser(target_spec, zen_prof.path, launch_hint=captured_hint)
 
     return ImportRunReport(
         dry_run=dry_run,
@@ -5174,6 +5307,8 @@ def _run_chromium_to_gecko_migration(
         created_containers=created_containers,
         profile_stats=[st for _, st in batches],
         verified_target_total=verified_total,
+        target_was_running=was_running,
+        target_relaunched=did_relaunch,
     )
 
 
@@ -5928,8 +6063,8 @@ def _find_chromium_main_pids(spec: ChromiumBrowserSpec, root_path: Optional[Path
                     pid_part = target.rsplit("-", 1)[1]
                     if pid_part.isdigit():
                         pid_val = int(pid_part)
-                        os.kill(pid_val, 0)
-                        pids.append(pid_val)
+                        if _is_pid_alive_not_zombie(pid_val):
+                            pids.append(pid_val)
             except OSError:
                 pass
         try:
@@ -5966,11 +6101,68 @@ def is_chromium_running(root_or_profile_path: Path, spec: Optional[ChromiumBrows
     return bool(_find_chromium_main_pids(eff_spec, root_p))
 
 
-def quit_chromium_gracefully(root_or_profile_path: Path, spec: Optional[ChromiumBrowserSpec] = None, timeout_sec: float = 12.0) -> None:
+def _capture_running_chromium_launch_hint(spec: ChromiumBrowserSpec) -> Optional[str]:
+    try:
+        suffixes = _chromium_app_suffixes_for_id(spec.browser_id)
+        if sys.platform == "darwin" and suffixes:
+            res = subprocess.run(["ps", "-ax", "-o", "pid=,comm="], capture_output=True, text=True, timeout=3)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.strip().split(None, 1)
+                    if len(parts) == 2 and any(parts[1].endswith(sfx) for sfx in suffixes):
+                        bundle = _extract_outermost_macos_app_bundle(parts[1])
+                        return str(bundle) if bundle else parts[1]
+        elif os.name != "nt":
+            for pid in _find_chromium_main_pids(spec):
+                try:
+                    exe_p = os.readlink(f"/proc/{pid}/exe")
+                    if exe_p and Path(exe_p).is_file():
+                        return exe_p
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return None
+
+
+def _cleanup_dead_chromium_locks(root_or_profile_path: Optional[Path]) -> None:
+    if root_or_profile_path is None:
+        return
+    root_p = root_or_profile_path
+    if (root_p / "Preferences").is_file() or (root_p / "Cookies").is_file() or (root_p / "Network").is_dir():
+        root_p = root_p.parent
+    ud = root_p / "User Data" if (root_p / "User Data").is_dir() else root_p
+    if not ud.is_dir():
+        return
+    slock = ud / "SingletonLock"
+    if slock.is_symlink():
+        try:
+            target = os.readlink(slock)
+            if "-" in target:
+                pid_part = target.rsplit("-", 1)[1]
+                if pid_part.isdigit():
+                    if _is_pid_alive_not_zombie(int(pid_part)):
+                        return
+                    for sname in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+                        (ud / sname).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def quit_chromium_gracefully(
+    root_or_profile_path: Path,
+    spec: Optional[ChromiumBrowserSpec] = None,
+    timeout_sec: float = 12.0,
+) -> Optional[str]:
     eff_spec = spec or infer_chromium_browser_spec(root_or_profile_path)
     root_p = root_or_profile_path
     if (root_p / "Preferences").is_file() or (root_p / "Cookies").is_file() or (root_p / "Network").is_dir():
         root_p = root_p.parent
+    in_known_root = (
+        eff_spec.browser_id != "custom"
+        and _is_path_under_known_browser_roots("chromium", eff_spec.browser_id, root_p)
+    )
+    launch_hint = _capture_running_chromium_launch_hint(eff_spec) if in_known_root else None
     for pid in _find_chromium_main_pids(eff_spec, root_p):
         try:
             os.kill(pid, signal.SIGTERM)
@@ -5979,9 +6171,212 @@ def quit_chromium_gracefully(root_or_profile_path: Path, spec: Optional[Chromium
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         if not is_chromium_running(root_p, eff_spec):
-            return
+            _cleanup_dead_chromium_locks(root_p)
+            return launch_hint
         time.sleep(0.35)
     raise MigrationError(f"等待 {eff_spec.display_name} 退出超时，请手动关闭该浏览器后重试。", "target_running")
+
+
+def _is_path_under_known_browser_roots(engine: str, browser_id: str, target_path: Path) -> bool:
+    try:
+        resolved = target_path.expanduser().resolve()
+    except OSError:
+        return False
+    if engine == "gecko":
+        g_spec = GECKO_SPECS_BY_ID.get(browser_id)
+        if g_spec is None:
+            return False
+        cand_roots = _gecko_candidate_roots_for_spec(g_spec)
+    else:
+        c_spec = CHROMIUM_SPECS_BY_ID.get(browser_id)
+        if c_spec is None:
+            return False
+        cand_roots = _chromium_candidate_roots_for_spec(c_spec)
+    for cand in cand_roots:
+        try:
+            rc = cand.expanduser().resolve()
+            if resolved == rc or rc in resolved.parents or resolved in rc.parents:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def resolve_browser_launch_target(
+    engine: str,
+    browser_id: str,
+    launch_hint: Optional[str] = None,
+    target_path: Optional[Path] = None,
+    allow_custom_path_fallback: bool = False,
+) -> Optional[Path]:
+    if launch_hint:
+        hp = Path(launch_hint).expanduser()
+        if sys.platform == "darwin":
+            bundle = _extract_outermost_macos_app_bundle(str(hp))
+            if bundle is not None:
+                return bundle
+            if hp.is_file() or hp.is_dir():
+                return hp
+        elif hp.is_file():
+            return hp
+
+    if browser_id == "custom":
+        return None
+    if target_path is not None and not allow_custom_path_fallback:
+        if not _is_path_under_known_browser_roots(engine, browser_id, target_path):
+            return None
+
+    if sys.platform == "darwin":
+        if engine == "gecko":
+            g_spec = GECKO_SPECS_BY_ID.get(browser_id)
+            suffixes = g_spec.macos_app_suffixes if g_spec else ()
+        else:
+            suffixes = _chromium_app_suffixes_for_id(browser_id)
+        app_dirs = (Path("/Applications"), Path.home() / "Applications")
+        for sfx in suffixes:
+            app_name = next((seg for seg in sfx.split("/") if seg.lower().endswith(".app")), "")
+            if not app_name:
+                continue
+            for base_dir in app_dirs:
+                cand_app = base_dir / app_name
+                if cand_app.is_dir():
+                    return cand_app
+        return None
+
+    if os.name == "nt":
+        win_candidates: List[str] = []
+        if engine == "gecko" and browser_id in GECKO_SPECS_BY_ID:
+            win_candidates.extend(GECKO_SPECS_BY_ID[browser_id].win_exe_names)
+        else:
+            win_exe_map = {
+                "chrome": "chrome.exe",
+                "chrome-beta": "chrome.exe",
+                "chrome-canary": "chrome.exe",
+                "edge": "msedge.exe",
+                "brave": "brave.exe",
+                "vivaldi": "vivaldi.exe",
+                "opera": "opera.exe",
+                "arc": "Arc.exe",
+                "helium": "helium.exe",
+                "chromium": "chromium.exe",
+            }
+            if browser_id in win_exe_map:
+                win_candidates.append(win_exe_map[browser_id])
+        for exe_name in win_candidates:
+            found_w = shutil.which(exe_name)
+            if found_w:
+                return Path(found_w)
+        return None
+
+    linux_bins: List[str] = []
+    if engine == "gecko" and browser_id in GECKO_SPECS_BY_ID:
+        linux_bins.extend(GECKO_SPECS_BY_ID[browser_id].linux_comm_names)
+    else:
+        linux_map = {
+            "chrome": ("google-chrome", "google-chrome-stable"),
+            "chrome-beta": ("google-chrome-beta",),
+            "chrome-canary": ("google-chrome-unstable",),
+            "brave": ("brave-browser", "brave"),
+            "edge": ("microsoft-edge", "microsoft-edge-stable"),
+            "vivaldi": ("vivaldi", "vivaldi-stable"),
+            "opera": ("opera",),
+            "helium": ("helium", "helium-browser"),
+            "chromium": ("chromium", "chromium-browser"),
+        }
+        linux_bins.extend(linux_map.get(browser_id, (browser_id,)))
+    for b_name in linux_bins:
+        w_path = shutil.which(b_name)
+        if w_path:
+            return Path(w_path)
+    return None
+
+
+def launch_browser_target(
+    launch_path: Optional[Path],
+    running_check: Optional[Callable[[], bool]] = None,
+    wait_timeout_sec: float = 2.5,
+) -> bool:
+    if launch_path is None:
+        return False
+    try:
+        if sys.platform == "darwin" and launch_path.is_dir() and launch_path.name.lower().endswith(".app"):
+            res = subprocess.run(
+                ["/usr/bin/open", "-a", str(launch_path)],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode != 0:
+                return False
+        else:
+            popen_kw: Dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "close_fds": True,
+            }
+            if os.name == "nt":
+                popen_kw["creationflags"] = (
+                    getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                )
+            else:
+                popen_kw["start_new_session"] = True
+            proc = subprocess.Popen([str(launch_path)], **popen_kw)
+            threading.Thread(target=proc.wait, daemon=True).start()
+    except Exception:
+        return False
+
+    if running_check is not None and wait_timeout_sec > 0:
+        deadline = time.monotonic() + wait_timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                if running_check():
+                    break
+            except Exception:
+                pass
+            time.sleep(0.15)
+    return True
+
+
+def relaunch_gecko_browser(
+    spec: GeckoBrowserSpec,
+    zen_profile_path: Optional[Path] = None,
+    launch_hint: Optional[str] = None,
+    allow_custom_path_fallback: bool = False,
+) -> bool:
+    _cleanup_dead_gecko_locks(zen_profile_path)
+    target_app = resolve_browser_launch_target(
+        "gecko",
+        spec.browser_id,
+        launch_hint=launch_hint,
+        target_path=zen_profile_path,
+        allow_custom_path_fallback=allow_custom_path_fallback,
+    )
+    return launch_browser_target(
+        target_app,
+        running_check=(lambda: is_zen_running(zen_profile_path)) if zen_profile_path is not None else None,
+    )
+
+
+def relaunch_chromium_browser(
+    spec: ChromiumBrowserSpec,
+    root_or_profile_path: Optional[Path] = None,
+    launch_hint: Optional[str] = None,
+    allow_custom_path_fallback: bool = False,
+) -> bool:
+    _cleanup_dead_chromium_locks(root_or_profile_path)
+    target_app = resolve_browser_launch_target(
+        "chromium",
+        spec.browser_id,
+        launch_hint=launch_hint,
+        target_path=root_or_profile_path,
+        allow_custom_path_fallback=allow_custom_path_fallback,
+    )
+    return launch_browser_target(
+        target_app,
+        running_check=(lambda: is_chromium_running(root_or_profile_path, spec)) if root_or_profile_path is not None else None,
+    )
 
 
 def _ensure_chromium_cookies_initialized(conn: sqlite3.Connection) -> int:
@@ -6135,79 +6530,95 @@ def rollback_chromium_backup(
     spec: Optional[ChromiumBrowserSpec] = None,
     backup_dir: Optional[Path] = None,
     quit_target: bool = False,
+    relaunch_target: bool = True,
+    launch_hint: Optional[str] = None,
 ) -> Path:
     eff_spec = spec or infer_chromium_browser_spec(profile_dir)
+    was_running = False
+    captured_hint = launch_hint
     if is_chromium_running(profile_dir, eff_spec):
         if quit_target:
-            quit_chromium_gracefully(profile_dir, eff_spec)
+            was_running = True
+            captured_hint = quit_chromium_gracefully(profile_dir, eff_spec) or captured_hint
         else:
-            raise MigrationError(f"{eff_spec.display_name} 正在运行！回滚前请先退出该浏览器（或开启自动退出）。", "target_running")
+            raise MigrationError(f"{eff_spec.display_name} 正在运行！回滚前请先退出该浏览器（或开启自动关闭并重启）。", "target_running")
 
-    candidates = list_chromium_backups(profile_dir)
-    if backup_dir is None:
-        if not candidates:
-            raise MigrationError(f"在 {profile_dir} 下未找到任何可回滚的备份。", "backup_not_found")
-        backup_dir = candidates[0]
+    try:
+        candidates = list_chromium_backups(profile_dir)
+        if backup_dir is None:
+            if not candidates:
+                raise MigrationError(f"在 {profile_dir} 下未找到任何可回滚的备份。", "backup_not_found")
+            backup_dir = candidates[0]
 
-    mpath = backup_dir / "manifest.json"
-    if not mpath.is_file():
-        raise MigrationError(f"无效的备份目录（缺少 manifest.json）: {backup_dir}", "backup_invalid")
-    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        mpath = backup_dir / "manifest.json"
+        if not mpath.is_file():
+            raise MigrationError(f"无效的备份目录（缺少 manifest.json）: {backup_dir}", "backup_invalid")
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
 
-    for entry in manifest.get("files", []):
-        rel = entry["name"]
-        dst = profile_dir / rel
-        if entry.get("existed"):
-            src = backup_dir / "files" / rel
-            if not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != entry.get("sha256"):
-                raise MigrationError(f"备份文件校验失败: {src}", "backup_corrupt")
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dst.parent / f".{dst.name}.restore-tmp"
-            shutil.copy2(src, tmp)
-            if os.name != "nt":
-                tmp.chmod(0o600)
-            os.replace(tmp, dst)
-        else:
-            dst.unlink(missing_ok=True)
+        restored_rels: Set[str] = set()
+        for entry in manifest.get("files", []):
+            rel = entry["name"]
+            restored_rels.add(rel)
+            dst = profile_dir / rel
+            if entry.get("existed"):
+                src = backup_dir / "files" / rel
+                if not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != entry.get("sha256"):
+                    raise MigrationError(f"备份文件校验失败: {src}", "backup_corrupt")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dst.parent / f".{dst.name}.restore-tmp"
+                shutil.copy2(src, tmp)
+                if os.name != "nt":
+                    tmp.chmod(0o600)
+                os.replace(tmp, dst)
+            else:
+                dst.unlink(missing_ok=True)
+        for cookie_rel in ("Network/Cookies", "Cookies"):
+            for sidecar in (cookie_rel + "-shm", cookie_rel + "-journal", cookie_rel + "-wal"):
+                if cookie_rel in restored_rels and sidecar not in restored_rels:
+                    (profile_dir / sidecar).unlink(missing_ok=True)
 
-    ls_info = manifest.get("local_storage", {})
-    ls_dir = profile_dir / "Local Storage" / "leveldb"
-    if ls_info.get("existed"):
-        ls_src = backup_dir / "local_storage_leveldb"
-        exp_files = ls_info.get("files") or {}
-        for fn, sha in exp_files.items():
-            sf = ls_src / fn
-            if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != sha:
-                raise MigrationError(f"Local Storage 备份校验失败: {sf}", "backup_corrupt")
-        if ls_dir.exists():
-            shutil.rmtree(ls_dir)
-        ls_dir.mkdir(parents=True, exist_ok=True)
-        for fn in exp_files:
-            shutil.copy2(ls_src / fn, ls_dir / fn)
-        (ls_dir / "LOCK").touch(exist_ok=True)
-    elif "local_storage" in manifest and not ls_info.get("existed"):
-        if ls_dir.exists():
-            shutil.rmtree(ls_dir)
-
-    idb_root = profile_dir / "IndexedDB"
-    for rec in manifest.get("indexeddb", []):
-        dname = rec["dir_name"]
-        td = idb_root / dname
-        if rec.get("existed"):
-            sd = backup_dir / "indexeddb" / dname
-            for rp, sha in (rec.get("files") or {}).items():
-                sf = sd / rp
+        ls_info = manifest.get("local_storage", {})
+        ls_dir = profile_dir / "Local Storage" / "leveldb"
+        if ls_info.get("existed"):
+            ls_src = backup_dir / "local_storage_leveldb"
+            exp_files = ls_info.get("files") or {}
+            for fn, sha in exp_files.items():
+                sf = ls_src / fn
                 if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != sha:
-                    raise MigrationError(f"IndexedDB 备份校验失败: {sf}", "backup_corrupt")
-            if td.exists():
-                shutil.rmtree(td)
-            td.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(sd, td)
-        else:
-            if td.exists():
-                shutil.rmtree(td)
+                    raise MigrationError(f"Local Storage 备份校验失败: {sf}", "backup_corrupt")
+            if ls_dir.exists():
+                shutil.rmtree(ls_dir)
+            ls_dir.mkdir(parents=True, exist_ok=True)
+            for fn in exp_files:
+                shutil.copy2(ls_src / fn, ls_dir / fn)
+            (ls_dir / "LOCK").touch(exist_ok=True)
+        elif "local_storage" in manifest and not ls_info.get("existed"):
+            if ls_dir.exists():
+                shutil.rmtree(ls_dir)
 
-    return backup_dir
+        idb_root = profile_dir / "IndexedDB"
+        for rec in manifest.get("indexeddb", []):
+            dname = rec["dir_name"]
+            td = idb_root / dname
+            if rec.get("existed"):
+                sd = backup_dir / "indexeddb" / dname
+                for rp, sha in (rec.get("files") or {}).items():
+                    sf = sd / rp
+                    if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != sha:
+                        raise MigrationError(f"IndexedDB 备份校验失败: {sf}", "backup_corrupt")
+                if td.exists():
+                    shutil.rmtree(td)
+                td.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(sd, td)
+            else:
+                if td.exists():
+                    shutil.rmtree(td)
+
+        _cleanup_dead_chromium_locks(profile_dir)
+        return backup_dir
+    finally:
+        if was_running and relaunch_target:
+            relaunch_chromium_browser(eff_spec, profile_dir, launch_hint=captured_hint)
 
 
 # --- PART 2: CHROMIUM WRITERS, GECKO STORAGE READER & PORTABLE ARCHIVE ---
@@ -7615,19 +8026,95 @@ def write_session_bundle_file(output_path: Path, bundle_dict: Dict[str, Any], pa
     return out
 
 
+def rollback_any_target_with_status(
+    target_selector: Any = None,
+    *,
+    target_profile_selector: Optional[str] = None,
+    backup_dir: Optional[Path] = None,
+    quit_target: bool = False,
+    relaunch_target: bool = True,
+    target_launch_hint: Optional[str] = None,
+) -> Tuple[Path, bool]:
+    tgt_ep = resolve_any_endpoint(target_selector, prefer_engine="gecko")
+    did_relaunch = False
+    if tgt_ep.engine == "gecko":
+        zp = select_zen_profile(tgt_ep.gecko_profiles, target_profile_selector)
+        g_spec = tgt_ep.gecko_spec or infer_gecko_browser_spec(zp.path)
+        was_running = is_zen_running(zp.path)
+        in_known_g = _is_path_under_known_browser_roots("gecko", g_spec.browser_id, zp.path)
+        captured_hint = (_capture_running_gecko_launch_hint(g_spec) if (was_running and in_known_g) else None) or target_launch_hint
+        try:
+            restored = rollback_zen_backup(
+                zp,
+                backup_dir=backup_dir,
+                quit_zen=quit_target,
+                relaunch_zen=False,
+                launch_hint=captured_hint,
+            )
+        finally:
+            if was_running and quit_target and relaunch_target and not is_zen_running(zp.path):
+                did_relaunch = relaunch_gecko_browser(g_spec, zp.path, launch_hint=captured_hint)
+        return restored, did_relaunch
+
+    cp = select_chromium_profile(tgt_ep.chromium_profiles, target_profile_selector)
+    c_spec = tgt_ep.chromium_spec or infer_chromium_browser_spec(tgt_ep.root_path)
+    was_running = is_chromium_running(tgt_ep.root_path, c_spec)
+    in_known_c = c_spec.browser_id != "custom" and _is_path_under_known_browser_roots("chromium", c_spec.browser_id, tgt_ep.root_path)
+    captured_hint = (_capture_running_chromium_launch_hint(c_spec) if (was_running and in_known_c) else None) or target_launch_hint
+    try:
+        restored = rollback_chromium_backup(
+            cp.profile_dir,
+            spec=c_spec,
+            backup_dir=backup_dir,
+            quit_target=quit_target,
+            relaunch_target=False,
+            launch_hint=captured_hint,
+        )
+    finally:
+        if was_running and quit_target and relaunch_target and not is_chromium_running(tgt_ep.root_path, c_spec):
+            did_relaunch = relaunch_chromium_browser(c_spec, tgt_ep.root_path, launch_hint=captured_hint)
+    return restored, did_relaunch
+
+
 def rollback_any_target(
     target_selector: Any = None,
     *,
     target_profile_selector: Optional[str] = None,
     backup_dir: Optional[Path] = None,
     quit_target: bool = False,
+    relaunch_target: bool = True,
+    target_launch_hint: Optional[str] = None,
 ) -> Path:
+    return rollback_any_target_with_status(
+        target_selector,
+        target_profile_selector=target_profile_selector,
+        backup_dir=backup_dir,
+        quit_target=quit_target,
+        relaunch_target=relaunch_target,
+        target_launch_hint=target_launch_hint,
+    )[0]
+
+
+def open_any_target_browser(
+    target_selector: Any = None,
+    *,
+    target_profile_selector: Optional[str] = None,
+    launch_hint: Optional[str] = None,
+) -> Tuple[str, bool]:
     tgt_ep = resolve_any_endpoint(target_selector, prefer_engine="gecko")
     if tgt_ep.engine == "gecko":
         zp = select_zen_profile(tgt_ep.gecko_profiles, target_profile_selector)
-        return rollback_zen_backup(zp, backup_dir=backup_dir, quit_zen=quit_target)
-    cp = select_chromium_profile(tgt_ep.chromium_profiles, target_profile_selector)
-    return rollback_chromium_backup(cp.profile_dir, spec=tgt_ep.chromium_spec, backup_dir=backup_dir, quit_target=quit_target)
+        if is_zen_running(zp.path):
+            return tgt_ep.display_name, True
+        g_spec = tgt_ep.gecko_spec or infer_gecko_browser_spec(zp.path)
+        ok = relaunch_gecko_browser(g_spec, zp.path, launch_hint=launch_hint, allow_custom_path_fallback=bool(launch_hint))
+        return tgt_ep.display_name, ok
+    select_chromium_profile(tgt_ep.chromium_profiles, target_profile_selector)
+    c_spec = tgt_ep.chromium_spec or infer_chromium_browser_spec(tgt_ep.root_path)
+    if is_chromium_running(tgt_ep.root_path, c_spec):
+        return tgt_ep.display_name, True
+    ok = relaunch_chromium_browser(c_spec, tgt_ep.root_path, launch_hint=launch_hint, allow_custom_path_fallback=bool(launch_hint))
+    return tgt_ep.display_name, ok
 
 
 def run_universal_session_migration(
@@ -7655,6 +8142,9 @@ def run_universal_session_migration(
     partitioned_mode: str = "convert",
     dry_run: bool = False,
     quit_target: bool = False,
+    relaunch_target: bool = True,
+    open_target_after: bool = False,
+    target_launch_hint: Optional[str] = None,
     explicit_passphrase: Optional[str] = None,
     target_explicit_passphrase: Optional[str] = None,
 ) -> ImportRunReport:
@@ -7690,6 +8180,9 @@ def run_universal_session_migration(
             partitioned_mode=partitioned_mode,
             dry_run=dry_run,
             quit_zen=quit_target,
+            relaunch_target=relaunch_target,
+            open_target_after=open_target_after,
+            target_launch_hint=target_launch_hint,
             explicit_passphrase=explicit_passphrase,
         )
 
@@ -7866,12 +8359,18 @@ def run_universal_session_migration(
                 raise MigrationError("来源配置与目标配置指向同一个浏览器目录，已阻止自覆盖写入。", "same_profile")
 
         tgt_spec = tgt_ep.chromium_spec or infer_chromium_browser_spec(tgt_ep.root_path)
+        was_running = False
+        did_relaunch = False
+        captured_hint = target_launch_hint
+        write_ok = False
+
         if not dry_run and is_chromium_running(tgt_ep.root_path, tgt_spec):
             if quit_target:
-                quit_chromium_gracefully(tgt_ep.root_path, tgt_spec)
+                was_running = True
+                captured_hint = quit_chromium_gracefully(tgt_ep.root_path, tgt_spec) or captured_hint
             else:
                 raise MigrationError(
-                    f"检测到目标浏览器 {tgt_spec.display_name} 正在运行！请先关闭 {tgt_spec.display_name}，或勾选自动退出后再导入。",
+                    f"检测到目标浏览器 {tgt_spec.display_name} 正在运行！请先关闭 {tgt_spec.display_name}，或勾选自动关闭并重启后再导入。",
                     "target_running",
                 )
 
@@ -7898,34 +8397,38 @@ def run_universal_session_migration(
             c_fb_batches.append((fb_list, st))
 
         bk_dir: Optional[Path] = None
-        if not dry_run:
-            bk_dir = create_chromium_backup(tgt_cp, touched_idb_dir_names=touched_idb_names)
+        db_ver, verified_tot = 24, None
+        try:
+            if not dry_run:
+                bk_dir = create_chromium_backup(tgt_cp, touched_idb_dir_names=touched_idb_names)
 
-        tgt_ud = tgt_ep.root_path / "User Data" if (tgt_ep.root_path / "User Data").is_dir() else tgt_ep.root_path
-        tkc = tgt_spec.keychain_services[0] if tgt_spec.keychain_services else ("Chrome Safe Storage", "Chrome")
-        eff_tgt_pw = target_explicit_passphrase if target_explicit_passphrase is not None else explicit_passphrase
+            tgt_ud = tgt_ep.root_path / "User Data" if (tgt_ep.root_path / "User Data").is_dir() else tgt_ep.root_path
+            tkc = tgt_spec.keychain_services[0] if tgt_spec.keychain_services else ("Chrome Safe Storage", "Chrome")
+            eff_tgt_pw = target_explicit_passphrase if target_explicit_passphrase is not None else explicit_passphrase
 
-        if include_cookies:
-            with EphemeralArcKeyVault(tgt_ud, keychain_service=tkc[0], keychain_account=tkc[1], explicit_passphrase=eff_tgt_pw, keychain_candidates=tgt_spec.keychain_services) as tgt_vault:
-                db_ver, verified_tot = apply_cookies_to_chromium(tgt_cp, c_batches, tgt_vault, conflict_policy=conflict_policy, dry_run=dry_run)
-        else:
-            db_ver, verified_tot = 24, None
+            if include_cookies:
+                with EphemeralArcKeyVault(tgt_ud, keychain_service=tkc[0], keychain_account=tkc[1], explicit_passphrase=eff_tgt_pw, keychain_candidates=tgt_spec.keychain_services) as tgt_vault:
+                    db_ver, verified_tot = apply_cookies_to_chromium(tgt_cp, c_batches, tgt_vault, conflict_policy=conflict_policy, dry_run=dry_run)
 
-        if strip_waf_cookies and c_batches:
-            bds_f = waf_bds if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
-            pwaf = purge_chromium_waf_cookies(tgt_cp, target_domains=bds_f, dry_run=dry_run)
-            if pwaf > 0:
-                c_batches[0][1].purged_waf += pwaf
-                if not dry_run and tgt_cp.cookies_db_path.is_file():
-                    chk = sqlite3.connect(str(tgt_cp.cookies_db_path), timeout=10.0)
-                    try:
-                        verified_tot = int(chk.execute("SELECT COUNT(*) FROM cookies").fetchone()[0])
-                    finally:
-                        chk.close()
+            if strip_waf_cookies and c_batches:
+                bds_f = waf_bds if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
+                pwaf = purge_chromium_waf_cookies(tgt_cp, target_domains=bds_f, dry_run=dry_run)
+                if pwaf > 0:
+                    c_batches[0][1].purged_waf += pwaf
+                    if not dry_run and tgt_cp.cookies_db_path.is_file():
+                        chk = sqlite3.connect(str(tgt_cp.cookies_db_path), timeout=10.0)
+                        try:
+                            verified_tot = int(chk.execute("SELECT COUNT(*) FROM cookies").fetchone()[0])
+                        finally:
+                            chk.close()
 
-        if include_local_storage:
-            apply_local_storage_to_chromium(tgt_cp, c_ls_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
-            apply_firebase_idb_to_chromium(tgt_cp, c_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
+            if include_local_storage:
+                apply_local_storage_to_chromium(tgt_cp, c_ls_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
+                apply_firebase_idb_to_chromium(tgt_cp, c_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
+            write_ok = not dry_run
+        finally:
+            if not dry_run and ((was_running and relaunch_target) or (write_ok and open_target_after)):
+                did_relaunch = relaunch_chromium_browser(tgt_spec, tgt_ep.root_path, launch_hint=captured_hint)
 
         return ImportRunReport(
             dry_run=dry_run,
@@ -7937,19 +8440,28 @@ def run_universal_session_migration(
             created_containers=[],
             profile_stats=[st for _, st in c_batches],
             verified_target_total=verified_tot,
+            target_was_running=was_running,
+            target_relaunched=did_relaunch,
         )
 
     tgt_zp = select_zen_profile(tgt_ep.gecko_profiles, target_profile_selector)
+    tgt_g_spec = tgt_ep.gecko_spec or infer_gecko_browser_spec(tgt_zp.path)
     for _, _, src_pdir, _, _, _, _, _, _ in src_units:
         if src_pdir is not None and src_pdir.resolve() == tgt_zp.path.resolve():
             raise MigrationError("来源配置与目标配置指向同一个 Profile 目录，已阻止自覆盖写入。", "same_profile")
 
+    was_running = False
+    did_relaunch = False
+    captured_hint = target_launch_hint
+    write_ok = False
+
     if not dry_run and is_zen_running(tgt_zp.path):
         if quit_target:
-            quit_zen_gracefully(tgt_zp.path)
+            was_running = True
+            captured_hint = quit_zen_gracefully(tgt_zp.path) or captured_hint
         else:
             raise MigrationError(
-                f"检测到 {tgt_ep.display_name} 正在运行！请先关闭该浏览器，或开启自动退出后再导入。",
+                f"检测到 {tgt_ep.display_name} 正在运行！请先关闭该浏览器，或开启自动关闭并重启后再导入。",
                 "zen_running",
             )
 
@@ -7987,22 +8499,29 @@ def run_universal_session_migration(
                 touched_ls.append(spec.dir_name)
         g_fb_batches.append((p_fb, st))
 
-    bk_dir = create_zen_backup(tgt_zp, touched_ls_dir_names=touched_ls) if not dry_run else None
-    schema_ver, verified_tot = apply_cookies_to_zen(tgt_zp, g_batches, conflict_policy=conflict_policy, dry_run=dry_run) if include_cookies else (tgt_zp.schema_version, None)
-    if strip_waf_cookies and g_batches:
-        cf = waf_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
-        pw = purge_zen_waf_cookies(tgt_zp, target_cohorts=cf, dry_run=dry_run)
-        if pw > 0:
-            g_batches[0][1].purged_waf += pw
-            if not dry_run and tgt_zp.cookies_db_path.is_file():
-                chk = sqlite3.connect(str(tgt_zp.cookies_db_path), timeout=10.0)
-                try:
-                    verified_tot = int(chk.execute("SELECT COUNT(*) FROM moz_cookies").fetchone()[0])
-                finally:
-                    chk.close()
-    if include_local_storage:
-        apply_local_storage_to_zen(tgt_zp, g_ls_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
-        apply_firebase_idb_to_zen(tgt_zp, g_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
+    bk_dir = None
+    schema_ver, verified_tot = tgt_zp.schema_version, None
+    try:
+        bk_dir = create_zen_backup(tgt_zp, touched_ls_dir_names=touched_ls) if not dry_run else None
+        schema_ver, verified_tot = apply_cookies_to_zen(tgt_zp, g_batches, conflict_policy=conflict_policy, dry_run=dry_run) if include_cookies else (tgt_zp.schema_version, None)
+        if strip_waf_cookies and g_batches:
+            cf = waf_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
+            pw = purge_zen_waf_cookies(tgt_zp, target_cohorts=cf, dry_run=dry_run)
+            if pw > 0:
+                g_batches[0][1].purged_waf += pw
+                if not dry_run and tgt_zp.cookies_db_path.is_file():
+                    chk = sqlite3.connect(str(tgt_zp.cookies_db_path), timeout=10.0)
+                    try:
+                        verified_tot = int(chk.execute("SELECT COUNT(*) FROM moz_cookies").fetchone()[0])
+                    finally:
+                        chk.close()
+        if include_local_storage:
+            apply_local_storage_to_zen(tgt_zp, g_ls_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
+            apply_firebase_idb_to_zen(tgt_zp, g_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
+        write_ok = not dry_run
+    finally:
+        if not dry_run and ((was_running and relaunch_target) or (write_ok and open_target_after)):
+            did_relaunch = relaunch_gecko_browser(tgt_g_spec, tgt_zp.path, launch_hint=captured_hint)
 
     return ImportRunReport(
         dry_run=dry_run,
@@ -8014,6 +8533,8 @@ def run_universal_session_migration(
         created_containers=[],
         profile_stats=[st for _, st in g_batches],
         verified_target_total=verified_tot,
+        target_was_running=was_running,
+        target_relaunched=did_relaunch,
     )
 
 
@@ -8043,6 +8564,9 @@ def run_cookie_migration(
     partitioned_mode: str = "convert",
     dry_run: bool = False,
     quit_zen: bool = False,
+    relaunch_target: bool = True,
+    open_target_after: bool = False,
+    target_launch_hint: Optional[str] = None,
     explicit_passphrase: Optional[str] = None,
     target_explicit_passphrase: Optional[str] = None,
 ) -> ImportRunReport:
@@ -8070,6 +8594,9 @@ def run_cookie_migration(
         partitioned_mode=partitioned_mode,
         dry_run=dry_run,
         quit_target=quit_zen,
+        relaunch_target=relaunch_target,
+        open_target_after=open_target_after,
+        target_launch_hint=target_launch_hint,
         explicit_passphrase=explicit_passphrase,
         target_explicit_passphrase=target_explicit_passphrase,
     )
@@ -8146,22 +8673,29 @@ def print_sites_table(catalog: Sequence[SiteCatalogEntry], limit: int = 60) -> N
 
 
 def print_import_report(report: ImportRunReport) -> None:
-    mode_banner = "【DRY-RUN 预演报告（未修改任何 Zen 文件）】" if report.dry_run else "【正式导入完成报告】"
+    mode_banner = "【DRY-RUN 预演报告（未修改任何目标浏览器文件）】" if report.dry_run else "【正式导入完成报告】"
     print("\n" + "=" * 78)
     print(f"  {mode_banner}")
     print("=" * 78)
-    print(f"  Zen Profile       : {report.zen_profile}")
-    print(f"  cookies.sqlite 版本: Schema v{report.zen_schema_version} | expiry 单位: {report.expiry_unit}")
+    print(f"  目标浏览器配置    : {report.zen_profile}")
+    print(f"  Cookie 存储格式   : Schema v{report.zen_schema_version} | expiry 单位: {report.expiry_unit}")
     if report.backup_dir:
         print(f"  自动备份目录      : {report.backup_dir}")
     if report.created_containers:
         c_list = ", ".join(f"{c.name} (#{c.user_context_id})" for c in report.created_containers)
-        print(f"  新建 Zen 容器     : {c_list}")
+        print(f"  新建容器          : {c_list}")
+    if not report.dry_run:
+        if report.target_relaunched and report.target_was_running:
+            print("  目标浏览器状态    : 导入完成后已自动重启")
+        elif report.target_relaunched:
+            print("  目标浏览器状态    : 导入完成后已自动启动")
+        elif report.target_was_running:
+            print("  目标浏览器状态    : 导入前已自动关闭（按参数保持关闭）")
 
     print("-" * 78)
     for st in report.profile_stats:
         cid_str = "Default(0)" if st.user_context_id == 0 else f"#{st.user_context_id}"
-        print(f"  * Arc [{st.arc_profile} / {st.arc_display_name}] -> Zen 容器 [{st.container_name} {cid_str}]")
+        print(f"  * 来源 [{st.arc_profile} / {st.arc_display_name}] -> 目标 [{st.container_name} {cid_str}]")
         print(
             f"      Cookies       : 读取 {st.read_total} | 新增 {st.added} | 覆盖更新 {st.updated} | 清理旧残余 {st.purged_stale} | 跳过 {st.skipped_existing}"
         )
@@ -8174,7 +8708,7 @@ def print_import_report(report: ImportRunReport) -> None:
             )
         if st.skipped_waf or st.purged_waf:
             print(
-                f"      WAF 指纹剥离  : 跳过源端瞬态盾 {st.skipped_waf} 条 | 清理 Zen 残留盾 {st.purged_waf} 条"
+                f"      WAF 指纹剥离  : 跳过源端瞬态盾 {st.skipped_waf} 条 | 清理目标残留盾 {st.purged_waf} 条"
             )
         for w_msg in st.warnings:
             print(f"      [提示]        : {w_msg}")
@@ -8190,8 +8724,8 @@ def print_import_report(report: ImportRunReport) -> None:
         f"Local Storage 写入源: {totals['ls_origins_written']} (键 +{totals['ls_keys_added']}/~{totals['ls_keys_updated']})"
     )
     if report.verified_target_total is not None:
-        print(f"  目标库校验 => Zen cookies.sqlite & LSNG 完整性 OK，当前有效 Cookie 总数: {report.verified_target_total}")
-        print("  回滚指令   => 如需恢复导入前状态，运行: python3 arc2zen_cookies.py rollback")
+        print(f"  目标库校验 => 存储库完整性校验通过，当前有效 Cookie 总数: {report.verified_target_total}")
+        print("  回滚指令   => 如需恢复导入前状态，运行: python3 browser_sessions.py rollback --quit-target")
     print("=" * 78 + "\n")
 
 
@@ -8200,7 +8734,7 @@ GUI_TEMPLATE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>arc2zen v1.3 — 可视化站点筛选与跨内核存储迁移工作台</title>
+<title>browser-sessions v__TOOL_VERSION__ — 可视化站点筛选与跨浏览器全向登录会话互导工作台</title>
 <script>
 (function() {
   try {
@@ -8693,7 +9227,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
           </label>
           <label class="check-label">
             <input type="checkbox" id="autoQuitZen" checked>
-            <span id="autoQuitLabel">导入前自动退出目标浏览器</span>
+            <span id="autoQuitLabel">自动关闭并重启目标浏览器</span>
           </label>
         </div>
       </div>
@@ -8780,7 +9314,10 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
     <section class="report-panel" id="reportPanel" hidden>
       <div class="report-header">
         <strong id="reportTitle">执行报告</strong>
-        <button type="button" class="btn btn-subtle" id="closeReportBtn">收起</button>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button type="button" class="btn btn-subtle" id="openTargetBtn" hidden>启动目标浏览器</button>
+          <button type="button" class="btn btn-subtle" id="closeReportBtn">收起</button>
+        </div>
       </div>
       <div class="report-body" id="reportBody"></div>
     </section>
@@ -8819,6 +9356,7 @@ let currentSourceId = "";
 let currentTargetId = "";
 let currentSourceName = "Chromium";
 let currentTargetName = "Firefox";
+let currentTargetRunning = false;
 let selectedDomains = new Set();
 let expandedDomains = new Set();
 let activeTab = "all";
@@ -8862,7 +9400,9 @@ async function api(path, payload) {
     if (path === "/api/scan") return PRELOADED.scan;
     if (path === "/api/sites") return PRELOADED.sites;
     if (path === "/api/import") return PRELOADED.report;
-    if (path === "/api/rollback") return { restored_from: "backup-20261218-preview" };
+    if (path === "/api/rollback") return { restored_from: "backup-20261218-preview", target_relaunched: false };
+    if (path === "/api/open_target") return { browser_name: currentTargetName, launched: true };
+    if (path === "/api/decode_bundle") return { bundle: PRELOADED.bundle || { format: "browser-sessions-bundle", version: 1, profiles: [] } };
   }
   const res = await fetch(path, {
     method: "POST",
@@ -8959,9 +9499,15 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       sel.appendChild(opt);
     });
 
-    document.getElementById("autoQuitLabel").textContent = "自动退出 " + currentTargetName;
+    currentTargetRunning = Boolean(scan.zen_running);
+    document.getElementById("autoQuitLabel").textContent = "自动关闭并重启 " + currentTargetName;
     document.getElementById("missingTabLabel").textContent = currentTargetName + " 未收录";
     document.getElementById("targetColHeader").textContent = currentTargetName + " 状态 / 活跃";
+    const openBtn = document.getElementById("openTargetBtn");
+    if (openBtn) {
+      openBtn.textContent = "启动 " + currentTargetName;
+      if (currentTargetRunning) openBtn.hidden = true;
+    }
 
     const dot = document.getElementById("zenStatusDot");
     const stxt = document.getElementById("zenStatusText");
@@ -9286,11 +9832,12 @@ async function executeMigration(dryRun) {
       quit_zen: document.getElementById("autoQuitZen").checked,
       partitioned_mode: document.getElementById("convertPartitioned").checked ? "convert" : "skip"
     });
+    const relaunchNote = (!dryRun && rep.target_relaunched) ? ("，已自动重启 " + currentTargetName) : "";
+    if (!dryRun) await refreshAll(document.getElementById("zenProfile").value);
     showNotice("ok", dryRun
       ? ("模拟预演完成：共校验 " + chosen.length + " 个站点，未改动任何目标浏览器本地文件。")
-      : ("迁移完成：所选 " + chosen.length + " 个站点的 Cookie 与 Local Storage 已写入并通过完整性自检。"));
+      : ("迁移完成：所选 " + chosen.length + " 个站点的 Cookie 与 Local Storage 已写入并通过完整性自检" + relaunchNote + "。"));
     renderReportPanel(rep, chosen.length);
-    if (!dryRun) await refreshAll(document.getElementById("zenProfile").value);
   } catch (err) {
     showNotice("error", err.message);
   } finally {
@@ -9324,8 +9871,9 @@ async function handleRollbackClick() {
       zen_profile: document.getElementById("zenProfile").value,
       quit_zen: document.getElementById("autoQuitZen").checked
     });
-    showNotice("ok", "已无损恢复至最近备份: " + res.restored_from);
+    const rbNote = res.target_relaunched ? ("（已自动重启 " + currentTargetName + "）") : "";
     await refreshAll(document.getElementById("zenProfile").value);
+    showNotice("ok", "已无损恢复至最近备份: " + res.restored_from + rbNote);
   } catch (err) {
     showNotice("error", err.message);
   } finally {
@@ -9337,8 +9885,14 @@ function renderReportPanel(rep, siteCount) {
   const panel = document.getElementById("reportPanel");
   const title = document.getElementById("reportTitle");
   const body = document.getElementById("reportBody");
+  const openBtn = document.getElementById("openTargetBtn");
   panel.hidden = false;
-  title.textContent = (rep.dry_run ? "模拟预演报告" : "导入执行报告") + " · " + siteCount + " 个站点";
+  const relaunchTag = (!rep.dry_run && rep.target_relaunched) ? (" · 已自动重启 " + currentTargetName) : "";
+  title.textContent = (rep.dry_run ? "模拟预演报告" : "导入执行报告") + " · " + siteCount + " 个站点" + relaunchTag;
+  if (openBtn) {
+    openBtn.textContent = "启动 " + currentTargetName;
+    openBtn.hidden = Boolean(rep.dry_run || rep.target_relaunched || currentTargetRunning);
+  }
   const t = rep.totals || {};
   body.innerHTML =
     '<div class="metrics-strip">' +
@@ -9382,6 +9936,23 @@ document.getElementById("toggleMappingBtn").addEventListener("click", function()
 });
 document.getElementById("closeReportBtn").addEventListener("click", function() {
   document.getElementById("reportPanel").hidden = true;
+});
+document.getElementById("openTargetBtn").addEventListener("click", async function() {
+  if (busy) return;
+  setBusy(true, true);
+  try {
+    const res = await api("/api/open_target", {
+      target_browser: currentTargetId || null,
+      zen_profile: document.getElementById("zenProfile").value
+    });
+    await refreshAll(document.getElementById("zenProfile").value);
+    document.getElementById("openTargetBtn").hidden = true;
+    showNotice("ok", "已启动 " + (res.browser_name || currentTargetName) + "。");
+  } catch (err) {
+    showNotice("error", err.message);
+  } finally {
+    setBusy(false, true);
+  }
 });
 
 ["includeLocalStorage", "includeSession", "stripWafCookies", "hideTrackers"].forEach(function(id) {
@@ -9490,14 +10061,44 @@ document.getElementById("clearBundleBtn").addEventListener("click", function() {
   initializedSelection = false;
   refreshAll(document.getElementById("zenProfile").value, currentSourceId, currentTargetId);
 });
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  const chunks = [];
+  for (let i = 0; i < bytes.length; i += 32768) {
+    chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 32768)));
+  }
+  return btoa(chunks.join(""));
+}
+
 document.getElementById("bundleFileInput").addEventListener("change", function(e) {
   const f = e.target.files && e.target.files[0];
   if (!f) return;
   const reader = new FileReader();
   reader.onload = async function() {
     try {
-      const parsed = JSON.parse(String(reader.result || ""));
-      if (!parsed || parsed.format !== "browser-sessions-bundle") throw new Error("不是有效的 browser-sessions 会话包 (.json)");
+      const buf = reader.result;
+      const u8 = new Uint8Array(buf);
+      const isEncryptedPsb = (
+        u8.length >= 6 &&
+        u8[0] === 0x50 && u8[1] === 0x53 && u8[2] === 0x42 &&
+        u8[3] === 0x45 && u8[4] === 0x31 && u8[5] === 0x00
+      );
+      let parsed = null;
+      if (isEncryptedPsb) {
+        const pw = window.prompt("该会话文件受口令加密保护 (.psb)，请输入解密口令：", "");
+        if (pw === null) return;
+        const decRes = await api("/api/decode_bundle", {
+          raw_b64: arrayBufferToBase64(buf),
+          passphrase: pw
+        });
+        parsed = decRes.bundle;
+      } else {
+        const txt = new TextDecoder("utf-8").decode(u8);
+        parsed = JSON.parse(txt);
+      }
+      if (!parsed || parsed.format !== "browser-sessions-bundle") {
+        throw new Error("不是有效的 browser-sessions 会话包 (.json / .psb)");
+      }
       loadedBundleData = parsed;
       loadedBundleName = f.name;
       initializedSelection = false;
@@ -9509,7 +10110,7 @@ document.getElementById("bundleFileInput").addEventListener("change", function(e
       e.target.value = "";
     }
   };
-  reader.readAsText(f);
+  reader.readAsArrayBuffer(f);
 });
 document.getElementById("btnExport").addEventListener("click", async function() {
   if (busy) return;
@@ -9568,24 +10169,30 @@ def create_gui_http_server(
 
         def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def do_GET(self) -> None:
             if self.path != "/":
                 self.send_error(404)
                 return
             body = rendered_html.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def do_POST(self) -> None:
             tok_hdr = self.headers.get("X-C2F-Token") or self.headers.get("X-Arc2Zen-Token")
@@ -9596,7 +10203,8 @@ def create_gui_http_server(
             req = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
             eff_source = req.get("source_browser") or arc_path
             eff_target = req.get("target_browser") or zen_path
-            bundle_in = req.get("bundle_data")
+            raw_bundle_in = req.get("bundle_data")
+            bundle_in = _decode_bundle_obj(raw_bundle_in) if raw_bundle_in else None
             try:
                 if self.path == "/api/scan":
                     src_ep = None if bundle_in else resolve_any_endpoint(eff_source)
@@ -9731,19 +10339,30 @@ def create_gui_http_server(
                     bname = str((b_dict.get("source") or {}).get("browser_id") or "browser").replace("/", "-")
                     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
                     self._send_json(200, {"bundle": safe_b, "filename": f"sessions-{bname}-{stamp}.json"})
+                elif self.path == "/api/decode_bundle":
+                    raw_b64 = str(req.get("raw_b64") or "")
+                    if not raw_b64:
+                        raise MigrationError("缺少会话包文件数据。", "bundle_invalid")
+                    raw_bytes = base64.b64decode(raw_b64)
+                    pw_arg = req.get("passphrase")
+                    decoded_b = deserialize_session_bundle_bytes(
+                        raw_bytes,
+                        passphrase=(str(pw_arg) if pw_arg is not None else None),
+                    )
+                    self._send_json(200, {"bundle": _encode_bundle_obj(decoded_b)})
                 elif self.path == "/api/import":
                     sel_bds = req.get("selected_base_domains")
                     inc_ck = req.get("include_cookies")
                     inc_ls = req.get("include_local_storage")
                     st_waf = req.get("strip_waf_cookies")
                     lnk_sso = req.get("auto_link_sso")
-                    b_dec = _decode_bundle_obj(bundle_in) if bundle_in else None
+                    relaunch_flag = req.get("relaunch_target")
                     rep = run_universal_session_migration(
                         source_selector=eff_source,
                         target_selector=eff_target,
                         target_profile_selector=req.get("zen_profile"),
                         source_profile_filters=req.get("arc_profiles") or (),
-                        bundle_data=b_dec,
+                        bundle_data=bundle_in,
                         domain_filters=req.get("domains") or (),
                         selected_base_domains=sel_bds if sel_bds is not None else None,
                         conflict_policy=req.get("conflict_policy") or "overwrite",
@@ -9755,6 +10374,8 @@ def create_gui_http_server(
                         partitioned_mode=req.get("partitioned_mode") or "convert",
                         dry_run=bool(req.get("dry_run")),
                         quit_target=bool(req.get("quit_zen")),
+                        relaunch_target=True if relaunch_flag is None else bool(relaunch_flag),
+                        open_target_after=bool(req.get("open_target_after")),
                     )
                     self._send_json(
                         200,
@@ -9764,17 +10385,30 @@ def create_gui_http_server(
                             "expiry_unit": rep.expiry_unit,
                             "backup_dir": rep.backup_dir,
                             "verified_target_total": rep.verified_target_total,
+                            "target_was_running": rep.target_was_running,
+                            "target_relaunched": rep.target_relaunched,
                             "totals": rep.summary_totals(),
                             "profile_stats": [dataclasses.asdict(s) for s in rep.profile_stats],
                         },
                     )
                 elif self.path == "/api/rollback":
-                    restored = rollback_any_target(
+                    relaunch_flag = req.get("relaunch_target")
+                    restored, did_relaunch = rollback_any_target_with_status(
                         eff_target,
                         target_profile_selector=req.get("zen_profile"),
                         quit_target=bool(req.get("quit_zen")),
+                        relaunch_target=True if relaunch_flag is None else bool(relaunch_flag),
                     )
-                    self._send_json(200, {"restored_from": str(restored)})
+                    self._send_json(200, {"restored_from": str(restored), "target_relaunched": did_relaunch})
+                elif self.path == "/api/open_target":
+                    bname, ok = open_any_target_browser(
+                        eff_target,
+                        target_profile_selector=req.get("zen_profile"),
+                        launch_hint=req.get("launch_hint"),
+                    )
+                    if not ok:
+                        raise MigrationError(f"未能自动定位并启动 {bname} 应用程序，请手动打开浏览器。", "launch_failed")
+                    self._send_json(200, {"browser_name": bname, "launched": ok})
                 else:
                     self._send_json(404, {"error": "Unknown endpoint"})
             except MigrationError as exc:
@@ -9814,15 +10448,15 @@ def launch_local_gui(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="browser_sessions.py",
-        description="Chromium 系 (Chrome/Arc/Brave/Edge/Helium/Dia/Vivaldi) -> Firefox 系 (Firefox/Zen/Floorp/LibreWolf/Waterfox) 跨内核完整登录会话迁移工作台。",
+        description="Chromium ↔ Firefox 全向登录会话互导与便携会话包 (.json / .psb) 导入/导出工作台。",
     )
     parser.add_argument(
         "--source", "--arc", dest="arc",
-        help="来源 Chromium 浏览器 ID (arc/chrome/helium/brave/edge/dia/vivaldi/chromium) 或自定义 User Data 目录",
+        help="来源浏览器 ID (helium/ego-lite/arc/chrome/dia/comet/tabbit/brave/edge/vivaldi/opera/zen/firefox/floorp/librewolf/waterfox) 或自定义目录",
     )
     parser.add_argument(
         "--target", "--zen", dest="zen",
-        help="目标 Firefox/Gecko 浏览器 ID (zen/firefox/floorp/librewolf/waterfox) 或自定义配置目录",
+        help="目标浏览器 ID (ego-lite/helium/arc/chrome/brave/edge/zen/firefox/floorp/librewolf/waterfox) 或自定义目录",
     )
     parser.add_argument(
         "--target-profile", "--zen-profile", dest="zen_profile",
@@ -9852,7 +10486,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_imp = sub.add_parser("import", help="解密 Arc Cookie 并连同站点 Local Storage 按条件导入到 Zen 浏览器")
     p_imp.add_argument("--dry-run", action="store_true", help="仅在内存中预演解密与冲突统计，不写入 Zen")
     p_imp.add_argument("--yes", "-y", action="store_true", help="跳过交互确认直接执行")
-    p_imp.add_argument("--quit-target", "--quit-zen", dest="quit_zen", action="store_true", help="若目标浏览器正在运行，先自动优雅退出")
+    p_imp.add_argument("--quit-target", "--quit-zen", dest="quit_zen", action="store_true", help="若目标浏览器正在运行，先自动优雅退出并在导入完成后自动重启")
+    p_imp.add_argument("--no-relaunch", action="store_true", help="配合 --quit-target 使用：仅关闭目标浏览器，导入完成后不自动重启")
+    p_imp.add_argument("--open-target", action="store_true", help="导入完成后自动启动目标浏览器（即使导入前未运行）")
     p_imp.add_argument("--source-profile", "--arc-profile", dest="arc_profile", action="append", default=[], help="仅导入指定的来源 Chromium Profile")
     p_imp.add_argument("--domain", action="append", default=[], help="仅导入匹配的站点域名及其子域名 (可重复或逗号分隔)")
     p_imp.add_argument("--exclude-domain", action="append", default=[], help="排除匹配的站点域名及其子域名")
@@ -9889,10 +10525,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--keep-waf-cookies", action="store_true", help="保留瞬态 WAF 记录")
     p_exp.add_argument("--no-sso-link", action="store_true", help="禁止自动联动 SSO 关联主域")
 
-    p_rb = sub.add_parser("rollback", help="一键回滚 Zen 的 cookies.sqlite、Local Storage 与 containers.json 到导入前备份")
+    p_rb = sub.add_parser("rollback", help="一键回滚目标浏览器的 Cookie、Local Storage、IndexedDB 与容器配置到导入前备份")
     p_rb.add_argument("--backup-dir", help="指定具体备份目录（默认恢复最新一次备份）")
     p_rb.add_argument("--list", action="store_true", help="仅列出所有历史备份")
-    p_rb.add_argument("--quit-target", "--quit-zen", dest="quit_zen", action="store_true", help="回滚前自动优雅退出运行中的目标浏览器")
+    p_rb.add_argument("--quit-target", "--quit-zen", dest="quit_zen", action="store_true", help="回滚前自动优雅退出运行中的目标浏览器，并在回滚完成后自动重启")
+    p_rb.add_argument("--no-relaunch", action="store_true", help="配合 --quit-target 使用：回滚完成后不自动重启目标浏览器")
 
     return parser
 
@@ -9911,15 +10548,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if args.command is None:
-            arc_root = resolve_arc_root(args.arc)
-            arc_profs = discover_arc_profiles(arc_root)
-            zen_profs = discover_zen_profiles(args.zen)
-            sel_zen = select_zen_profile(zen_profs, args.zen_profile)
-            mappings = build_profile_mappings(arc_profs, sel_zen)
-            print_scan_overview(arc_root, arc_profs, zen_profs, sel_zen, mappings)
+            s_ep = resolve_any_endpoint(args.arc)
+            t_ep = resolve_any_endpoint(
+                args.zen,
+                prefer_engine=("gecko" if (s_ep.engine == "chromium" and not args.zen) else None),
+                exclude_id=(s_ep.browser_id if not args.zen else None),
+            )
+            if s_ep.engine == "chromium" and t_ep.engine == "gecko":
+                sel_zen = select_zen_profile(t_ep.gecko_profiles, args.zen_profile)
+                mappings = build_profile_mappings(s_ep.chromium_profiles, sel_zen)
+                print_scan_overview(s_ep.root_path, s_ep.chromium_profiles, t_ep.gecko_profiles, sel_zen, mappings)
+            else:
+                tgt_path = (
+                    str(select_zen_profile(t_ep.gecko_profiles, args.zen_profile).path)
+                    if t_ep.engine == "gecko"
+                    else str(select_chromium_profile(t_ep.chromium_profiles, args.zen_profile).profile_dir)
+                )
+                print("=" * 78)
+                print(f"  browser-sessions v{TOOL_VERSION} — 跨浏览器全向登录会话互导工作台")
+                print("=" * 78)
+                print(f"  来源浏览器: {s_ep.display_name} ({s_ep.engine}) -> {s_ep.root_path}")
+                print(f"  目标浏览器: {t_ep.display_name} ({t_ep.engine}) -> {tgt_path}")
+                print("=" * 78 + "\n")
 
             if not sys.stdin.isatty():
-                print("提示: 可使用 `--gui` 打开可视化工作台，或使用 `sites`、`scan`、`import`、`rollback` 子命令。")
+                print("提示: 可使用 `--gui` 打开可视化工作台，或使用 `sites`、`scan`、`import`、`export`、`rollback` 子命令。")
                 return 0
 
             mode = input("请选择操作: [1] 启动可视化工作台 (--gui, 推荐)  [2] 终端全量预演并导入  [q] 退出 (默认 1): ").strip().lower()
@@ -9928,13 +10581,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if mode == "q":
                 return 0
 
-            dry_rep = run_cookie_migration(arc_path=args.arc, zen_path=args.zen, zen_profile_selector=args.zen_profile, dry_run=True)
+            dry_rep = run_universal_session_migration(
+                source_selector=args.arc,
+                target_selector=args.zen,
+                target_profile_selector=args.zen_profile,
+                dry_run=True,
+            )
             print_import_report(dry_rep)
-            go = input("确认立即备份 Zen 并正式导入以上 Cookie 与 Local Storage 吗? [y/N]: ").strip().lower()
+            go = input(f"确认立即备份 {t_ep.display_name} 并正式导入以上登录会话吗? [y/N]: ").strip().lower()
             if go not in ("y", "yes"):
                 print("已取消写入。")
                 return 0
-            rep = run_cookie_migration(arc_path=args.arc, zen_path=args.zen, zen_profile_selector=args.zen_profile, dry_run=False, quit_zen=True)
+            rep = run_universal_session_migration(
+                source_selector=args.arc,
+                target_selector=args.zen,
+                target_profile_selector=args.zen_profile,
+                dry_run=False,
+                quit_target=True,
+                relaunch_target=True,
+            )
             print_import_report(rep)
             return 0
 
@@ -10088,6 +10753,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 partitioned_mode=args.partitioned,
                 dry_run=args.dry_run,
                 quit_zen=args.quit_zen,
+                relaunch_target=not args.no_relaunch,
+                open_target_after=args.open_target,
             )
             if args.json:
                 print(
@@ -10100,6 +10767,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             "expiry_unit": rep.expiry_unit,
                             "backup_dir": rep.backup_dir,
                             "verified_target_total": rep.verified_target_total,
+                            "target_was_running": rep.target_was_running,
+                            "target_relaunched": rep.target_relaunched,
                             "totals": rep.summary_totals(),
                             "profile_stats": [dataclasses.asdict(s) for s in rep.profile_stats],
                         },
@@ -10151,8 +10820,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         print(f"  - {b}")
                 return 0
             target_bk = Path(args.backup_dir).expanduser().resolve() if args.backup_dir else None
-            restored = rollback_any_target(args.zen, target_profile_selector=args.zen_profile, backup_dir=target_bk, quit_target=args.quit_zen)
-            print(f"已成功从备份恢复目标浏览器配置: {restored}")
+            restored, did_relaunch = rollback_any_target_with_status(
+                args.zen,
+                target_profile_selector=args.zen_profile,
+                backup_dir=target_bk,
+                quit_target=args.quit_zen,
+                relaunch_target=not args.no_relaunch,
+            )
+            relaunch_msg = "（已自动重启目标浏览器）" if did_relaunch else ""
+            print(f"已成功从备份恢复目标浏览器配置: {restored}{relaunch_msg}")
             return 0
 
         parser.print_help()

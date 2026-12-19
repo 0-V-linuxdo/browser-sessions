@@ -663,8 +663,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.1.1")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.1.1")
+        self.assertEqual(mod.TOOL_VERSION, "0.1.2")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.1.2")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -714,7 +714,10 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.1.1", html)
+            self.assertIn("v0.1.2", html)
+            self.assertIn("自动关闭并重启目标浏览器", html)
+            self.assertIn('id="openTargetBtn"', html)
+            self.assertIn("/api/decode_bundle", html)
             self.assertIn("[hidden] { display: none !important; }", html)
             self.assertIn("class=\"browser-route-cluster\"", html)
             self.assertIn("class=\"signal-cell\"", html)
@@ -741,8 +744,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.1.1")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.1.1")
+        self.assertEqual(mod.TOOL_VERSION, "0.1.2")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.1.2")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -859,6 +862,209 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         ec2 = sqlite3.connect(str(ego_def / "Cookies"))
         self.assertEqual(ec2.execute("SELECT COUNT(*) FROM cookies").fetchone()[0], 0)
         ec2.close()
+
+    def test_07_v012_auto_relaunch_lifecycle_import_rollback_and_psb_decode(self) -> None:
+        import base64
+        import os
+        import signal
+
+        spawned_procs: list[subprocess.Popen] = []
+        pid_registry = self.root / "spawned_pids.txt"
+
+        def _cleanup_pids() -> None:
+            for proc_item in spawned_procs:
+                try:
+                    proc_item.kill()
+                except OSError:
+                    pass
+                try:
+                    proc_item.wait(timeout=2)
+                except Exception:
+                    pass
+            if pid_registry.is_file():
+                for line in pid_registry.read_text(encoding="utf-8").splitlines():
+                    if line.strip().isdigit():
+                        try:
+                            os.kill(int(line.strip()), signal.SIGKILL)
+                        except OSError:
+                            pass
+
+        self.addCleanup(_cleanup_pids)
+
+        # 1. Nested macOS .app helper extraction & isolated temp-root safety guard
+        fake_outer_app = self.root / "FakeZen.app"
+        nested_helper = fake_outer_app / "Contents" / "MacOS" / "plugin-container.app" / "Contents" / "MacOS" / "plugin-container"
+        nested_helper.parent.mkdir(parents=True)
+        nested_helper.write_text("", encoding="utf-8")
+        self.assertEqual(mod._extract_outermost_macos_app_bundle(str(nested_helper)), fake_outer_app)
+        self.assertIsNone(
+            mod.resolve_browser_launch_target(
+                "chromium",
+                "ego-lite",
+                launch_hint=None,
+                target_path=self.root / "Citro Labs" / "ego lite",
+            )
+        )
+
+        # 2. Chromium target: live dummy PID SingletonLock -> graceful quit -> SQLite commit -> auto relaunch -> rollback auto relaunch
+        chr_tgt = self.root / "CustomChrTarget"
+        chr_def = chr_tgt / "Default"
+        (chr_def / "Network").mkdir(parents=True)
+        (chr_def / "Preferences").write_text('{"profile":{"name":"TargetMain"}}', encoding="utf-8")
+        tconn = sqlite3.connect(str(chr_def / "Network" / "Cookies"))
+        mod._ensure_chromium_cookies_initialized(tconn)
+        tconn.commit()
+        tconn.close()
+
+        relaunch_events = self.root / "chr_relaunch_events.txt"
+        chr_launcher = self.root / "relaunch_chr.sh"
+        chr_launcher.write_text(
+            "#!/bin/sh\n"
+            f'/usr/bin/python3 -c \'import sqlite3; c=sqlite3.connect({json.dumps(str(chr_def / "Network" / "Cookies"))}); '
+            f'cnt=c.execute("SELECT COUNT(*) FROM cookies").fetchone()[0]; c.close(); '
+            f'open({json.dumps(str(relaunch_events))}, "a").write(str(cnt)+"\\n")\'\n'
+            "/bin/sleep 30 >/dev/null 2>&1 &\n"
+            "NEW_PID=$!\n"
+            f'echo "$NEW_PID" >> {json.dumps(str(pid_registry))}\n'
+            f'ln -sf "testhost-$NEW_PID" {json.dumps(str(chr_tgt / "SingletonLock"))}\n',
+            encoding="utf-8",
+        )
+        chr_launcher.chmod(0o755)
+
+        p1 = subprocess.Popen(["/bin/sleep", "30"])
+        spawned_procs.append(p1)
+        os.symlink(f"testhost-{p1.pid}", chr_tgt / "SingletonLock")
+        self.assertTrue(mod.is_chromium_running(chr_tgt))
+
+        rep_imp = mod.run_universal_session_migration(
+            source_selector=str(self.arc_root),
+            target_selector=str(chr_tgt),
+            source_profile_filters=["Default"],
+            domain_filters=["github.com"],
+            quit_target=True,
+            relaunch_target=True,
+            target_launch_hint=str(chr_launcher),
+            explicit_passphrase=self.passphrase,
+            target_explicit_passphrase="target-chr-pass",
+        )
+        p1.wait(timeout=3)
+        self.assertTrue(rep_imp.target_was_running)
+        self.assertTrue(rep_imp.target_relaunched)
+        self.assertTrue(mod.is_chromium_running(chr_tgt))
+        events_after_imp = relaunch_events.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(events_after_imp, ["2"])
+
+        restored_bk, rb_relaunched = mod.rollback_any_target_with_status(
+            str(chr_tgt),
+            quit_target=True,
+            relaunch_target=True,
+            target_launch_hint=str(chr_launcher),
+        )
+        self.assertTrue(restored_bk.is_dir())
+        self.assertTrue(rb_relaunched)
+        self.assertTrue(mod.is_chromium_running(chr_tgt))
+        events_after_rb = relaunch_events.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(events_after_rb, ["2", "0"])
+
+        # 3. Gecko target: premature-quit guard when source passphrase fails BEFORE writing + auto-relaunch on valid import
+        g_proc = subprocess.Popen(["/bin/sleep", "30"])
+        spawned_procs.append(g_proc)
+        os.symlink(f"127.0.0.1:+{g_proc.pid}", self.zen_prof_dir / "lock")
+        self.assertTrue(mod.is_zen_running(self.zen_prof_dir))
+
+        g_events = self.root / "gecko_relaunch_events.txt"
+        g_launcher = self.root / "relaunch_gecko.sh"
+        g_launcher.write_text(
+            "#!/bin/sh\n"
+            f'echo "gecko_up" >> {json.dumps(str(g_events))}\n'
+            "/bin/sleep 30 >/dev/null 2>&1 &\n"
+            "GPID=$!\n"
+            f'echo "$GPID" >> {json.dumps(str(pid_registry))}\n'
+            f'ln -sf "127.0.0.1:+$GPID" {json.dumps(str(self.zen_prof_dir / "lock"))}\n',
+            encoding="utf-8",
+        )
+        g_launcher.chmod(0o755)
+
+        # If source has zero matching domains or empty selection error before write, running Gecko must NOT be killed!
+        with self.assertRaises(mod.MigrationError):
+            mod.run_cookie_migration(
+                arc_path=str(self.arc_root),
+                zen_path=str(self.zen_root),
+                selected_base_domains=[],
+                quit_zen=True,
+                target_launch_hint=str(g_launcher),
+                explicit_passphrase=self.passphrase,
+            )
+        self.assertIsNone(g_proc.poll())
+        self.assertTrue(mod.is_zen_running(self.zen_prof_dir))
+
+        rep_g = mod.run_cookie_migration(
+            arc_path=str(self.arc_root),
+            zen_path=str(self.zen_root),
+            domain_filters=["linear.app"],
+            quit_zen=True,
+            relaunch_target=True,
+            target_launch_hint=str(g_launcher),
+            explicit_passphrase=self.passphrase,
+        )
+        g_proc.wait(timeout=3)
+        self.assertTrue(rep_g.target_was_running)
+        self.assertTrue(rep_g.target_relaunched)
+        self.assertTrue(mod.is_zen_running(self.zen_prof_dir))
+        self.assertEqual(g_events.read_text(encoding="utf-8").splitlines(), ["gecko_up"])
+
+        # 4. Live HTTP /api/decode_bundle for encrypted PSBE1\x00 .psb with lone surrogate + /api/open_target
+        lone_val = "tok_\ud83d_surr"
+        psb_bytes = mod.serialize_session_bundle_bytes(
+            {
+                "format": "browser-sessions-bundle",
+                "version": 1,
+                "tool_version": mod.TOOL_VERSION,
+                "exported_at": "2026-12-19T00:00:00Z",
+                "source": {"engine": "chromium", "browser_id": "helium", "browser_name": "Helium"},
+                "profiles": [
+                    {
+                        "id": "Default",
+                        "label": "Default",
+                        "spaces": [],
+                        "cookies": [],
+                        "local_storage": {"https://discord.com": {"token": lone_val}},
+                        "firebase_idb": {},
+                    }
+                ],
+            },
+            passphrase="psb-secret-key",
+        )
+        self.assertTrue(psb_bytes.startswith(b"PSBE1\x00"))
+
+        server, csrf = mod.create_gui_http_server(arc_path=str(self.arc_root), zen_path=str(self.zen_root), port=0)
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            base_url = f"http://127.0.0.1:{server.server_address[1]}"
+            dec_req = urllib.request.Request(
+                base_url + "/api/decode_bundle",
+                data=json.dumps({"raw_b64": base64.b64encode(psb_bytes).decode("ascii"), "passphrase": "psb-secret-key"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-C2F-Token": csrf},
+                method="POST",
+            )
+            with urllib.request.urlopen(dec_req, timeout=5) as dr:
+                dec_payload = json.loads(dr.read().decode("utf-8"))
+            self.assertEqual(dec_payload["bundle"]["format"], "browser-sessions-bundle")
+
+            # Feed decoded bundle directly into /api/sites to verify end-to-end lone surrogate roundtrip
+            sites_req = urllib.request.Request(
+                base_url + "/api/sites",
+                data=json.dumps({"bundle_data": dec_payload["bundle"], "arc_profiles": ["Default"]}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-C2F-Token": csrf},
+                method="POST",
+            )
+            with urllib.request.urlopen(sites_req, timeout=5) as sr:
+                sites_payload = json.loads(sr.read().decode("utf-8"))
+            self.assertEqual(sites_payload["sites"][0]["base_domain"], "discord.com")
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
