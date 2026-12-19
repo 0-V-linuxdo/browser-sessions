@@ -8,6 +8,7 @@ import ctypes.util
 import hashlib
 import importlib.util
 import json
+import shutil
 import sqlite3
 import struct
 import subprocess
@@ -663,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.2")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.2")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.3")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.3")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -714,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.2", html)
+            self.assertIn("v0.2.3", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -747,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.2")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.2")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.3")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.3")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -1940,11 +1941,12 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         self.assertIn("https://*.github.com/*", ep_after[sa_gid]["origins"])
         self.assertIn("https://app.example.org/*", ep_after[sa_gid]["origins"])
         self.assertIn("<all_urls>", ep_after[vm_gid]["origins"])
+        self.assertIn("<all_urls>", ep_after[vm_gid]["permissions"])
 
         # 4. Reverse direction (Gecko -> MAC-protected Chromium target) + bundle roundtrip
         mac_chr = self.root / "MacProtectedChrome"
         mac_def = mac_chr / "User Data" / "Default"
-        (mac_def / "Network").mkdir(parents=True, exist_ok=True)
+        self._create_arc_db(mac_def / "Network" / "Cookies", [])
         (mac_def / "Preferences").write_text("{}", encoding="utf-8")
         sec_before_str = json.dumps(
             {"protection": {"macs": {"extensions": {"settings": {cu_cid: "HMAC_SIG"}}}}, "extensions": {"settings": {cu_cid: {"state": 1, "location": 1}}}},
@@ -2018,6 +2020,259 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         mod.rollback_zen_backup(zp_init)
         self.assertFalse((self.zen_prof_dir / "extension-preferences.json").exists())
         self.assertFalse((self.zen_prof_dir / "extensions" / f"{sa_gid}.xpi").exists())
+
+    def test_12_v023_discord_hidetoken_mv3_webext_cache_and_idb_v27_self_healing(self) -> None:
+        now_us = int(time.time() * 1_000_000)
+
+        # 1. Discord active-tab hideToken() LevelDB tombstone recovery vs explicit logout non-resurrection
+        disc_arc = self.root / "DiscordArc" / "User Data"
+        disc_def = disc_arc / "Default"
+        self._create_arc_db(disc_def / "Network" / "Cookies", [])
+        ldb_dir = disc_def / "Local Storage" / "leveldb"
+        ldb_dir.mkdir(parents=True, exist_ok=True)
+
+        uid = "1086556679329558568"
+        real_tok = "MTA4NjU1NjY3OTMyOTU1ODU2OA.Gabcde.valid_secret_signature_token_12345"
+        multi_logged_in = json.dumps({"_state": {"users": [{"id": uid, "tokenStatus": 2}]}, "_version": 2})
+
+        def _ls_key(k: str) -> bytes:
+            return b"_https://discord.com\x00\x01" + k.encode("utf-8")
+
+        def _ls_val(v: str) -> bytes:
+            return b"\x01" + v.encode("utf-8")
+
+        b1, s1 = mod.build_leveldb_write_batches(
+            [
+                (b"VERSION", b"1"),
+                (_ls_key("user_id_cache"), _ls_val(json.dumps(uid))),
+                (_ls_key("MultiAccountStore"), _ls_val(multi_logged_in)),
+                (_ls_key("token"), _ls_val(json.dumps(real_tok))),
+                (_ls_key("tokens"), _ls_val(json.dumps({uid: real_tok}))),
+            ],
+            start_seq=10,
+        )
+        b2, s2 = mod.build_leveldb_write_batches(
+            [
+                (_ls_key("token"), None),
+                (_ls_key("tokens"), None),
+            ],
+            start_seq=s1 + 1,
+        )
+        (ldb_dir / "000003.log").write_bytes(b1 + b2)
+        (ldb_dir / "MANIFEST-000001").write_bytes(
+            mod.build_leveldb_manifest_bytes("leveldb.BytewiseComparator", log_num=3, next_file_num=4, last_seq=s2)
+        )
+        (ldb_dir / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+
+        ls_map, _ = mod.read_arc_profile_local_storage(disc_def, use_cache=False)
+        self.assertEqual(json.loads(ls_map["https://discord.com"]["token"]), real_tok)
+        self.assertEqual(json.loads(ls_map["https://discord.com"]["tokens"])[uid], real_tok)
+
+        b3, s3 = mod.build_leveldb_write_batches(
+            [(_ls_key("user_id_cache"), _ls_val("null"))],
+            start_seq=s2 + 1,
+        )
+        (ldb_dir / "000003.log").write_bytes(b1 + b2 + b3)
+        (ldb_dir / "MANIFEST-000001").write_bytes(
+            mod.build_leveldb_manifest_bytes("leveldb.BytewiseComparator", log_num=3, next_file_num=4, last_seq=s3)
+        )
+        ls_logged_out, _ = mod.read_arc_profile_local_storage(disc_def, use_cache=False)
+        self.assertNotIn("token", ls_logged_out.get("https://discord.com", {}))
+
+        z_profs = mod.discover_zen_profiles(self.zen_root)
+        zp = z_profs[0]
+        disc_spec = mod.build_gecko_origin_spec("https://discord.com", 0)
+        assert disc_spec is not None
+        st_seed = mod.ProfileImportStats("Default", "Default", 0, "默认")
+        mod.apply_local_storage_to_zen(
+            zp,
+            [([(disc_spec, {"user_id_cache": json.dumps(uid), "token": json.dumps(real_tok), "tokens": json.dumps({uid: real_tok})}, now_us)], st_seed)],
+            conflict_policy="overwrite",
+            now_us=now_us,
+        )
+        disc_odir = self.zen_prof_dir / "storage" / "default" / disc_spec.dir_name
+        (disc_odir / "ls" / "usage").write_bytes(b"stale_usage")
+        (disc_odir / "cache" / "morgue").mkdir(parents=True, exist_ok=True)
+        mod.apply_local_storage_to_zen(
+            zp,
+            [([(disc_spec, {"user_id_cache": json.dumps(uid), "MultiAccountStore": multi_logged_in}, now_us + 10)], st_seed)],
+            conflict_policy="overwrite",
+            now_us=now_us + 10,
+        )
+        self.assertFalse((disc_odir / "ls" / "usage").exists())
+        self.assertFalse((disc_odir / "cache").exists())
+        zen_ls_after, _ = mod.read_gecko_profile_local_storage(self.zen_prof_dir, use_cache=False)
+        self.assertEqual(json.loads(zen_ls_after[0]["https://discord.com"]["token"]), real_tok)
+
+        # 2. Stylebot MV3 (<all_urls> in origins & permissions) + webext.sc.lz4 invalidation + IDB v27 auto_locale self-healing
+        sb_cid = "oiaejidbmkiecgbjeifoejpgmdaleoha"
+        sb_gid = "{52bda3fd-dc48-4b3d-a7b9-58af57879f1e}"
+        sb_ext_dir = disc_def / "Extensions" / sb_cid / "4.5.0_0"
+        sb_ext_dir.mkdir(parents=True, exist_ok=True)
+        (sb_ext_dir / "manifest.json").write_text(
+            json.dumps({
+                "manifest_version": 3,
+                "name": "Stylebot",
+                "version": "4.5.0",
+                "permissions": ["storage", "activeTab", "scripting"],
+                "host_permissions": ["<all_urls>", "https://stylebot.dev/*"],
+                "content_scripts": [{"matches": ["<all_urls>"], "js": ["inject.js"], "run_at": "document_start"}],
+            }),
+            encoding="utf-8",
+        )
+        (sb_ext_dir / "inject.js").write_text("console.log('stylebot');", encoding="utf-8")
+        (disc_def / "Preferences").write_text(
+            json.dumps({
+                "extensions": {
+                    "settings": {
+                        sb_cid: {
+                            "state": 1,
+                            "location": 1,
+                            "path": f"{sb_cid}/4.5.0_0",
+                            "manifest": {"name": "Stylebot", "version": "4.5.0", "manifest_version": 3},
+                        }
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+        mod._write_chromium_json_leveldb_dir(
+            disc_def / "Local Extension Settings" / sb_cid,
+            {
+                "chromiumVariant": "arc",
+                "sidePaneltabId": 419505324,
+                "isFirefox": False,
+                "options": {"mode": "code"},
+                "styles": {"web.telegram.org": {"css": "body{opacity:0.99;}", "enabled": True}},
+            },
+            conflict_policy="overwrite",
+        )
+        mod._write_chromium_json_leveldb_dir(
+            disc_def / "Sync Extension Settings" / sb_cid,
+            {"syncFlag": True, "chromiumVariant": "arc"},
+            conflict_policy="overwrite",
+        )
+
+        (self.zen_prof_dir / "prefs.js").write_text(
+            'user_pref("xpinstall.signatures.required", false);\n'
+            'user_pref("extensions.webextensions.uuids", "{\\"legacy@migrated.local\\":\\"11111111-2222-3333-4444-555555555555\\"}");\n',
+            encoding="utf-8",
+        )
+        sb_xpi = self.zen_prof_dir / "extensions" / f"{sb_gid}.xpi"
+        mod._package_unpacked_dir_as_xpi(sb_ext_dir, sb_gid, sb_xpi)
+        (self.zen_prof_dir / "extensions.json").write_text(
+            json.dumps({
+                "schemaVersion": 37,
+                "addons": [
+                    {
+                        "id": sb_gid,
+                        "location": "app-profile",
+                        "type": "extension",
+                        "manifestVersion": 3,
+                        "foreignInstall": True,
+                        "active": True,
+                        "userDisabled": False,
+                        "requestedPermissions": {"permissions": ["storage"], "origins": ["<all_urls>", "https://stylebot.dev/*"]},
+                    },
+                    {
+                        "id": "gemini-voyager@nagi-ovo",
+                        "location": "app-profile",
+                        "type": "extension",
+                        "manifestVersion": 3,
+                        "foreignInstall": True,
+                        "active": True,
+                        "userDisabled": False,
+                        "requestedPermissions": {"permissions": ["storage"], "origins": ["https://gemini.google.com/*"]},
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        leg_mdir = self.zen_prof_dir / "storage" / "default" / "moz-extension+++11111111-2222-3333-4444-555555555555^userContextId=4294967295"
+        (leg_mdir / "idb").mkdir(parents=True, exist_ok=True)
+        leg_sq = leg_mdir / "idb" / "3647222921wleabcEoxlt-eengsairo.sqlite"
+        c_leg = sqlite3.connect(str(leg_sq))
+        c_leg.executescript(
+            """
+            PRAGMA page_size = 32768;
+            PRAGMA user_version = 432;
+            CREATE TABLE database( name TEXT PRIMARY KEY, origin TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, last_vacuum_time INTEGER NOT NULL DEFAULT 0, last_analyze_time INTEGER NOT NULL DEFAULT 0, last_vacuum_size INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+            CREATE TABLE object_store( id INTEGER PRIMARY KEY, auto_increment INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, key_path TEXT );
+            CREATE TABLE object_store_index( id INTEGER PRIMARY KEY, object_store_id INTEGER NOT NULL, name TEXT NOT NULL, key_path TEXT NOT NULL, unique_index INTEGER NOT NULL, multientry INTEGER NOT NULL, locale TEXT, auto_locale BOOLEAN, FOREIGN KEY (object_store_id) REFERENCES object_store(id) );
+            CREATE TABLE object_data( object_store_id INTEGER NOT NULL, key BLOB NOT NULL, index_data_values BLOB DEFAULT NULL, file_ids TEXT, data BLOB NOT NULL, PRIMARY KEY (object_store_id, key), FOREIGN KEY (object_store_id) REFERENCES object_store(id) ) WITHOUT ROWID;
+            CREATE TABLE index_data( index_id INTEGER NOT NULL, value BLOB NOT NULL, object_data_key BLOB NOT NULL, object_store_id INTEGER NOT NULL, value_locale BLOB, PRIMARY KEY (index_id, value, object_data_key) ) WITHOUT ROWID;
+            CREATE TABLE unique_index_data( index_id INTEGER NOT NULL, value BLOB NOT NULL, object_store_id INTEGER NOT NULL, object_data_key BLOB NOT NULL, value_locale BLOB, PRIMARY KEY (index_id, value) ) WITHOUT ROWID;
+            CREATE TABLE file (id INTEGER PRIMARY KEY, refcount INTEGER NOT NULL);
+            INSERT INTO database VALUES ('webExtensions-storage-local', 'moz-extension://11111111-2222-3333-4444-555555555555^userContextId=4294967295', 1, 0, 0, 0);
+            INSERT INTO object_store VALUES (1, 0, 'storage-local-data', NULL);
+            """
+        )
+        c_leg.execute(
+            "INSERT INTO object_data VALUES (1, ?, NULL, NULL, ?)",
+            (mod.encode_gecko_idb_key("savedRule"), mod.snappy_compress(mod.encode_spidermonkey_structured_clone({"ok": 42}))),
+        )
+        c_leg.commit()
+        c_leg.close()
+
+        prof_sc = self.zen_prof_dir / "startupCache" / "webext.sc.lz4"
+        local_sc = self.zen_prof_dir.parent / "Caches" / self.zen_prof_dir.name / "startupCache" / "webext.sc.lz4"
+        prof_sc.parent.mkdir(parents=True, exist_ok=True)
+        local_sc.parent.mkdir(parents=True, exist_ok=True)
+        prof_sc.write_bytes(b"stale_webext_cache")
+        local_sc.write_bytes(b"stale_local_webext_cache")
+
+        mod.run_universal_session_migration(
+            source_selector=str(disc_arc),
+            target_selector=str(self.zen_root),
+            selected_base_domains=[],
+            include_cookies=False,
+            include_local_storage=False,
+            include_extensions=True,
+            selected_extension_ids=[sb_cid],
+            dry_run=False,
+        )
+
+        self.assertFalse(prof_sc.exists())
+        self.assertFalse(local_sc.exists())
+
+        ep_v23 = mod._read_gecko_extension_preferences(self.zen_prof_dir)
+        self.assertIn("<all_urls>", ep_v23[sb_gid]["origins"])
+        self.assertIn("<all_urls>", ep_v23[sb_gid]["permissions"])
+        self.assertIn("https://gemini.google.com/*", ep_v23["gemini-voyager@nagi-ovo"]["origins"])
+
+        sb_cfg_zen = mod.read_gecko_extension_config(self.zen_prof_dir, sb_gid)
+        self.assertNotIn("chromiumVariant", sb_cfg_zen["storage_local"])
+        self.assertNotIn("sidePaneltabId", sb_cfg_zen["storage_local"])
+        self.assertIs(sb_cfg_zen["storage_local"]["isFirefox"], True)
+        self.assertEqual(
+            sb_cfg_zen["storage_local"]["styles"]["web.telegram.org"]["css"],
+            "body{opacity:0.99;}",
+        )
+        self.assertNotIn("chromiumVariant", sb_cfg_zen["storage_sync"])
+        self.assertIs(sb_cfg_zen["storage_sync"]["syncFlag"], True)
+
+        c_ss = sqlite3.connect(str(self.zen_prof_dir / "storage-sync-v2.sqlite"))
+        try:
+            self.assertEqual(c_ss.execute("PRAGMA user_version").fetchone()[0], 2)
+        finally:
+            c_ss.close()
+
+        sb_uid = mod._parse_gecko_uuids_from_prefs(self.zen_prof_dir)[sb_gid]
+        sb_sq = self.zen_prof_dir / "storage" / "default" / f"moz-extension+++{sb_uid}^userContextId=4294967295" / "idb" / "3647222921wleabcEoxlt-eengsairo.sqlite"
+        for check_sq in (sb_sq, leg_sq):
+            c_chk = sqlite3.connect(str(check_sq))
+            try:
+                cols = {r[1] for r in c_chk.execute("PRAGMA table_info(object_store_index)").fetchall()}
+                self.assertIn("is_auto_locale", cols)
+                self.assertNotIn("auto_locale", cols)
+                self.assertEqual(c_chk.execute("PRAGMA page_size").fetchone()[0], 4096)
+                trigs = {r[0] for r in c_chk.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()}
+                self.assertIn("object_data_insert_trigger", trigs)
+                self.assertIn("file_update_trigger", trigs)
+            finally:
+                c_chk.close()
+        self.assertEqual(mod.read_gecko_extension_config(self.zen_prof_dir, "legacy@migrated.local")["storage_local"], {"savedRule": {"ok": 42}})
 
 
 if __name__ == "__main__":

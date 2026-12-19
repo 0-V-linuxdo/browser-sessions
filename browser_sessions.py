@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.2.2"
+TOOL_VERSION = "0.2.3"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -1189,6 +1189,61 @@ _CACHE_LOCK = threading.RLock()
 _LS_CACHE: Dict[Tuple[str, Tuple[Tuple[str, int, int], ...]], Tuple[Dict[str, Dict[str, str]], Dict[str, int]]] = {}
 
 
+_DISCORD_WEB_HOSTS: Tuple[str, ...] = ("discord.com", "ptb.discord.com", "canary.discord.com")
+_DISCORD_LDB_PREFIXES: Tuple[bytes, ...] = (
+    b"_https://discord.com\x00",
+    b"_https://ptb.discord.com\x00",
+    b"_https://canary.discord.com\x00",
+)
+
+
+def _extract_active_discord_user_id(kv: Dict[str, str]) -> Optional[str]:
+    raw_uid = kv.get("user_id_cache")
+    if not raw_uid:
+        return None
+    try:
+        uid_val = json.loads(raw_uid)
+    except Exception:
+        uid_val = raw_uid.strip().strip('"')
+    if not isinstance(uid_val, str) or not uid_val.strip() or uid_val.strip().lower() == "null":
+        return None
+    active_uid = uid_val.strip()
+    raw_mas = kv.get("MultiAccountStore")
+    if raw_mas:
+        try:
+            mas = json.loads(raw_mas)
+            users = ((mas.get("_state") or {}).get("users")) if isinstance(mas, dict) else None
+            if isinstance(users, list) and users:
+                matched = [u for u in users if isinstance(u, dict) and str(u.get("id") or "") == active_uid]
+                if matched and int(matched[0].get("tokenStatus", 2)) != 2:
+                    return None
+        except Exception:
+            pass
+    return active_uid
+
+
+def _extract_valid_discord_token_str(kv: Dict[str, str], active_uid: Optional[str] = None) -> Optional[str]:
+    raw_tok = kv.get("token")
+    if raw_tok:
+        try:
+            t_val = json.loads(raw_tok)
+        except Exception:
+            t_val = None
+        if isinstance(t_val, str) and len(t_val.strip()) >= 20:
+            return t_val.strip()
+    raw_toks = kv.get("tokens")
+    if raw_toks and active_uid:
+        try:
+            t_map = json.loads(raw_toks)
+            if isinstance(t_map, dict):
+                cand = t_map.get(active_uid)
+                if isinstance(cand, str) and len(cand.strip()) >= 20:
+                    return cand.strip()
+        except Exception:
+            pass
+    return None
+
+
 def read_arc_profile_local_storage(
     profile_dir: Path,
     *,
@@ -1221,6 +1276,7 @@ def read_arc_profile_local_storage(
     active_info = _resolve_leveldb_active_files(leveldb_dir)
     spans = ((b"META:", b"META;"), (b"_http://", b"_http:/0"), (b"_https://", b"_https:/0"))
     best: Dict[bytes, Tuple[int, int, bytes]] = {}
+    discord_best_put: Dict[bytes, Tuple[int, bytes]] = {}
 
     try:
         dir_names = sorted(os.listdir(leveldb_dir))
@@ -1261,6 +1317,10 @@ def read_arc_profile_local_storage(
             prev = best.get(ukey)
             if prev is None or seq >= prev[0]:
                 best[ukey] = (seq, vtype, val)
+            if vtype == 1 and ukey.startswith(_DISCORD_LDB_PREFIXES):
+                prev_put = discord_best_put.get(ukey)
+                if prev_put is None or seq >= prev_put[0]:
+                    discord_best_put[ukey] = (seq, val)
 
     origin_items: Dict[str, Dict[str, str]] = {}
     origin_ts_us: Dict[str, int] = {}
@@ -1307,6 +1367,42 @@ def read_arc_profile_local_storage(
         if k_str is None or v_str is None:
             continue
         origin_items.setdefault(norm_orig, {})[k_str] = v_str
+
+    # Recover Discord active-tab `hideToken()` tombstoned `token` / `tokens` when `user_id_cache` & `MultiAccountStore` confirm active login
+    if discord_best_put:
+        for d_host in _DISCORD_WEB_HOSTS:
+            d_orig = f"https://{d_host}"
+            d_kv = origin_items.get(d_orig)
+            if not d_kv:
+                continue
+            act_uid = _extract_active_discord_user_id(d_kv)
+            if not act_uid or _extract_valid_discord_token_str(d_kv, act_uid):
+                continue
+            d_pfx = f"_https://{d_host}\x00".encode("utf-8")
+            hist_kv: Dict[str, str] = {}
+            for h_uk, (_, h_val) in discord_best_put.items():
+                if not h_uk.startswith(d_pfx):
+                    continue
+                hk = decode_chromium_domstorage_string(h_uk[len(d_pfx) :])
+                if hk in ("token", "tokens"):
+                    hv = decode_chromium_domstorage_string(h_val)
+                    if hv is not None:
+                        hist_kv[hk] = hv
+            if "tokens" in hist_kv and "tokens" not in d_kv:
+                try:
+                    tm = json.loads(hist_kv["tokens"])
+                    if isinstance(tm, dict) and isinstance(tm.get(act_uid), str) and len(tm[act_uid].strip()) >= 20:
+                        d_kv["tokens"] = hist_kv["tokens"]
+                        d_kv["token"] = json.dumps(tm[act_uid].strip())
+                except Exception:
+                    pass
+            if "token" not in d_kv and "token" in hist_kv:
+                try:
+                    tv = json.loads(hist_kv["token"])
+                    if isinstance(tv, str) and len(tv.strip()) >= 20:
+                        d_kv["token"] = json.dumps(tv.strip())
+                except Exception:
+                    pass
 
     origin_items = {orig: kv for orig, kv in origin_items.items() if kv}
     result = (origin_items, origin_ts_us)
@@ -1456,12 +1552,29 @@ def apply_local_storage_to_zen(
                         zen_origin_ts_us = int(struct.unpack_from(">q", raw_mv2, 0)[0])
                 except Exception:
                     zen_origin_ts_us = 0
+            orig_host = (urllib.parse.urlsplit(spec.canonical_origin).hostname or "").lower()
+            existing_discord_auth: Dict[str, str] = {}
             if ls_db.is_file():
                 try:
                     with SQLiteSnapshot(ls_db, prefix="arc2zen-lsro-") as snap_ls:
                         ro_conn = SQLiteSnapshot.connect_readonly(snap_ls)
                         try:
                             existing_keys = {str(r[0]) for r in ro_conn.execute("SELECT key FROM data").fetchall()}
+                            if orig_host in _DISCORD_WEB_HOSTS:
+                                cols_d = {r[1] for r in ro_conn.execute("PRAGMA table_info(data)").fetchall()}
+                                c_conv = "conversion_type" if "conversion_type" in cols_d else "1"
+                                c_comp = "compression_type" if "compression_type" in cols_d else "0"
+                                for dk, dconv, dcomp, dblob in ro_conn.execute(
+                                    f"SELECT key, {c_conv}, {c_comp}, value FROM data WHERE key IN ('token', 'tokens', 'user_id_cache', 'MultiAccountStore')"
+                                ).fetchall():
+                                    rb = bytes(dblob) if dblob is not None else b""
+                                    if int(dcomp or 0) == 1 and rb:
+                                        rb = snappy_decompress(rb)
+                                    if int(dconv if dconv is not None else 1) == 0:
+                                        dv = rb.decode("utf-16-le", errors="surrogatepass")
+                                    else:
+                                        dv = rb.decode("utf-8", errors="replace")
+                                    existing_discord_auth[str(dk)] = dv
                         finally:
                             ro_conn.close()
                 except Exception:
@@ -1470,6 +1583,17 @@ def apply_local_storage_to_zen(
             if conflict_policy == "newer" and existing_keys and arc_origin_ts_us > 0 and zen_origin_ts_us > arc_origin_ts_us:
                 stats.ls_keys_skipped += len(kv_items)
                 continue
+
+            if orig_host in _DISCORD_WEB_HOSTS and existing_discord_auth:
+                inc_uid = _extract_active_discord_user_id(kv_items)
+                if inc_uid and not _extract_valid_discord_token_str(kv_items, inc_uid):
+                    ex_uid = _extract_active_discord_user_id(existing_discord_auth)
+                    ex_tok = _extract_valid_discord_token_str(existing_discord_auth, inc_uid)
+                    if ex_tok and (ex_uid in (None, inc_uid)):
+                        kv_items = dict(kv_items)
+                        kv_items["token"] = json.dumps(ex_tok)
+                        if "tokens" in existing_discord_auth and "tokens" not in kv_items:
+                            kv_items["tokens"] = existing_discord_auth["tokens"]
 
             atomic_replace = conflict_policy in ("overwrite", "newer")
             added = 0
@@ -1495,7 +1619,7 @@ def apply_local_storage_to_zen(
             stats.ls_keys_skipped += skipped
             if added > 0 or updated > 0:
                 stats.ls_origins_written += 1
-                bd = compute_base_domain(urllib.parse.urlsplit(spec.canonical_origin).hostname or "")
+                bd = compute_base_domain(orig_host)
                 if bd:
                     stats.domain_counts[bd] = stats.domain_counts.get(bd, 0) + added + updated
 
@@ -1556,12 +1680,19 @@ def apply_local_storage_to_zen(
             finally:
                 conn.close()
 
-            for stale_sidecar in ("-wal", "-shm"):
+            for stale_sidecar in ("-wal", "-shm", "-journal"):
                 Path(str(ls_db) + stale_sidecar).unlink(missing_ok=True)
+            for stale_usage in ("usage", "usage-journal"):
+                (ls_dir / stale_usage).unlink(missing_ok=True)
             if os.name != "nt" and ls_db.is_file():
                 ls_db.chmod(0o600)
 
-            if atomic_replace and (urllib.parse.urlsplit(spec.canonical_origin).hostname or "").lower() == "web.telegram.org":
+            if atomic_replace and orig_host in _DISCORD_WEB_HOSTS:
+                disc_cache_dir = origin_dir / "cache"
+                if disc_cache_dir.is_dir():
+                    shutil.rmtree(disc_cache_dir, ignore_errors=True)
+
+            if atomic_replace and orig_host == "web.telegram.org":
                 tg_idb_dir = origin_dir / "idb"
                 if tg_idb_dir.is_dir():
                     cleaned_cnt = 0
@@ -2577,6 +2708,34 @@ def normalize_telegram_web_local_storage(
     stats: Optional[ProfileImportStats] = None,
 ) -> Dict[str, str]:
     host = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
+    if host in _DISCORD_WEB_HOSTS:
+        out = dict(kv_items)
+        act_uid = _extract_active_discord_user_id(out)
+        tok_str = _extract_valid_discord_token_str(out, act_uid)
+        if tok_str:
+            if "token" not in out or not out.get("token"):
+                out["token"] = json.dumps(tok_str)
+            if act_uid:
+                toks_map: Dict[str, Any] = {}
+                if out.get("tokens"):
+                    try:
+                        parsed_tm = json.loads(out["tokens"])
+                        if isinstance(parsed_tm, dict):
+                            toks_map = dict(parsed_tm)
+                    except Exception:
+                        pass
+                if toks_map.get(act_uid) != tok_str:
+                    toks_map[act_uid] = tok_str
+                    out["tokens"] = json.dumps(toks_map, ensure_ascii=False)
+        elif act_uid and stats is not None:
+            msg = (
+                "检测到 Discord 处于标签页打开锁令牌状态（Discord 网页版在标签页打开期间会将登录 token 移入内存并从磁盘暂删，仅在关闭标签页时写回）："
+                "若目标端提示重新登录，请先关闭来源浏览器中的 Discord 标签页（或退出来源浏览器）后重新迁移 discord.com。"
+            )
+            if msg not in stats.warnings:
+                stats.warnings.append(msg)
+        return out
+
     if host != "web.telegram.org":
         return kv_items
 
@@ -4597,6 +4756,53 @@ def create_zen_backup(
     return backup_dir
 
 
+def _gecko_local_cache_profile_dirs(zen_profile_dir: Path) -> List[Path]:
+    """Resolve OS Local Cache directories corresponding to a Gecko Roaming profile directory
+    (e.g. macOS `~/Library/Caches/zen/Profiles/<prof>` for `~/Library/Application Support/zen/Profiles/<prof>`,
+    Windows `AppData/Local/...`, Linux `~/.cache/...`, plus sibling `Caches/<prof>` test layouts)."""
+    cands: List[Path] = [zen_profile_dir]
+    parts = list(zen_profile_dir.parts)
+    if "Application Support" in parts:
+        cands.append(Path(*("Caches" if p == "Application Support" else p for p in parts)))
+    if "Roaming" in parts:
+        cands.append(Path(*("Local" if p == "Roaming" else p for p in parts)))
+    home_s = str(Path.home())
+    prof_s = str(zen_profile_dir)
+    if prof_s.startswith(home_s + os.sep):
+        rel = prof_s[len(home_s) + 1 :]
+        if rel.startswith(".config" + os.sep):
+            cands.append(Path.home() / ".cache" / rel[len(".config") + 1 :])
+        elif rel.startswith("."):
+            first_seg, _, rest = rel.partition(os.sep)
+            if first_seg in (".mozilla", ".zen", ".floorp", ".librewolf", ".waterfox") and rest:
+                cands.append(Path.home() / ".cache" / first_seg.lstrip(".") / rest)
+    cands.append(zen_profile_dir.parent / "Caches" / zen_profile_dir.name)
+    seen: Set[str] = set()
+    out: List[Path] = []
+    for c in cands:
+        cs = str(c)
+        if cs not in seen:
+            seen.add(cs)
+            out.append(c)
+    return out
+
+
+def _invalidate_gecko_webext_startup_caches(zen_profile_dir: Path) -> None:
+    """Invalidate both `<profile>/addonStartup.json.lz4` and `<LocalCacheDir>/startupCache/webext.sc.lz4`
+    (Bugzilla 1717672: Gecko caches `StartupCache.permissions` & `StartupCache.manifests` inside the OS
+    Local Cache `startupCache/webext.sc.lz4`, so updating `extension-preferences.json` offline requires
+    clearing `webext.sc.lz4` for MV3 `allowedOrigins` / `<all_urls>` grants to take effect on next boot)."""
+    (zen_profile_dir / "addonStartup.json.lz4").unlink(missing_ok=True)
+    for cdir in _gecko_local_cache_profile_dirs(zen_profile_dir):
+        sc = cdir / "startupCache"
+        if sc.is_dir():
+            for fn in ("webext.sc.lz4", "addonStartup.json.lz4"):
+                try:
+                    (sc / fn).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
 def list_zen_backups(zen_profile: ZenProfileInfo) -> List[Path]:
     found: List[Path] = []
     for folder_name in ("c2f-session-backups", "arc2zen-cookie-backups"):
@@ -4659,8 +4865,8 @@ def rollback_zen_backup(
         ):
             if extra_shm not in restored_names:
                 (zen_profile.path / extra_shm).unlink(missing_ok=True)
-        if "extensions.json" in restored_names:
-            (zen_profile.path / "addonStartup.json.lz4").unlink(missing_ok=True)
+        if "extensions.json" in restored_names or "extension-preferences.json" in restored_names:
+            _invalidate_gecko_webext_startup_caches(zen_profile.path)
 
         ls_records = manifest.get("ls_origins", [])
         if ls_records:
@@ -7379,6 +7585,16 @@ def apply_local_storage_to_chromium(
                 if conflict_policy == "newer" and src_ts_us > 0 and ex_ts >= src_ts_us:
                     stats.ls_keys_skipped += len(kv)
                     continue
+                if (urllib.parse.urlsplit(orig_url).hostname or "").lower() in _DISCORD_WEB_HOSTS:
+                    inc_uid = _extract_active_discord_user_id(kv)
+                    if inc_uid and not _extract_valid_discord_token_str(kv, inc_uid):
+                        ex_uid = _extract_active_discord_user_id(ex_kv)
+                        ex_tok = _extract_valid_discord_token_str(ex_kv, inc_uid)
+                        if ex_tok and (ex_uid in (None, inc_uid)):
+                            kv = dict(kv)
+                            kv["token"] = json.dumps(ex_tok)
+                            if "tokens" in ex_kv and "tokens" not in kv:
+                                kv["tokens"] = ex_kv["tokens"]
 
             orig_prefix = b"_" + orig_url.encode("utf-8") + b"\x00"
             if conflict_policy in ("overwrite", "newer"):
@@ -10355,6 +10571,58 @@ def _rewrite_ext_origin_refs(obj: Any, src_origin: Optional[str], dst_origin: Op
     return obj
 
 
+_CHROMIUM_ONLY_EXT_STORAGE_KEYS: Set[str] = {
+    "chromiumVariant",
+    "sidePanelIgnoresTabs",
+    "sidePaneltabId",
+    "sidePanelTabId",
+}
+_EPHEMERAL_WINDOW_TAB_EXT_STORAGE_KEYS: Set[str] = {
+    "popupWindowsInfo",
+    "active_yt_window_id",
+    "notion_active_window_id",
+}
+
+
+def _sanitize_cross_browser_ext_storage_dict(
+    kv: Dict[str, Any],
+    *,
+    src_is_gecko: bool,
+    dst_is_gecko: bool,
+    target_browser_id: str = "",
+) -> Dict[str, Any]:
+    """Strip or flip cached browser-engine & transient window/tab IDs in extension `storage.local` / `storage.sync`
+    when migrating across engines (or away from Arc's `chromiumVariant: 'arc'`)."""
+    if not isinstance(kv, dict) or not kv:
+        return dict(kv or {})
+    out = dict(kv)
+    cross_engine = bool(src_is_gecko != dst_is_gecko)
+    if dst_is_gecko:
+        for k in _CHROMIUM_ONLY_EXT_STORAGE_KEYS:
+            out.pop(k, None)
+        if cross_engine:
+            for k in _EPHEMERAL_WINDOW_TAB_EXT_STORAGE_KEYS:
+                out.pop(k, None)
+            if isinstance(out.get("isFirefox"), bool):
+                out["isFirefox"] = True
+            if isinstance(out.get("isChrome"), bool):
+                out["isChrome"] = False
+    else:
+        if target_browser_id != "arc" and out.get("chromiumVariant") == "arc":
+            out.pop("chromiumVariant", None)
+            out.pop("sidePanelIgnoresTabs", None)
+        if cross_engine:
+            for k in _EPHEMERAL_WINDOW_TAB_EXT_STORAGE_KEYS:
+                out.pop(k, None)
+            out.pop("sidePaneltabId", None)
+            out.pop("sidePanelTabId", None)
+            if isinstance(out.get("isFirefox"), bool):
+                out["isFirefox"] = False
+            if isinstance(out.get("isChrome"), bool):
+                out["isChrome"] = True
+    return out
+
+
 def _bridge_stylus_styles_into_storage_local(storage_local: Dict[str, Any], stylus_styles: Sequence[Dict[str, Any]]) -> int:
     if not stylus_styles:
         return 0
@@ -10932,6 +11200,146 @@ def plan_chromium_extension_backup_targets(
     return idb_dirs, ext_ids, desc_paths
 
 
+def _gecko_webext_idb_v27_tables_ddl(idb_user_ver: int) -> str:
+    return f"""
+    PRAGMA page_size = 4096;
+    PRAGMA auto_vacuum = 2;
+    PRAGMA user_version = {int(idb_user_ver)};
+    CREATE TABLE database( name TEXT PRIMARY KEY, origin TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, last_vacuum_time INTEGER NOT NULL DEFAULT 0, last_analyze_time INTEGER NOT NULL DEFAULT 0, last_vacuum_size INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+    CREATE TABLE object_store( id INTEGER PRIMARY KEY, auto_increment INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, key_path TEXT);
+    CREATE TABLE object_store_index( id INTEGER PRIMARY KEY, object_store_id INTEGER NOT NULL, name TEXT NOT NULL, key_path TEXT NOT NULL, unique_index INTEGER NOT NULL, multientry INTEGER NOT NULL, locale TEXT, is_auto_locale BOOLEAN NOT NULL, FOREIGN KEY (object_store_id) REFERENCES object_store(id) );
+    CREATE TABLE object_data( object_store_id INTEGER NOT NULL, key BLOB NOT NULL, index_data_values BLOB DEFAULT NULL, file_ids TEXT, data BLOB NOT NULL, PRIMARY KEY (object_store_id, key), FOREIGN KEY (object_store_id) REFERENCES object_store(id) ) WITHOUT ROWID;
+    CREATE TABLE index_data( index_id INTEGER NOT NULL, value BLOB NOT NULL, object_data_key BLOB NOT NULL, object_store_id INTEGER NOT NULL, value_locale BLOB, PRIMARY KEY (index_id, value, object_data_key), FOREIGN KEY (index_id) REFERENCES object_store_index(id) , FOREIGN KEY (object_store_id, object_data_key) REFERENCES object_data(object_store_id, key) ) WITHOUT ROWID;
+    CREATE INDEX index_data_value_locale_index ON index_data (index_id, value_locale, object_data_key, value) WHERE value_locale IS NOT NULL;
+    CREATE TABLE unique_index_data( index_id INTEGER NOT NULL, value BLOB NOT NULL, object_store_id INTEGER NOT NULL, object_data_key BLOB NOT NULL, value_locale BLOB, PRIMARY KEY (index_id, value), FOREIGN KEY (index_id) REFERENCES object_store_index(id) , FOREIGN KEY (object_store_id, object_data_key) REFERENCES object_data(object_store_id, key) ) WITHOUT ROWID;
+    CREATE INDEX unique_index_data_value_locale_index ON unique_index_data (index_id, value_locale, object_data_key, value) WHERE value_locale IS NOT NULL;
+    CREATE TABLE file (id INTEGER PRIMARY KEY, refcount INTEGER NOT NULL);
+    """
+
+
+_GECKO_WEBEXT_IDB_V27_TRIGGERS_DDL = """
+CREATE TRIGGER object_data_insert_trigger AFTER INSERT ON object_data FOR EACH ROW WHEN NEW.file_ids IS NOT NULL BEGIN SELECT update_refcount(NULL, NEW.file_ids); END;
+CREATE TRIGGER object_data_update_trigger AFTER UPDATE OF file_ids ON object_data FOR EACH ROW WHEN OLD.file_ids IS NOT NULL OR NEW.file_ids IS NOT NULL BEGIN SELECT update_refcount(OLD.file_ids, NEW.file_ids); END;
+CREATE TRIGGER object_data_delete_trigger AFTER DELETE ON object_data FOR EACH ROW WHEN OLD.file_ids IS NOT NULL BEGIN SELECT update_refcount(OLD.file_ids, NULL); END;
+CREATE TRIGGER file_update_trigger AFTER UPDATE ON file FOR EACH ROW WHEN NEW.refcount = 0 BEGIN DELETE FROM file WHERE id = OLD.id; END;
+"""
+
+
+def _ensure_gecko_idb_v27_schema_repaired(sq_path: Path, *, fallback_user_ver: int = 432) -> bool:
+    """Detect & losslessly self-heal Gecko IndexedDB SQLite files created with legacy `auto_locale BOOLEAN`
+    (or missing v27 `is_auto_locale BOOLEAN NOT NULL`, partial locale indexes, or `update_refcount` triggers)."""
+    if not sq_path.is_file():
+        return False
+    conn_ro = sqlite3.connect(str(sq_path), timeout=10.0)
+    try:
+        idx_cols = {str(r[1]) for r in conn_ro.execute("PRAGMA table_info(object_store_index)").fetchall()}
+        if not idx_cols:
+            return False
+        trig_names = {
+            str(r[0])
+            for r in conn_ro.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+        }
+        has_is_auto = "is_auto_locale" in idx_cols and "auto_locale" not in idx_cols
+        has_all_trigs = {
+            "object_data_insert_trigger",
+            "object_data_update_trigger",
+            "object_data_delete_trigger",
+            "file_update_trigger",
+        }.issubset(trig_names)
+        if has_is_auto and has_all_trigs:
+            return False
+        cur_uv = int(conn_ro.execute("PRAGMA user_version").fetchone()[0] or 0) or int(fallback_user_ver)
+        db_rows = conn_ro.execute(
+            "SELECT name, origin, version, last_vacuum_time, last_analyze_time, last_vacuum_size FROM database"
+        ).fetchall()
+        os_rows = conn_ro.execute("SELECT id, auto_increment, name, key_path FROM object_store").fetchall()
+        auto_col = "is_auto_locale" if "is_auto_locale" in idx_cols else ("auto_locale" if "auto_locale" in idx_cols else "0")
+        osi_rows = conn_ro.execute(
+            f"SELECT id, object_store_id, name, key_path, unique_index, multientry, locale, COALESCE({auto_col}, 0) FROM object_store_index"
+        ).fetchall()
+        od_rows = conn_ro.execute(
+            "SELECT object_store_id, key, index_data_values, file_ids, data FROM object_data"
+        ).fetchall()
+        id_rows = conn_ro.execute(
+            "SELECT index_id, value, object_data_key, object_store_id, value_locale FROM index_data"
+        ).fetchall()
+        uid_rows = conn_ro.execute(
+            "SELECT index_id, value, object_store_id, object_data_key, value_locale FROM unique_index_data"
+        ).fetchall()
+        file_rows = conn_ro.execute("SELECT id, refcount FROM file").fetchall()
+    except Exception:
+        return False
+    finally:
+        conn_ro.close()
+
+    tmp_sq = sq_path.parent / f".{sq_path.name}.v27fix-{os.getpid()}"
+    tmp_sq.unlink(missing_ok=True)
+    conn_new = sqlite3.connect(str(tmp_sq), timeout=10.0)
+    conn_new.create_function("update_refcount", 2, lambda a, b: None)
+    try:
+        conn_new.executescript(_gecko_webext_idb_v27_tables_ddl(cur_uv))
+        if db_rows:
+            conn_new.executemany(
+                "INSERT INTO database(name, origin, version, last_vacuum_time, last_analyze_time, last_vacuum_size) VALUES (?, ?, ?, ?, ?, ?)",
+                db_rows,
+            )
+        if os_rows:
+            conn_new.executemany(
+                "INSERT INTO object_store(id, auto_increment, name, key_path) VALUES (?, ?, ?, ?)",
+                os_rows,
+            )
+        if osi_rows:
+            conn_new.executemany(
+                "INSERT INTO object_store_index(id, object_store_id, name, key_path, unique_index, multientry, locale, is_auto_locale) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                osi_rows,
+            )
+        if od_rows:
+            conn_new.executemany(
+                "INSERT INTO object_data(object_store_id, key, index_data_values, file_ids, data) VALUES (?, ?, ?, ?, ?)",
+                od_rows,
+            )
+        if id_rows:
+            conn_new.executemany(
+                "INSERT INTO index_data(index_id, value, object_data_key, object_store_id, value_locale) VALUES (?, ?, ?, ?, ?)",
+                id_rows,
+            )
+        if uid_rows:
+            conn_new.executemany(
+                "INSERT INTO unique_index_data(index_id, value, object_store_id, object_data_key, value_locale) VALUES (?, ?, ?, ?, ?)",
+                uid_rows,
+            )
+        if file_rows:
+            conn_new.executemany("INSERT INTO file(id, refcount) VALUES (?, ?)", file_rows)
+        conn_new.executescript(_GECKO_WEBEXT_IDB_V27_TRIGGERS_DDL)
+        conn_new.commit()
+    finally:
+        conn_new.close()
+
+    if os.name != "nt":
+        tmp_sq.chmod(0o600)
+    for side in ("-wal", "-shm"):
+        Path(str(sq_path) + side).unlink(missing_ok=True)
+    os.replace(tmp_sq, sq_path)
+    return True
+
+
+def _repair_all_broken_gecko_ext_idb_schemas(zen_prof: ZenProfileInfo, *, fallback_user_ver: int = 432) -> int:
+    default_root = zen_prof.path / "storage" / "default"
+    if not default_root.is_dir():
+        return 0
+    repaired = 0
+    for sq_p in sorted(default_root.glob("moz-extension+++*/idb/*.sqlite")):
+        if _ensure_gecko_idb_v27_schema_repaired(sq_p, fallback_user_ver=fallback_user_ver):
+            mv2_p = sq_p.parent.parent / ".metadata-v2"
+            if mv2_p.is_file():
+                try:
+                    mv2_p.write_bytes(strip_gecko_metadata_v2_usage_trailer(mv2_p.read_bytes()))
+                except Exception:
+                    pass
+            repaired += 1
+    return repaired
+
+
 def _write_gecko_webext_storage_local_sqlite(
     zen_prof: ZenProfileInfo,
     uuid_str: str,
@@ -10948,6 +11356,7 @@ def _write_gecko_webext_storage_local_sqlite(
     sq_path = mdir / "idb" / "3647222921wleabcEoxlt-eengsairo.sqlite"
     if not kv_dict:
         if conflict_policy == "overwrite" and sq_path.is_file():
+            _ensure_gecko_idb_v27_schema_repaired(sq_path, fallback_user_ver=idb_user_ver)
             conn_clr = sqlite3.connect(str(sq_path), timeout=10.0)
             conn_clr.create_function("update_refcount", 2, lambda a, b: None)
             try:
@@ -10977,24 +11386,14 @@ def _write_gecko_webext_storage_local_sqlite(
         )
 
     is_new = not sq_path.is_file()
+    if not is_new:
+        _ensure_gecko_idb_v27_schema_repaired(sq_path, fallback_user_ver=idb_user_ver)
     conn = sqlite3.connect(str(sq_path), timeout=10.0)
     conn.create_function("update_refcount", 2, lambda a, b: None)
     written = 0
     try:
         if is_new:
-            conn.executescript(
-                f"""
-                PRAGMA page_size = 32768;
-                PRAGMA user_version = {int(idb_user_ver)};
-                CREATE TABLE database( name TEXT PRIMARY KEY, origin TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, last_vacuum_time INTEGER NOT NULL DEFAULT 0, last_analyze_time INTEGER NOT NULL DEFAULT 0, last_vacuum_size INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
-                CREATE TABLE object_store( id INTEGER PRIMARY KEY, auto_increment INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, key_path TEXT );
-                CREATE TABLE object_store_index( id INTEGER PRIMARY KEY, object_store_id INTEGER NOT NULL, name TEXT NOT NULL, key_path TEXT NOT NULL, unique_index INTEGER NOT NULL, multientry INTEGER NOT NULL, locale TEXT, auto_locale BOOLEAN, FOREIGN KEY (object_store_id) REFERENCES object_store(id) );
-                CREATE TABLE object_data( object_store_id INTEGER NOT NULL, key BLOB NOT NULL, index_data_values BLOB DEFAULT NULL, file_ids TEXT, data BLOB NOT NULL, PRIMARY KEY (object_store_id, key), FOREIGN KEY (object_store_id) REFERENCES object_store(id) ) WITHOUT ROWID;
-                CREATE TABLE index_data( index_id INTEGER NOT NULL, value BLOB NOT NULL, object_data_key BLOB NOT NULL, object_store_id INTEGER NOT NULL, value_locale BLOB, PRIMARY KEY (index_id, value, object_data_key), FOREIGN KEY (index_id) REFERENCES object_store_index(id) , FOREIGN KEY (object_store_id, object_data_key) REFERENCES object_data(object_store_id, key) ) WITHOUT ROWID;
-                CREATE TABLE unique_index_data( index_id INTEGER NOT NULL, value BLOB NOT NULL, object_store_id INTEGER NOT NULL, object_data_key BLOB NOT NULL, value_locale BLOB, PRIMARY KEY (index_id, value), FOREIGN KEY (index_id) REFERENCES object_store_index(id) , FOREIGN KEY (object_store_id, object_data_key) REFERENCES object_data(object_store_id, key) ) WITHOUT ROWID;
-                CREATE TABLE file (id INTEGER PRIMARY KEY, refcount INTEGER NOT NULL);
-                """
-            )
+            conn.executescript(_gecko_webext_idb_v27_tables_ddl(idb_user_ver) + _GECKO_WEBEXT_IDB_V27_TRIGGERS_DDL)
             conn.execute(
                 "INSERT OR REPLACE INTO database(name, origin, version, last_vacuum_time, last_analyze_time, last_vacuum_size) VALUES (?, ?, 1, 0, 0, 0)",
                 ("webExtensions-storage-local", full_origin),
@@ -11022,6 +11421,10 @@ def _write_gecko_webext_storage_local_sqlite(
             )
             written += 1
         conn.commit()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
     finally:
         conn.close()
     for side in ("-wal", "-shm"):
@@ -11033,9 +11436,12 @@ def _upsert_gecko_storage_sync(zen_prof: ZenProfileInfo, sync_entries: Dict[str,
     if not sync_entries:
         return 0
     sync_sq = zen_prof.path / "storage-sync-v2.sqlite"
+    is_new_sync = not sync_sq.is_file()
     conn = sqlite3.connect(str(sync_sq), timeout=10.0)
     written_keys = 0
     try:
+        if is_new_sync:
+            conn.execute("PRAGMA page_size = 32768")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS storage_sync_data (
@@ -11055,6 +11461,9 @@ def _upsert_gecko_storage_sync(zen_prof: ZenProfileInfo, sync_entries: Dict[str,
             ) WITHOUT ROWID;
             """
         )
+        cur_sync_uv = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+        if cur_sync_uv == 0:
+            conn.execute("PRAGMA user_version = 2")
         for aid, incoming_dict in sorted(sync_entries.items()):
             if not incoming_dict:
                 if conflict_policy == "overwrite":
@@ -11438,12 +11847,19 @@ def apply_extensions_to_gecko(
                 for o in (item.get("granted_origins") or [])
                 if isinstance(o, str) and _VALID_WEBEXT_ORIGIN_RE.match(str(o).strip())
             ]
+            already_req_origins = [
+                str(o).strip()
+                for o in (((already_rec or {}).get("requestedPermissions") or {}).get("origins") or [])
+                if isinstance(o, str) and _VALID_WEBEXT_ORIGIN_RE.match(str(o).strip())
+            ] if int((already_rec or {}).get("manifestVersion") or 2) >= 3 else []
             mf_origins = _extract_manifest_origin_patterns(xpi_mf) if int(xpi_mf.get("manifest_version") or 2) >= 3 else []
-            if mf_origins or src_granted:
+            if mf_origins or already_req_origins or src_granted:
                 base_orig = set() if (conflict_policy == "overwrite" and not already_installed) else set(ep_origins)
-                new_origins = sorted(base_orig | set(mf_origins) | set(src_granted))
+                new_origins = sorted(base_orig | set(mf_origins) | set(already_req_origins) | set(src_granted))
             else:
                 new_origins = list(ep_origins)
+            if "<all_urls>" in new_origins and "<all_urls>" not in new_perms:
+                new_perms.append("<all_urls>")
 
             if new_perms != ep_perms or new_origins != ep_origins:
                 ext_prefs_obj[gid] = {
@@ -11530,8 +11946,22 @@ def apply_extensions_to_gecko(
                 src_origin_pfx = None
 
             dst_origin_pfx = f"moz-extension://{uid}/"
-            s_loc = _rewrite_ext_origin_refs(dict(cfg["storage_local"]), src_origin_pfx, dst_origin_pfx)
-            s_syn = _rewrite_ext_origin_refs(dict(cfg["storage_sync"]), src_origin_pfx, dst_origin_pfx)
+            src_is_gecko_cfg = bool(
+                src_eng == "gecko"
+                or (isinstance(src_origin_pfx, str) and src_origin_pfx.startswith("moz-extension://"))
+            )
+            s_loc = _sanitize_cross_browser_ext_storage_dict(
+                _rewrite_ext_origin_refs(dict(cfg["storage_local"]), src_origin_pfx, dst_origin_pfx),
+                src_is_gecko=src_is_gecko_cfg,
+                dst_is_gecko=True,
+                target_browser_id="gecko",
+            )
+            s_syn = _sanitize_cross_browser_ext_storage_dict(
+                _rewrite_ext_origin_refs(dict(cfg["storage_sync"]), src_origin_pfx, dst_origin_pfx),
+                src_is_gecko=src_is_gecko_cfg,
+                dst_is_gecko=True,
+                target_browser_id="gecko",
+            )
             sty_list = _rewrite_ext_origin_refs(list(cfg.get("stylus_styles") or []), src_origin_pfx, dst_origin_pfx)
             bridged_sty = _bridge_stylus_styles_into_storage_local(s_loc, sty_list)
 
@@ -11571,6 +12001,45 @@ def apply_extensions_to_gecko(
         })
 
     if not dry_run:
+        for ex_addon in list(existing_addons_by_id.values()):
+            if not isinstance(ex_addon, dict):
+                continue
+            ex_id = str(ex_addon.get("id") or "")
+            if not ex_id or ex_addon.get("location") != "app-profile" or ex_addon.get("type") != "extension":
+                continue
+            if int(ex_addon.get("manifestVersion") or 2) < 3 or not bool(ex_addon.get("foreignInstall", True)):
+                continue
+            req_origs = {
+                str(o).strip()
+                for o in ((ex_addon.get("requestedPermissions") or {}).get("origins") or [])
+                if isinstance(o, str) and _VALID_WEBEXT_ORIGIN_RE.match(str(o).strip())
+            }
+            ex_xpi = zen_prof.path / "extensions" / f"{ex_id}.xpi"
+            if ex_xpi.is_file():
+                ex_mf = _read_xpi_manifest_dict(ex_xpi)
+                if int(ex_mf.get("manifest_version") or 2) >= 3:
+                    req_origs.update(_extract_manifest_origin_patterns(ex_mf))
+            if not req_origs:
+                continue
+            cur_ep = dict(ext_prefs_obj.get(ex_id) or {})
+            cur_ep_perms = [str(x) for x in (cur_ep.get("permissions") or []) if isinstance(x, str)]
+            cur_ep_origins = [str(x) for x in (cur_ep.get("origins") or []) if isinstance(x, str)]
+            cur_ep_dc = [str(x) for x in (cur_ep.get("data_collection") or []) if isinstance(x, str)]
+            healed_origins = sorted(req_origs) if not cur_ep_origins else list(cur_ep_origins)
+            healed_perms = list(cur_ep_perms)
+            if "<all_urls>" in healed_origins and "<all_urls>" not in healed_perms:
+                healed_perms.append("<all_urls>")
+            if healed_origins != cur_ep_origins or healed_perms != cur_ep_perms:
+                ext_prefs_obj[ex_id] = {
+                    "permissions": healed_perms,
+                    "origins": healed_origins,
+                    "data_collection": cur_ep_dc,
+                }
+                did_touch_ext_prefs = True
+
+        if _repair_all_broken_gecko_ext_idb_schemas(zen_prof, fallback_user_ver=idb_ver) > 0:
+            did_touch_storage = True
+
         if sync_batch:
             sync_w = _upsert_gecko_storage_sync(zen_prof, sync_batch, conflict_policy=conflict_policy)
             stats.ext_storage_keys_written += sync_w
@@ -11617,8 +12086,8 @@ def apply_extensions_to_gecko(
             tmp_pf.chmod(0o600)
         os.replace(tmp_pf, prefs_p)
 
-        if did_touch_xpis_or_state:
-            (zen_prof.path / "addonStartup.json.lz4").unlink(missing_ok=True)
+        if did_touch_xpis_or_state or did_touch_ext_prefs:
+            _invalidate_gecko_webext_startup_caches(zen_prof.path)
         if did_touch_storage:
             _invalidate_zen_storage_sqlite_cache(zen_prof)
         if dyn_created_files or dyn_created_dirs:
@@ -11879,8 +12348,22 @@ def apply_extensions_to_chromium(
                 src_pfx = None
 
             dst_pfx = f"chrome-extension://{cid}/"
-            s_loc = _rewrite_ext_origin_refs(dict(cfg["storage_local"]), src_pfx, dst_pfx)
-            s_syn = _rewrite_ext_origin_refs(dict(cfg["storage_sync"]), src_pfx, dst_pfx)
+            src_is_gecko_chr = bool(
+                src_eng == "gecko"
+                or (isinstance(src_pfx, str) and src_pfx.startswith("moz-extension://"))
+            )
+            s_loc = _sanitize_cross_browser_ext_storage_dict(
+                _rewrite_ext_origin_refs(dict(cfg["storage_local"]), src_pfx, dst_pfx),
+                src_is_gecko=src_is_gecko_chr,
+                dst_is_gecko=False,
+                target_browser_id=target_spec.browser_id,
+            )
+            s_syn = _sanitize_cross_browser_ext_storage_dict(
+                _rewrite_ext_origin_refs(dict(cfg["storage_sync"]), src_pfx, dst_pfx),
+                src_is_gecko=src_is_gecko_chr,
+                dst_is_gecko=False,
+                target_browser_id=target_spec.browser_id,
+            )
             sty_l = _rewrite_ext_origin_refs(list(cfg.get("stylus_styles") or []), src_pfx, dst_pfx)
             bridged = _bridge_stylus_styles_into_storage_local(s_loc, sty_l)
 
