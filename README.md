@@ -1,8 +1,8 @@
-# browser-sessions — 跨浏览器全向登录会话互导与便携导入/导出工作台 (v0.1.5)
+# browser-sessions — 跨浏览器全向登录会话 · 拓展与配置一键互导工作台 (v0.2.0)
 
 > 原 `arc2zen-cookies` / `chromium2firefox-sessions` 统一升级为 **`browser-sessions`**（采用 `0.x.x` 版本规范，保留 `chromium2firefox_sessions.py` 与 `arc2zen_cookies.py` 兼容入口）。
 
-无需 `pip` 安装任何第三方依赖，直接使用系统自带 Python 3（macOS `/usr/bin/python3`，或在 Finder 中双击 `启动可视化站点迁移面板.command`）即可完成 **Chromium ↔ Chromium**、**Firefox ↔ Firefox**、**Chromium ↔ Firefox** 全向登录会话互导，以及便携会话包（`.json` / 口令保护 `.psb`）导入与导出。
+无需 `pip` 安装任何第三方依赖，直接使用系统自带 Python 3（macOS `/usr/bin/python3`，或在 Finder 中双击 `启动可视化站点迁移面板.command`）即可完成 **Chromium ↔ Chromium**、**Firefox ↔ Firefox**、**Chromium ↔ Firefox** 全向**站点登录会话**与**浏览器拓展 + 本地配置**一键互导，以及便携包（`.json` / 口令保护 `.psb`）导入与导出。
 
 ## 支持的四向互导与浏览器矩阵
 
@@ -15,15 +15,18 @@
 - **便携会话包（Portable Session Bundle）**：
   支持将勾选站点的三层会话导出为无损代理安全 `.json` 或 `PBKDF2-HMAC-SHA256`（210,000 轮 Encrypt-then-MAC）加密 `.psb` 会话文件，并随时导回任意 Chromium 或 Firefox 浏览器。
 
-## 核心能力 (v0.1.5)
+## 核心能力 (v0.2.0)
 
-1. **三层登录态全向无损转换：HTTP Cookies + DOM `Local Storage` + Firebase `IndexedDB`**
+1. **拓展 + 对应配置四向一键互导（`storage.local` + `storage.sync` + `IndexedDB` 脚本/样式）**
+   - **跨内核智能匹配与静默直装**：内置 60+ 款主流拓展跨平台 ID 注册表（Violentmonkey、Tampermonkey、Stylus、uBlock Origin、Dark Reader、Bitwarden、1Password、Immersive Translate、Vimium、Sidebery、React/Vue DevTools 等）与 Mozilla AMO REST API v5 自动检索校验；目标为 Firefox / Zen Browser 时自动优先复用本机已有签名 `.xpi` 或从 AMO 下载校验 `SHA-256` 签名包并预分配 `extensions.webextensions.uuids` 实现零点击激活；目标为 Chromium 家族时预写入配置目录并生成 `External Extensions/<id>.json` 与一键商店安装引导页（`/extensions-guide`）。
+   - **配置全分层无损转码**：支持 Chromium LevelDB（`Local Extension Settings` / `Sync Extension Settings` / Blink `IndexedDB` 含 `>64 KiB` 外置 `.indexeddb.blob` Snappy 解包）与 Gecko WebExtensions（`3647222921wleabcEoxlt-eengsairo.sqlite` SpiderMonkey `JSStructuredClone` + `.files/` Snappy Framed 大文件 + `storage-sync-v2.sqlite`）双向直写，支持 Stylus `stylish` IndexedDB 与 `dbInChromeStorage` 跨内核样式桥接以及 `chrome-extension://` ↔ `moz-extension://` 源前缀自动重写。
+2. **三层登录态全向无损转换：HTTP Cookies + DOM `Local Storage` + Firebase `IndexedDB`**
    - **HTTP Cookies（跨钥匙串重编码 + Schema 24 / Gecko Schema 16 双向对齐）**：在 `Helium → ego lite` 等同内核不同浏览器互导时，自动使用来源钥匙串读取并使用目标浏览器专属钥匙串（含 Chromium `meta.version >= 24` 的 32 字节 `SHA-256(host_key)` 域绑定前缀与空值 51 字节密文不变量）重编码写入；跨内核互导自动往返转换 CHIPS 分区（`top_frame_site_key` ↔ `^partitionKey`）与毫秒级过期时间。
    - **DOM `Local Storage`（LevelDB Castagnoli `CRC32C` ↔ Gecko LSNG）**：内置完整 C++ LevelDB 32KB `CRC32C` 块读写器与 Gecko LSNG（Snappy + UTF-16LE/UTF-8）双向引擎，无损保留 Discord 等站点的非配对 UTF-16 代理项（Lone Surrogates），并支持 Telegram Web `/k/` 与 `/a/` 双端密钥自动互补。
    - **Firebase Auth (`firebaseLocalStorageDb`) 双向合成**：支持 Blink v21 / V8 `ValueSerializer`（`idb_cmp1` + `ExistsEntryKey` 版本索引）与 Gecko IndexedDB（Schema v432 + Snappy SpiderMonkey `JSStructuredClone v9`）双向无损读写。
-2. **零误伤瞬态 WAF 指纹自动剥离 + 19 组一级 SSO 关联主域自动联动**
+3. **零误伤瞬态 WAF 指纹自动剥离 + 19 组一级 SSO 关联主域自动联动**
    - 默认剥离 `cf_clearance`、`__cf_bm`、`_cfuvid`、`_abck`、`acw_sc__v2` 等绑定旧浏览器指纹的瞬态反爬记录并清理目标库旧残余，完整保留 `CF_Authorization`、`oai-did`、`_gh_sess`、`bili_jct`、`ct0` 等登录与设备信任凭证；内置 `chatgpt.com ↔ openai.com`、`google.com ↔ youtube.com`、`claude.ai ↔ claude.com`、`x.com ↔ twitter.com` 等 19 组 SSO 主域自动联动。
-3. **全视口自适应可视化工作台（`--gui`）、生命周期自动重启与双向 SHA-256 快照回滚**
+4. **全视口自适应可视化工作台（`--gui` 站点会话 / 拓展与配置双视图）、生命周期自动重启与双向 SHA-256 快照回滚**
    - 单屏桌面全高布局（左上角整合来源/互换/目标/配置/运行状态路由栏，打开页面通过本地回环连接进程归属自动将**当前访问浏览器设为默认目标浏览器**并标注 `(当前浏览器)`，同时按真实登录态丰富度自动选取另一款活跃主力浏览器作为默认来源；列表区自适应撑满视口无底部留白与无横向溢出，零 Emoji、零渐变），支持直接加载明文 `.json` 与口令保护 `.psb` 会话包；当目标浏览器处于运行状态（包括默认向当前浏览器自身导入或回滚）时，确认后均在完成源端解密后自动优雅关闭目标浏览器、清理残留死锁与崩溃恢复弹窗标记，并在写入完成后自动重启恢复结果报告页（CLI 可加 `--no-relaunch` 保持关闭，或加 `--open-target` / 点击面板「启动目标浏览器」一键拉起原本未运行的浏览器）。
 
 ## 快速开始
@@ -43,11 +46,16 @@ cd browser-sessions
 # 3. Firefox -> Firefox 示例：从 Firefox 迁移到 Zen Browser
 /usr/bin/python3 browser_sessions.py --source firefox --target zen import --only-auth-sites --include-session --quit-target -y
 
-# 4. 导出与导入便携会话文件（支持可选口令加密）
-/usr/bin/python3 browser_sessions.py --source helium export -o my-sessions.json --only-auth-sites
-/usr/bin/python3 browser_sessions.py --from-bundle my-sessions.json --target ego-lite import --include-session --quit-target -y
+# 4. 查看或一键迁移拓展 + 对应本地配置（支持四向互导与单独迁移拓展）
+/usr/bin/python3 browser_sessions.py --source arc --target zen extensions
+/usr/bin/python3 browser_sessions.py --source arc --target zen import --only-extensions --quit-target -y
+/usr/bin/python3 browser_sessions.py --source zen --target helium import --include-extensions --extension violentmonkey,stylus --quit-target -y
 
-# 5. 一键回滚任意目标浏览器（ego lite / Zen / Chrome / Firefox 均支持）
+# 5. 导出与导入便携包（同时打包登录会话 + 拓展与配置，支持可选口令加密 .psb）
+/usr/bin/python3 browser_sessions.py --source helium export -o my-sessions.psb --only-auth-sites --include-extensions --bundle-passphrase "your-passphrase"
+/usr/bin/python3 browser_sessions.py --from-bundle my-sessions.psb --bundle-passphrase "your-passphrase" --target zen import --include-session --include-extensions --quit-target -y
+
+# 6. 一键原子回滚任意目标浏览器（Cookie / LS / IDB / 已装拓展与配置一并无损恢复）
 /usr/bin/python3 browser_sessions.py --target ego-lite rollback --quit-target
 ```
 

@@ -663,8 +663,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.1.5")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.1.5")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.0")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.0")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -714,8 +714,9 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.1.5", html)
-            self.assertIn("自动关闭并重启目标浏览器", html)
+            self.assertIn("v0.2.0", html)
+            self.assertIn("自动重启目标浏览器", html)
+            self.assertIn("拓展与配置", html)
             self.assertIn('id="openTargetBtn"', html)
             self.assertIn("/api/decode_bundle", html)
             self.assertIn("[hidden] { display: none !important; }", html)
@@ -744,8 +745,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.1.5")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.1.5")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.0")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.0")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -1302,6 +1303,210 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         mod._RUNNING_BROWSERS_CACHE = (time.monotonic(), {"zen"})
         mod.clear_runtime_caches(running_only=True)
         self.assertEqual(mod._RUNNING_BROWSERS_CACHE[0], 0.0)
+
+    def test_09_v020_extensions_and_configs_four_way_bundle_and_rollback(self) -> None:
+        import os
+        import unittest.mock
+        import zipfile
+
+        # 1. Seed Chromium Default profile with Violentmonkey & Dark Reader extensions + LevelDB configs
+        chr_prof = self.arc_root / "User Data" / "Default"
+        vm_id = "jinjaccalgkegednnccohejagnlnfdag"
+        dr_id = "eimadpbcbfnmbkopoojfekhnkhdbieeh"
+        vm_gid = "{aecec67f-0d10-4fa7-b7c7-609a2db280cf}"
+        dr_gid = "addon@darkreader.org"
+
+        for cid, nm, ver in ((vm_id, "Violentmonkey", "2.21.0"), (dr_id, "Dark Reader", "4.9.96")):
+            vdir = chr_prof / "Extensions" / cid / ver
+            vdir.mkdir(parents=True, exist_ok=True)
+            (vdir / "manifest.json").write_text(
+                json.dumps({"manifest_version": 3, "name": nm, "version": ver, "permissions": ["storage"]}),
+                encoding="utf-8",
+            )
+
+        (chr_prof / "Secure Preferences").write_text(
+            json.dumps(
+                {
+                    "extensions": {
+                        "settings": {
+                            vm_id: {"state": 1, "location": 1, "path": f"{vm_id}/2.21.0"},
+                            dr_id: {"state": 1, "location": 1, "path": f"{dr_id}/4.9.96"},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        vm_local_cfg = {
+            "scripts": [{"id": 1, "meta": {"name": "GG++", "namespace": "https://linux.do"}}],
+            "code:1": "// ==UserScript==\n// @name GG++\n// ==/UserScript==\nconsole.log('ok');",
+            "options": {"autoUpdate": 1, "editorTheme": "tomorrow-night"},
+        }
+        vm_sync_cfg = {"syncEnabled": True, "cloudProvider": "webdav"}
+        dr_local_cfg = {
+            "schemeVersion": 2,
+            "enabled": True,
+            "theme": {"mode": 1, "brightness": 100, "contrast": 95},
+            "uiOrigin": f"chrome-extension://{dr_id}/ui/popup.html",
+        }
+        mod._write_chromium_json_leveldb_dir(chr_prof / "Local Extension Settings" / vm_id, vm_local_cfg, conflict_policy="overwrite")
+        mod._write_chromium_json_leveldb_dir(chr_prof / "Sync Extension Settings" / vm_id, vm_sync_cfg, conflict_policy="overwrite")
+        mod._write_chromium_json_leveldb_dir(chr_prof / "Local Extension Settings" / dr_id, dr_local_cfg, conflict_policy="overwrite")
+
+        # Also test Stylus IndexedDB -> storage.local cross-engine bridge helper
+        sty_sample = [{"id": 7, "name": "Dark GitHub", "enabled": True, "sections": [{"code": "body{background:#111}"}]}]
+        sty_target_local = {}
+        bridged_cnt = mod._bridge_stylus_styles_into_storage_local(sty_target_local, sty_sample)
+        self.assertEqual(bridged_cnt, 1)
+        self.assertTrue(sty_target_local["dbInChromeStorage"])
+        self.assertEqual(sty_target_local["style-7"]["name"], "Dark GitHub")
+
+        def _fake_amo_lookup(*, slug_or_guid=None, search_name=None, homepage_url=""):
+            key = str(slug_or_guid or search_name or "").lower()
+            if "violentmonkey" in key or "aecec67f" in key:
+                return {"guid": vm_gid, "slug": "violentmonkey", "version": "2.21.0", "url": "https://amo.test/vm.xpi", "hash": ""}
+            if "dark" in key:
+                return {"guid": dr_gid, "slug": "darkreader", "version": "4.9.96", "url": "https://amo.test/dr.xpi", "hash": ""}
+            return None
+
+        def _fake_amo_download(amo_meta, dest_xpi: Path) -> bool:
+            dest_xpi.parent.mkdir(parents=True, exist_ok=True)
+            gid = amo_meta["guid"]
+            with zipfile.ZipFile(dest_xpi, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "manifest.json",
+                    json.dumps(
+                        {
+                            "manifest_version": 2,
+                            "name": "Simulated Signed XPI",
+                            "version": amo_meta.get("version") or "1.0",
+                            "browser_specific_settings": {"gecko": {"id": gid}},
+                        }
+                    ),
+                )
+            return True
+
+        # Verify _get_local_peer_extension_index unpacks real discovery tuples without error
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(self.root)}):
+            mod._LOCAL_PEER_EXT_INDEX_CACHE = (0.0, {})
+            real_peer_idx = mod._get_local_peer_extension_index()
+            self.assertIn("gecko_by_id", real_peer_idx)
+            self.assertIn("crx_by_id", real_peer_idx)
+            mod._LOCAL_PEER_EXT_INDEX_CACHE = (0.0, {})
+
+        empty_peer_idx = {
+            "gecko_by_id": {}, "gecko_by_name": {}, "gecko_by_hp": {},
+            "crx_by_id": {}, "crx_by_name": {}, "crx_by_hp": {},
+        }
+        with unittest.mock.patch.object(mod, "_get_local_peer_extension_index", return_value=empty_peer_idx), \
+             unittest.mock.patch.object(mod, "_lookup_amo_addon", side_effect=_fake_amo_lookup), \
+             unittest.mock.patch.object(mod, "_download_verified_amo_xpi", side_effect=_fake_amo_download):
+
+            # 2. Verify GUI /api/extensions endpoint discovers both extensions and counts accurately
+            srv, tok = mod.create_gui_http_server(arc_path=str(self.arc_root), zen_path=str(self.zen_root), port=0)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                base_u = f"http://127.0.0.1:{srv.server_address[1]}"
+                ereq = urllib.request.Request(
+                    base_u + "/api/extensions",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json", "X-C2F-Token": tok},
+                    method="POST",
+                )
+                eres = json.loads(urllib.request.urlopen(ereq, timeout=5).read().decode("utf-8"))
+                by_id = {e["source_id"]: e for e in eres["extensions"]}
+                self.assertIn(vm_id, by_id)
+                self.assertIn(dr_id, by_id)
+                self.assertEqual(by_id[vm_id]["storage_local_count"], 3)
+                self.assertEqual(by_id[vm_id]["storage_sync_count"], 2)
+                self.assertEqual(by_id[vm_id]["target_id"], vm_gid)
+                self.assertTrue(by_id[vm_id]["can_migrate"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 3. Execute extensions-only Chromium -> Gecko migration (`selected_base_domains=[]`, `include_extensions=True`)
+            rep_c2g = mod.run_universal_session_migration(
+                source_selector=str(self.arc_root),
+                target_selector=str(self.zen_root),
+                selected_base_domains=[],
+                include_cookies=False,
+                include_local_storage=False,
+                include_extensions=True,
+                selected_extension_ids=[vm_id, dr_id],
+                install_missing_extensions=True,
+                dry_run=False,
+            )
+            tots_c2g = rep_c2g.summary_totals()
+            self.assertEqual(tots_c2g["extensions_installed"], 2)
+            self.assertEqual(tots_c2g["ext_storage_keys_written"], 9)
+
+            self.assertTrue((self.zen_prof_dir / "extensions" / f"{vm_gid}.xpi").is_file())
+            self.assertTrue((self.zen_prof_dir / "extensions" / f"{dr_gid}.xpi").is_file())
+            prefs_txt = (self.zen_prof_dir / "prefs.js").read_text(encoding="utf-8")
+            self.assertIn("extensions.webextensions.uuids", prefs_txt)
+            self.assertIn(f"extensions.webextensions.ExtensionStorageIDB.migrated.{vm_gid}", prefs_txt)
+
+            g_vm_cfg = mod.read_gecko_extension_config(self.zen_prof_dir, vm_gid)
+            self.assertEqual(g_vm_cfg["storage_local"]["code:1"], vm_local_cfg["code:1"])
+            self.assertEqual(g_vm_cfg["storage_local"]["options"]["editorTheme"], "tomorrow-night")
+            self.assertEqual(g_vm_cfg["storage_sync"]["cloudProvider"], "webdav")
+
+            g_dr_cfg = mod.read_gecko_extension_config(self.zen_prof_dir, dr_gid)
+            self.assertTrue(g_dr_cfg["storage_local"]["uiOrigin"].startswith("moz-extension://"))
+            self.assertTrue(g_dr_cfg["storage_local"]["uiOrigin"].endswith("/ui/popup.html"))
+
+            # 4. Export Gecko extensions + configs to encrypted .psb bundle & verify round-trip decode
+            b_dict = mod.export_sessions_to_bundle_dict(
+                source_selector=str(self.zen_root),
+                selected_base_domains=[],
+                include_cookies=False,
+                include_local_storage=False,
+                include_extensions=True,
+            )
+            self.assertEqual(len(b_dict.get("extensions") or []), 2)
+            psb_raw = mod.serialize_session_bundle_bytes(b_dict, passphrase="ext-bundle-secret")
+            b_dec = mod.deserialize_session_bundle_bytes(psb_raw, passphrase="ext-bundle-secret")
+            self.assertEqual(len(b_dec.get("extensions") or []), 2)
+
+            # 5. Migrate Gecko -> Fresh Chromium target (`selected_base_domains=[]`, `include_extensions=True`)
+            fresh_chr = self.root / "FreshHelium"
+            (fresh_chr / "User Data" / "Default").mkdir(parents=True, exist_ok=True)
+            (fresh_chr / "User Data" / "Default" / "Preferences").write_text("{}", encoding="utf-8")
+            rep_g2c = mod.run_universal_session_migration(
+                source_selector=str(self.zen_root),
+                target_selector=str(fresh_chr),
+                selected_base_domains=[],
+                include_cookies=False,
+                include_local_storage=False,
+                include_extensions=True,
+                install_missing_extensions=True,
+                dry_run=False,
+            )
+            self.assertEqual(rep_g2c.summary_totals()["extensions_installed"], 2)
+            self.assertTrue(bool(rep_g2c.pending_extension_guide))
+            self.assertTrue(Path(rep_g2c.pending_extension_guide).is_file())
+            ext_json_p = fresh_chr / "User Data" / "External Extensions" / f"{vm_id}.json"
+            self.assertTrue(ext_json_p.is_file())
+
+            c_vm_back = mod.read_chromium_extension_config(fresh_chr / "User Data" / "Default", vm_id)
+            self.assertEqual(c_vm_back["storage_local"]["code:1"], vm_local_cfg["code:1"])
+            self.assertEqual(c_vm_back["storage_sync"]["cloudProvider"], "webdav")
+            c_dr_back = mod.read_chromium_extension_config(fresh_chr / "User Data" / "Default", dr_id)
+            self.assertEqual(c_dr_back["storage_local"]["uiOrigin"], f"chrome-extension://{dr_id}/ui/popup.html")
+
+            # 6. Verify atomic rollback on both Chromium and Gecko targets
+            mod.rollback_chromium_backup(fresh_chr / "User Data" / "Default")
+            self.assertFalse(ext_json_p.exists())
+            self.assertFalse((fresh_chr / "User Data" / "Default" / "Local Extension Settings" / vm_id).exists())
+
+            zp_info = mod.discover_zen_profiles(str(self.zen_root))[0]
+            mod.rollback_zen_backup(zp_info)
+            self.assertFalse((self.zen_prof_dir / "extensions" / f"{vm_gid}.xpi").exists())
+            self.assertFalse((self.zen_prof_dir / "extensions" / f"{dr_gid}.xpi").exists())
+            self.assertFalse((self.zen_prof_dir / "storage-sync-v2.sqlite").exists())
 
 
 if __name__ == "__main__":

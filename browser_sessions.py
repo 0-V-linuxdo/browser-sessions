@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.1.5"
+TOOL_VERSION = "0.2.0"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -502,6 +502,11 @@ class ProfileImportStats:
     idb_origins_written: int = 0
     idb_records_written: int = 0
     telegram_idb_cleaned: int = 0
+    extensions_installed: int = 0
+    extensions_updated: int = 0
+    extensions_skipped: int = 0
+    ext_storage_keys_written: int = 0
+    ext_idb_items_written: int = 0
     warnings: List[str] = dataclasses.field(default_factory=list)
     domain_counts: Dict[str, int] = dataclasses.field(default_factory=dict)
 
@@ -519,6 +524,8 @@ class ImportRunReport:
     verified_target_total: Optional[int] = None
     target_was_running: bool = False
     target_relaunched: bool = False
+    extension_results: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
+    pending_extension_guide: Optional[str] = None
 
     def summary_totals(self) -> Dict[str, int]:
         keys = (
@@ -543,6 +550,11 @@ class ImportRunReport:
             "idb_origins_written",
             "idb_records_written",
             "telegram_idb_cleaned",
+            "extensions_installed",
+            "extensions_updated",
+            "extensions_skipped",
+            "ext_storage_keys_written",
+            "ext_idb_items_written",
         )
         return {k: sum(getattr(s, k) for s in self.profile_stats) for k in keys}
 
@@ -804,7 +816,7 @@ def snappy_decompress(src: bytes) -> bytes:
     if not n:
         return b""
     uncomp_len, pos = _read_varint(src, 0, n)
-    if uncomp_len > 32 * 1024 * 1024:
+    if uncomp_len > 256 * 1024 * 1024:
         raise ValueError(f"Oversized Snappy block ({uncomp_len} bytes)")
     if uncomp_len == 0:
         return b""
@@ -4495,6 +4507,9 @@ quit_gecko_gracefully = quit_zen_gracefully
 def create_zen_backup(
     zen_profile: ZenProfileInfo,
     touched_ls_dir_names: Sequence[str] = (),
+    *,
+    include_extensions: bool = False,
+    touched_xpi_names: Sequence[str] = (),
 ) -> Path:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     backups_root = zen_profile.path / "c2f-session-backups"
@@ -4519,10 +4534,24 @@ def create_zen_backup(
         "storage.sqlite-wal",
         "storage.sqlite-shm",
     ]
+    if include_extensions:
+        core_files.extend([
+            "prefs.js",
+            "extensions.json",
+            "addonStartup.json.lz4",
+            "storage-sync-v2.sqlite",
+            "storage-sync-v2.sqlite-wal",
+            "storage-sync-v2.sqlite-shm",
+        ])
+        for xpi_nm in sorted(set(touched_xpi_names)):
+            clean_nm = Path(xpi_nm).name
+            if clean_nm:
+                core_files.append(f"extensions/{clean_nm}")
     for rel in core_files:
         src = zen_profile.path / rel
         if src.is_file():
             dst = backup_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             if os.name != "nt":
                 dst.chmod(0o600)
@@ -4614,16 +4643,23 @@ def rollback_zen_backup(
                 src = backup_dir / rel
                 if not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != entry.get("sha256"):
                     raise MigrationError(f"备份文件缺失或 SHA-256 校验失败: {src}", "backup_corrupt")
-                tmp_dst = zen_profile.path / f".{rel}.restore-tmp"
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                tmp_dst = dst.parent / f".{dst.name}.restore-tmp"
                 shutil.copy2(src, tmp_dst)
                 if os.name != "nt":
-                    tmp_dst.chmod(0o600)
+                    tmp_dst.chmod(0o644 if rel.endswith(".xpi") else 0o600)
                 os.replace(tmp_dst, dst)
             else:
                 dst.unlink(missing_ok=True)
-        for extra_shm in ("cookies.sqlite-shm", "cookies.sqlite-journal", "storage.sqlite-shm", "storage.sqlite-journal"):
+        for extra_shm in (
+            "cookies.sqlite-shm", "cookies.sqlite-journal",
+            "storage.sqlite-shm", "storage.sqlite-journal",
+            "storage-sync-v2.sqlite-shm", "storage-sync-v2.sqlite-journal",
+        ):
             if extra_shm not in restored_names:
                 (zen_profile.path / extra_shm).unlink(missing_ok=True)
+        if "extensions.json" in restored_names:
+            (zen_profile.path / "addonStartup.json.lz4").unlink(missing_ok=True)
 
         ls_records = manifest.get("ls_origins", [])
         if ls_records:
@@ -5219,6 +5255,9 @@ def _run_chromium_to_gecko_migration(
     include_cookies: bool = True,
     include_session: bool = False,
     include_local_storage: bool = True,
+    include_extensions: bool = False,
+    selected_extension_ids: Optional[Sequence[str]] = None,
+    install_missing_extensions: bool = True,
     strip_waf_cookies: bool = True,
     auto_link_sso: bool = True,
     session_ttl_hours: float = 24.0,
@@ -5249,8 +5288,12 @@ def _run_chromium_to_gecko_migration(
     if selected_base_domains is not None:
         allowed_bds = {strip_brackets_and_dots(d) for d in selected_base_domains if strip_brackets_and_dots(d)}
         if not allowed_bds:
-            raise MigrationError("未勾选任何要导入的站点（请至少勾选 1 个站点）。", "empty_site_selection")
-        if auto_link_sso:
+            if include_extensions and (selected_extension_ids is None or len(selected_extension_ids) > 0):
+                include_cookies = False
+                include_local_storage = False
+            else:
+                raise MigrationError("未勾选任何要导入的站点或拓展（请至少勾选 1 项）。", "empty_site_selection")
+        elif auto_link_sso:
             sso_extra: Set[str] = set()
             for bd_item in list(allowed_bds):
                 t1_peers, _ = get_sso_companion_domains(bd_item)
@@ -5291,8 +5334,8 @@ def _run_chromium_to_gecko_migration(
     touched_ls_dirs: List[str] = []
     waf_target_cohorts: Set[Tuple[int, str]] = set()
 
-    if not include_cookies and not include_local_storage:
-        raise MigrationError("不能同时关闭 Cookie 与 Local Storage 迁移。", "bad_args")
+    if not include_cookies and not include_local_storage and not include_extensions:
+        raise MigrationError("不能同时关闭 Cookie、Local Storage 与拓展迁移。", "bad_args")
 
     primary_kc = source_spec.keychain_services[0] if source_spec.keychain_services else ("Chrome Safe Storage", "Chrome")
     with EphemeralArcKeyVault(
@@ -5392,17 +5435,44 @@ def _run_chromium_to_gecko_migration(
                 "zen_running",
             )
 
+    ext_plan_dirs: List[str] = []
+    ext_plan_xpis: List[str] = []
+    src_ep_for_ext: Optional[ResolvedEndpoint] = None
+    if include_extensions:
+        src_ep_for_ext = ResolvedEndpoint(
+            engine="chromium",
+            browser_id=source_spec.browser_id,
+            display_name=source_spec.display_name,
+            root_path=arc_root,
+            chromium_spec=source_spec,
+            chromium_profiles=list(arc_profiles),
+        )
+        ext_plan_dirs, ext_plan_xpis = plan_gecko_extension_backup_targets(
+            src_ep_for_ext,
+            zen_prof,
+            source_profile_filters=arc_profile_filters,
+            selected_extension_ids=selected_extension_ids,
+        )
+        touched_ls_dirs.extend(ext_plan_dirs)
+
+    ext_results: List[Dict[str, Any]] = []
     try:
         if not dry_run:
-            backup_dir = create_zen_backup(zen_prof, touched_ls_dir_names=touched_ls_dirs)
-            created_containers = ensure_zen_containers_written(zen_prof.containers_path, mappings)
+            backup_dir = create_zen_backup(
+                zen_prof,
+                touched_ls_dir_names=touched_ls_dirs,
+                include_extensions=include_extensions,
+                touched_xpi_names=ext_plan_xpis,
+            )
+            if include_cookies or include_local_storage:
+                created_containers = ensure_zen_containers_written(zen_prof.containers_path, mappings)
 
         if include_cookies:
             schema_ver, verified_total = apply_cookies_to_zen(zen_prof, batches, conflict_policy=conflict_policy, dry_run=dry_run)
         else:
             schema_ver, verified_total = zen_prof.schema_version, None
 
-        if strip_waf_cookies and batches:
+        if strip_waf_cookies and include_cookies and batches:
             cohorts_filter = waf_target_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
             purged_waf_cnt = purge_zen_waf_cookies(zen_prof, target_cohorts=cohorts_filter, dry_run=dry_run)
             if purged_waf_cnt > 0:
@@ -5430,8 +5500,23 @@ def _run_chromium_to_gecko_migration(
                 now_us=now_us,
                 dry_run=dry_run,
             )
+        if include_extensions and batches:
+            ext_results = apply_extensions_to_gecko(
+                src_ep_for_ext,
+                zen_prof,
+                batches[0][1],
+                source_profile_filters=arc_profile_filters,
+                bundle_data=None,
+                selected_extension_ids=selected_extension_ids,
+                install_missing=install_missing_extensions,
+                conflict_policy=conflict_policy,
+                now_us=now_us,
+                dry_run=dry_run,
+            )
         write_ok = not dry_run
     finally:
+        if not dry_run:
+            clear_runtime_caches()
         if not dry_run and ((was_running and relaunch_target) or (write_ok and open_target_after)):
             did_relaunch = relaunch_gecko_browser(target_spec, zen_prof.path, launch_hint=captured_hint, reopen_url=target_reopen_url)
 
@@ -5447,6 +5532,7 @@ def _run_chromium_to_gecko_migration(
         verified_target_total=verified_total,
         target_was_running=was_running,
         target_relaunched=did_relaunch,
+        extension_results=ext_results,
     )
 
 
@@ -6674,6 +6760,9 @@ def _ensure_chromium_cookies_initialized(conn: sqlite3.Connection) -> int:
 def create_chromium_backup(
     target_profile: ArcProfileInfo,
     touched_idb_dir_names: Sequence[str] = (),
+    *,
+    touched_ext_ids: Sequence[str] = (),
+    external_descriptor_paths: Sequence[Path] = (),
 ) -> Path:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     backups_root = target_profile.profile_dir / "c2f-session-backups"
@@ -6739,6 +6828,52 @@ def create_chromium_backup(
         else:
             idb_records.append({"dir_name": dname, "existed": False})
 
+    ext_settings_records: List[Dict[str, Any]] = []
+    for kind_dir in ("Local Extension Settings", "Sync Extension Settings"):
+        k_root = target_profile.profile_dir / kind_dir
+        for eid in sorted(set(touched_ext_ids)):
+            src_ed = k_root / eid
+            rel_key = f"{kind_dir}/{eid}"
+            if src_ed.is_dir():
+                dst_ed = backup_dir / "ext_settings" / kind_dir / eid
+                dst_ed.mkdir(parents=True, exist_ok=True)
+                ehashes: Dict[str, str] = {}
+                for item in sorted(src_ed.iterdir(), key=lambda p: p.name):
+                    if item.is_file() and item.name != "LOCK":
+                        df = dst_ed / item.name
+                        shutil.copy2(item, df)
+                        if os.name != "nt":
+                            df.chmod(0o600)
+                        ehashes[item.name] = hashlib.sha256(df.read_bytes()).hexdigest()
+                ext_settings_records.append({"rel_dir": rel_key, "existed": True, "files": ehashes})
+            else:
+                ext_settings_records.append({"rel_dir": rel_key, "existed": False})
+
+    ext_desc_records: List[Dict[str, Any]] = []
+    for idx_ep, ep in enumerate(external_descriptor_paths):
+        ep_res = Path(ep)
+        if ep_res.is_file():
+            dst_ep = backup_dir / "ext_descriptors" / f"{idx_ep}_{ep_res.name}"
+            dst_ep.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ep_res, dst_ep)
+            ext_desc_records.append({
+                "abs_path": str(ep_res),
+                "backup_rel": f"ext_descriptors/{idx_ep}_{ep_res.name}",
+                "existed": True,
+                "sha256": hashlib.sha256(dst_ep.read_bytes()).hexdigest(),
+            })
+        elif ep_res.is_dir():
+            dst_ep = backup_dir / "ext_descriptors" / f"{idx_ep}_{ep_res.name}"
+            shutil.copytree(ep_res, dst_ep)
+            ext_desc_records.append({
+                "abs_path": str(ep_res),
+                "backup_rel": f"ext_descriptors/{idx_ep}_{ep_res.name}",
+                "existed": True,
+                "is_dir": True,
+            })
+        else:
+            ext_desc_records.append({"abs_path": str(ep_res), "existed": False})
+
     manifest = {
         "tool": "browser_sessions",
         "engine": "chromium",
@@ -6748,6 +6883,8 @@ def create_chromium_backup(
         "files": backed_up_files,
         "local_storage": {"existed": ls_existed, "files": ls_hashes},
         "indexeddb": idb_records,
+        "ext_settings": ext_settings_records,
+        "ext_descriptors": ext_desc_records,
     }
     mpath = backup_dir / "manifest.json"
     mpath.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -6855,6 +6992,47 @@ def rollback_chromium_backup(
             else:
                 if td.exists():
                     shutil.rmtree(td)
+
+        for erec in manifest.get("ext_settings", []):
+            rel_d = str(erec["rel_dir"])
+            td = profile_dir / rel_d
+            if erec.get("existed"):
+                sd = backup_dir / "ext_settings" / rel_d
+                exp_f = erec.get("files") or {}
+                for fn, sha in exp_f.items():
+                    sf = sd / fn
+                    if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != sha:
+                        raise MigrationError(f"拓展配置备份校验失败: {sf}", "backup_corrupt")
+                if td.exists():
+                    shutil.rmtree(td)
+                td.mkdir(parents=True, exist_ok=True)
+                for fn in exp_f:
+                    shutil.copy2(sd / fn, td / fn)
+                (td / "LOCK").touch(exist_ok=True)
+            else:
+                if td.exists():
+                    shutil.rmtree(td)
+
+        for drec in manifest.get("ext_descriptors", []):
+            ap = Path(str(drec["abs_path"]))
+            if drec.get("existed"):
+                sb = backup_dir / str(drec["backup_rel"])
+                if drec.get("is_dir"):
+                    if ap.exists():
+                        shutil.rmtree(ap)
+                    if sb.is_dir():
+                        ap.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copytree(sb, ap)
+                elif sb.is_file():
+                    if hashlib.sha256(sb.read_bytes()).hexdigest() != drec.get("sha256"):
+                        raise MigrationError(f"外部拓展描述文件备份校验失败: {sb}", "backup_corrupt")
+                    ap.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(sb, ap)
+            else:
+                if ap.is_dir():
+                    shutil.rmtree(ap, ignore_errors=True)
+                else:
+                    ap.unlink(missing_ok=True)
 
         _cleanup_dead_chromium_locks(profile_dir)
         clear_runtime_caches()
@@ -7757,14 +7935,19 @@ def _identify_browser_id_from_exec_or_app(exec_or_app_path: str) -> Optional[str
 
 _SYS_DEFAULT_BROWSER_CACHE: Tuple[float, Optional[str]] = (0.0, None)
 _RUNNING_BROWSERS_CACHE: Tuple[float, Set[str]] = (0.0, set())
+_EXT_STORAGE_SUMMARY_CACHE: Dict[str, Tuple[Any, ...]] = {}
+_LOCAL_PEER_EXT_INDEX_CACHE: Tuple[float, Dict[str, Any]] = (0.0, {})
+_AMO_LOOKUP_CACHE: Dict[str, Optional[Dict[str, Any]]] = {}
 
 
 def clear_runtime_caches(*, running_only: bool = False) -> None:
-    global _SYS_DEFAULT_BROWSER_CACHE, _RUNNING_BROWSERS_CACHE
+    global _SYS_DEFAULT_BROWSER_CACHE, _RUNNING_BROWSERS_CACHE, _LOCAL_PEER_EXT_INDEX_CACHE
     with _CACHE_LOCK:
         _RUNNING_BROWSERS_CACHE = (0.0, set())
         if not running_only:
             _SYS_DEFAULT_BROWSER_CACHE = (0.0, None)
+            _LOCAL_PEER_EXT_INDEX_CACHE = (0.0, {})
+            _EXT_STORAGE_SUMMARY_CACHE.clear()
             _ENDPOINT_RICHNESS_CACHE.clear()
             _LS_CACHE.clear()
             _FIREBASE_IDB_CACHE.clear()
@@ -8624,6 +8807,2329 @@ def scan_any_site_catalog(
     return catalog
 
 
+# ---------------------------------------------------------------------------
+# Universal 4-Way Extension + Configuration Discovery, Matcher & Migrator
+# ---------------------------------------------------------------------------
+
+import uuid
+import zipfile
+
+# (canonical_name, (crx_ids...), gecko_id, amo_slug)
+KNOWN_CROSS_BROWSER_EXTENSIONS: Tuple[Tuple[str, Tuple[str, ...], Optional[str], Optional[str]], ...] = (
+    ("Violentmonkey", ("jinjaccalgkegednnccohejagnlnfdag", "opokoaglpekkimldnlggpoagmjegichg"), "{aecec67f-0d10-4fa7-b7c7-609a2db280cf}", "violentmonkey"),
+    ("Tampermonkey", ("dhdgffkkebhmkfjojejmpbldmpobfkfo", "gcalenpjmijncebpfijmoaglllgpjagf"), "firefox@tampermonkey.net", "tampermonkey"),
+    ("Stylus", ("clngdbkpkpeebahjckkjfobafhncgmne",), "{7a7a4a92-a2a0-41d1-9fd7-1e92480d612d}", "styl-us"),
+    ("Stylebot", ("oiaejidbmkiecgbjeifoejpgmdaleoha",), "{52bda3fd-dc48-4b3d-a7b9-58af57879f1e}", "stylebot-web"),
+    ("uBlock Origin", ("cjpalhdlnbpafiamejdnhcphjbkeiagm", "blockjmkbacgjkknlgpkjjiijinjdanf"), "uBlock0@raymondhill.net", "ublock-origin"),
+    ("uBlock Origin Lite", ("ddkjiahejlhfcafbddmgiahcphecmpfh",), "uBOLite@raymondhill.net", "ublock-origin-lite"),
+    ("AdGuard AdBlocker", ("bgnkhhnnamicmpeenaelnjfhikgbkllg",), "adguardadblocker@adguard.com", "adguard-adblocker"),
+    ("AdGuard Browser Assistant", ("fbohpolgemkbfphodcfgnpjcmedcjhpn",), "browserassistant@adguard.com", "adguard-browser-assistant"),
+    ("Bitwarden Password Manager", ("nngceckbapebfimnlniiiahkandclblb",), "{446900e4-71c2-419f-a6a7-df9c091e268b}", "bitwarden-password-manager"),
+    ("1Password", ("aeblfdkhhhdcdjpifhhbdiojplfjncoa",), "{d634138d-c276-4fc8-924b-40a0ea21d284}", "1password-x-password-manager"),
+    ("KeePassXC-Browser", ("oboonakemofpalcgghocfoadofidjkkk",), "keepassxc-browser@keepassxc.org", "keepassxc-browser"),
+    ("Dark Reader", ("eimadpbcbfnmbkopoojfekhnkhdbieeh",), "addon@darkreader.org", "darkreader"),
+    ("Vimium", ("dbepggeogbaibhgnhhndojpepiihcmeb",), "{d7742d87-e61d-4b78-b8a1-b469842139fa}", "vimium-ff"),
+    ("Vimium C", ("hfjbmagddngcpeloejdejnfgbamkjaeg",), "vimium-c@gdh1995.cn", "vimium-c"),
+    ("Surfingkeys", ("gfbliohnnapiefjpjlpjnehglfpaknnc",), None, "surfingkeys_ff"),
+    ("Immersive Translate", ("bpoadfkcbjbfhfodiogcnhhhpibjhbnh",), None, "immersive-translate"),
+    ("Kagi Translate", ("alblebhaoakdgapamjdifdfnaicpnklm",), "{bd6be57d-91d7-41d2-b61d-3ba20f7942e5}", "kagi-translate"),
+    ("DeepL Translate", ("cofdbpoegempjloogbagkncekinflcnj",), None, "deepl-translate"),
+    ("欧路翻译", ("djbfechcnkppbknmlhfcaoifgnicolin",), "{20c4c749-556c-4659-8827-16dfaf0601f9}", None),
+    ("Read Frog", ("modkelfkcfjpgbfmnbnllalkiogfofhb",), "{bd311a81-4530-4fcc-9178-74006155461b}", None),
+    ("SponsorBlock", ("mnjggcdmjocbbbhaepdhchncahnbgone",), "sponsorBlocker@ajay.app", "sponsorblock"),
+    ("DeArrow", ("enamippconapkdmgfgjchkhakpfinmaj",), "deArrow@ajay.app", "dearrow"),
+    ("Return YouTube Dislike", ("gebbhagfogifgggkldgodflihgfeippi",), "{762f9885-5a13-4abd-9c77-433dcd38b8fd}", "return-youtube-dislikes"),
+    ("Thumbnail Rating Bar for YouTube", ("cmlddjbnoehmihdmfhaacemlpgfbpoeb",), "{75ae8986-4c3e-4a52-a256-f8496f6a1fa8}", "youtube-thumbnail-rating-bar"),
+    ("Enhancer for YouTube", ("ponfpcnoihfmfllpaingbgckeeldkhle",), "enhancerforyoutube@maximerf.addons.mozilla.org", "enhancer-for-youtube"),
+    ("UnTrap for YouTube", ("enboaomnljigfhfjfoalacienlhjlfil",), "{2662ff67-b302-4363-95f3-b050218bd72c}", None),
+    ("YouTube Anti Translate", ("ndpmhjnlfkgfalaieeneneenijondgag",), "youtube-anti-translate-mv3@namakeingo.co.uk", None),
+    ("BiliScope", ("ekmbchepcdggpcbdpjpijphjiiiimfga",), "{7da5011d-0496-4632-8408-e0da16b8c59f}", None),
+    ("pakku", ("jklfcpboamajpiikgkbjcnnnnooefbhh",), "{646d57f4-d65c-4f0d-8e80-5800b92cfdaa}", "pakkujs"),
+    ("LinuxDo Scripts", ("fbgblmjbeebanackldpbmpacppflgmlj",), "{d4088d49-04d5-4f7c-aa50-a1b10aa5b07f}", None),
+    ("Refined GitHub", ("hlepfoohegkhhmjieoechaddaejaokhf",), "{a4c4eda4-fb84-4a84-b4a1-f7c1cbf2a1ad}", "refined-github-"),
+    ("SingleFile", ("mpiodijhokgodhhofbcjdecpffjipkle",), "{531906d3-e22f-4a6c-a102-8057b88a1a63}", "single-file"),
+    ("Privacy Badger", ("pkehgijcmpdhfbdbbnkijodmdjhbjlgp",), "jid1-MnnxcxisBPnSXQ@jetpack", "privacy-badger17"),
+    ("ClearURLs", ("lckanjgmijmafbedllaakclkaicjfmnk",), "{74145f27-f039-47ce-a470-a662b129930a}", "clearurls"),
+    ("Decentraleyes", ("ldpochfccmkkmhdbclfhpagapcfdljkj",), "jid1-BoFifL9Vbdl2zQ@jetpack", "decentraleyes"),
+    ("Consent-O-Matic", ("mdjildafknihdffpkfmmpnpoiajfjnjd",), "gdpr@cavi.au.dk", "consent-o-matic"),
+    ("Cookie-Editor", ("hlkenndednhfkekhgcdicdfddnkalmdm",), "cookie-editor@cookie-editor.com", "cookie-editor"),
+    ("uBlacklist", ("pncfbmialoiaghdehhbnbhkkgmjanfhe",), "@ublacklist", "ublacklist"),
+    ("Complexity", ("ffppmilmeaekegkpckebkeahjgmhggpj",), "complexity@ngocdg", None),
+    ("Tweeks", ("fmkancpjcacjodknfjcpmgkccbhedkhc",), "tweeks@tweeks.io", None),
+    ("vCaptions", ("bciglihaegkdhoogebcdblfhppoilclp",), "firefox-addon@vcaptions.com", None),
+    ("VideoSeek", ("fjcpmfaddpkbhganaagemnolpgildlha",), "{90a42fe1-2c8f-403b-9b67-5fd245886b64}", None),
+    ("Peek Pop", ("fjllepdpgikphekgbinhpdkalliiejdh",), "drag_to_privew@uxer", None),
+    ("ChatGPTBox", ("eobbhoofkanlmddnplfhnmkfbnlhpbbo",), "{b764208e-0a98-436d-a599-c1baa044f829}", None),
+    ("FetchV", ("nfmmmhanepmpifddlkkmihkalkoekpfd",), "{de4d9966-d5e8-4e90-a2a1-9d73a0f7787d}", None),
+    ("Scouter", ("mncfcjnabpfoagocanfjglfcpmmnkicb",), "scouter@dabing.com", None),
+    ("React Developer Tools", ("fmkadmapgofadopljbjfkapdkoienihi",), "@react-devtools", "react-devtools"),
+    ("Vue.js devtools", ("nhdogjmejiglipccpnnnanhbledajbpd",), None, "vue-js-devtools"),
+    ("Redux DevTools", ("lmhkpmbekcpmknklioeibfkpmmfibljd",), None, "reduxdevtools"),
+    ("Ghostery", ("mlomiejdfkolichcflejclcbmpeaniij",), "firefox@ghostery.com", "ghostery"),
+    ("Wappalyzer", ("gppongmhjkpfnbhagpmjfkannfbllamg",), "wappalyzer@crunchlabz.com", "wappalyzer"),
+    ("Augmented Steam", ("dnhpnfgdlenaccegplpojghhmaamnnfp",), None, "augmented-steam"),
+    ("Buster", ("mpbjkejclgfgadiemmefgebjfooflfhl",), None, "buster-captcha-solver"),
+    ("LeechBlock NG", ("blaaajhemilngeeffpbfkdjjoefldkok",), "leechblockng@proginosko.com", "leechblock-ng"),
+    ("Tabliss", ("hipekcciheckooncpjeljhnekcoolahp",), None, "tabliss"),
+    ("Octotree", ("bkhaagjahfmjljalopjnoealnfndnagc",), None, "octotree"),
+    ("Gitako", ("giljefjcheohhamkjphiebfjnlphnokk",), None, "gitako-github-file-tree"),
+    ("LanguageTool", ("oldceeleldhonbafppcapldpdifcinji",), "languagetool-webextension@languagetool.org", "languagetool"),
+    ("Todoist", ("jldhpllghnbhlbpcmnajkpdmadaolakh",), "support@todoist.com", "todoist"),
+    ("Obsidian Web Clipper", ("cnjifjpddelmedmihgijeibhnjfabmlf",), None, "web-clipper-obsidian"),
+    ("Zotero Connector", ("ekhagklcjbdpajgpjgmbionohlpdbjgc",), "zotero@chnm.gmu.edu", None),
+)
+
+_CHROMIUM_INTERNAL_COMPONENT_IDS: Set[str] = {
+    "ahfgeienlihckogmohjhadlkjgocpleb",  # Web Store
+    "mhjfbmdgcfjbbpaeojofohoefgiehjai",  # PDF Viewer
+    "admccjkmockfdflocgggjfgdacdodkdf",  # Arc internal
+    "fjgncogppolhfdpijihbpfmeohpaadpc",  # Helium Web Store helper
+    "jfnekidfgkhnfagaabpddmioknbjglgp",  # Helium internal
+    "nmmhkkegccagdldgiimedpiccmgmieda",  # Chrome Web Store Payments
+    "pkedcjkdefgpdelpbcmbmeomcjbeemfm",  # Chrome Media Router
+}
+
+_GECKO_BUILTIN_SUFFIXES: Tuple[str, ...] = (
+    "@mozilla.org",
+    "@mozilla.com",
+    "@search.mozilla.org",
+    "@shield.mozilla.org",
+    "@pioneer.mozilla.org",
+)
+
+
+def _normalize_ext_match_name(raw_name: str) -> str:
+    s = (raw_name or "").strip().lower()
+    for ch in ("™", "®", "©"):
+        s = s.replace(ch, "")
+    s = re.sub(r"\s*[-–—|｜:：]\s*(mv[23]|for\s+(chrome|firefox|youtube).*|ai\s+.*|skip\s+.*|block\s+.*)$", "", s, flags=re.IGNORECASE)
+    head = re.split(r"\s*[—–|｜:：]\s*", s)[0].strip()
+    if len(head) >= 3:
+        s = head
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", s)
+
+
+def _normalize_ext_homepage(raw_url: str) -> str:
+    u = (raw_url or "").strip().lower()
+    if not u.startswith(("http://", "https://")):
+        return ""
+    sp = urllib.parse.urlsplit(u)
+    host = (sp.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host or host in ("chrome.google.com", "chromewebstore.google.com", "addons.mozilla.org", "microsoftedge.microsoft.com"):
+        return ""
+    path = sp.path.rstrip("/")
+    if host == "github.com":
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 2:
+            return f"github.com/{parts[0]}/{parts[1]}"
+        return ""
+    return f"{host}{path}"
+
+
+_CRX_TO_KNOWN_EXT: Dict[str, Tuple[str, Tuple[str, ...], Optional[str], Optional[str]]] = {}
+_GECKO_TO_KNOWN_EXT: Dict[str, Tuple[str, Tuple[str, ...], Optional[str], Optional[str]]] = {}
+_NORM_NAME_TO_KNOWN_EXT: Dict[str, Tuple[str, Tuple[str, ...], Optional[str], Optional[str]]] = {}
+for _k_entry in KNOWN_CROSS_BROWSER_EXTENSIONS:
+    _k_nm, _k_crxs, _k_gid, _k_slug = _k_entry
+    for _cid in _k_crxs:
+        _CRX_TO_KNOWN_EXT[_cid.lower()] = _k_entry
+    if _k_gid:
+        _GECKO_TO_KNOWN_EXT[_k_gid.lower()] = _k_entry
+    _nn = _normalize_ext_match_name(_k_nm)
+    if _nn and _nn not in _NORM_NAME_TO_KNOWN_EXT:
+        _NORM_NAME_TO_KNOWN_EXT[_nn] = _k_entry
+
+
+@dataclasses.dataclass
+class ExtensionCatalogEntry:
+    ext_key: str
+    name: str
+    version: str
+    source_engine: str
+    source_id: str
+    source_profiles: List[str]
+    enabled: bool
+    is_unpacked: bool
+    homepage_url: str
+    description: str
+    target_engine: str
+    target_id: Optional[str]
+    amo_slug: Optional[str]
+    match_source: str
+    install_mode: str
+    install_label: str
+    target_installed: bool
+    target_enabled: bool
+    storage_local_count: int
+    storage_sync_count: int
+    ext_ls_count: int
+    idb_databases: List[str]
+    idb_item_count: int
+    sample_keys: List[str]
+    has_config: bool
+    can_migrate: bool
+
+
+def decompress_snappy_framed(buf: bytes) -> bytes:
+    """Decompress Snappy Framing Format (`0xff 0x06 0x00 0x00 sNaPpY`) used in Gecko IndexedDB `.files/`."""
+    out = bytearray()
+    pos = 0
+    n = len(buf)
+    while pos + 4 <= n:
+        ctype = buf[pos]
+        clen = buf[pos + 1] | (buf[pos + 2] << 8) | (buf[pos + 3] << 16)
+        pos += 4
+        if pos + clen > n:
+            raise ValueError("Truncated Snappy frame chunk")
+        chunk = buf[pos : pos + clen]
+        pos += clen
+        if ctype == 0xFF:
+            continue
+        if ctype == 0x00:
+            if len(chunk) < 4:
+                raise ValueError("Truncated Snappy compressed frame")
+            out.extend(snappy_decompress(chunk[4:]))
+        elif ctype == 0x01:
+            if len(chunk) < 4:
+                raise ValueError("Truncated Snappy uncompressed frame")
+            out.extend(chunk[4:])
+        elif 0x80 <= ctype <= 0xFD:
+            raise ValueError(f"Unsupported unskippable Snappy frame chunk {ctype:#x}")
+    return bytes(out)
+
+
+def decode_gecko_idb_key(buf: bytes) -> Any:
+    if not buf:
+        return ""
+    t = buf[0]
+    if t == 0x30:
+        chars: List[str] = []
+        pos = 1
+        n = len(buf)
+        while pos < n:
+            b0 = buf[pos]
+            if (b0 & 0x80) == 0:
+                chars.append(chr(max(0, b0 - 1)))
+                pos += 1
+            elif (b0 & 0xC0) == 0x80 and pos + 1 < n:
+                c = ((b0 << 8) | buf[pos + 1]) & 0x3FFF
+                chars.append(chr(c + 0x7F))
+                pos += 2
+            elif pos + 2 < n:
+                c = ((b0 << 16) | (buf[pos + 1] << 8) | buf[pos + 2]) & 0x3FFFFF
+                chars.append(chr(c >> 6))
+                pos += 3
+            else:
+                break
+        return "".join(chars)
+    if t == 0x10 and len(buf) <= 9:
+        padded = (buf[1:] + b"\x00" * 8)[:8]
+        u = struct.unpack(">Q", padded)[0]
+        if u & 0x8000000000000000:
+            u ^= 0x8000000000000000
+        else:
+            u = (~u) & 0xFFFFFFFFFFFFFFFF
+        f = struct.unpack(">d", struct.pack(">Q", u))[0]
+        return int(f) if f == int(f) else f
+    return buf.hex()
+
+
+def decode_spidermonkey_structured_clone(buf: bytes) -> Any:
+    """Pure-Python decoder for SpiderMonkey Structured Clone (`JSStructuredCloneReader`)."""
+    n = len(buf)
+    pos = 0
+    if n >= 8:
+        _, t0 = struct.unpack_from("<II", buf, 0)
+        if t0 == SCTAG_HEADER:
+            pos = 8
+    refs: List[Any] = []
+
+    def _read_pair() -> Tuple[int, int]:
+        nonlocal pos
+        if pos + 8 > n:
+            raise EOFError("Truncated SpiderMonkey structured clone pair")
+        data, tag = struct.unpack_from("<II", buf, pos)
+        pos += 8
+        return tag, data
+
+    def _read_str(data: int) -> str:
+        nonlocal pos
+        is_l1 = bool(data & 0x80000000)
+        ln = data & 0x7FFFFFFF
+        if is_l1:
+            s = buf[pos : pos + ln].decode("latin-1")
+            pos += ln + ((-ln) & 7)
+            return s
+        blen = ln * 2
+        s = buf[pos : pos + blen].decode("utf-16-le", "replace")
+        pos += blen + ((-blen) & 7)
+        return s
+
+    def _dec() -> Any:
+        nonlocal pos
+        if pos + 8 > n:
+            return None
+        raw8 = buf[pos : pos + 8]
+        data, tag = struct.unpack("<II", raw8)
+        if tag <= SCTAG_FLOAT_MAX:
+            pos += 8
+            val_f = struct.unpack("<d", raw8)[0]
+            import math
+            return None if (math.isnan(val_f) or math.isinf(val_f)) else val_f
+        pos += 8
+        if tag in (0xFFFF0000, 0xFFFF0001, SCTAG_NULL):
+            return None
+        if tag in (SCTAG_BOOLEAN, 0xFFFF0002, 0xFFFF0011):
+            return bool(data)
+        if tag in (SCTAG_INT32, 0xFFFF0003):
+            return struct.unpack("<i", struct.pack("<I", data))[0]
+        if tag in (SCTAG_STRING, 0xFFFF0004):
+            return _read_str(data)
+        if tag in (0xFFFF0005, 0xFFFF0012):  # DATE_OBJECT / NUMBER_OBJECT
+            if pos + 8 > n:
+                return 0
+            d_val = struct.unpack_from("<d", buf, pos)[0]
+            pos += 8
+            return d_val
+        if tag == 0xFFFF0006:  # REGEXP_OBJECT
+            _, d_s = _read_pair()
+            return _read_str(d_s)
+        if tag == 0xFFFF0013:  # STRING_OBJECT
+            _, d_s = _read_pair()
+            return _read_str(d_s)
+        if tag in (SCTAG_ARRAY_OBJECT, 0xFFFF0007):
+            arr: List[Any] = []
+            refs.append(arr)
+            while pos + 8 <= n:
+                kt, kd = _read_pair()
+                if kt == SCTAG_END_OF_KEYS:
+                    break
+                item_val = _dec()
+                if kt in (SCTAG_INT32, 0xFFFF0003):
+                    idx_i = struct.unpack("<i", struct.pack("<I", kd))[0]
+                    if 0 <= idx_i < 1_000_000:
+                        while len(arr) < idx_i:
+                            arr.append(None)
+                        if idx_i == len(arr):
+                            arr.append(item_val)
+                        else:
+                            arr[idx_i] = item_val
+                elif kt in (SCTAG_STRING, 0xFFFF0004):
+                    _ = _read_str(kd)
+            return arr
+        if tag in (SCTAG_OBJECT_OBJECT, 0xFFFF0008):
+            obj: Dict[str, Any] = {}
+            refs.append(obj)
+            while pos + 8 <= n:
+                kt, kd = _read_pair()
+                if kt == SCTAG_END_OF_KEYS:
+                    break
+                if kt in (SCTAG_STRING, 0xFFFF0004):
+                    k_str = _read_str(kd)
+                elif kt in (SCTAG_INT32, 0xFFFF0003):
+                    k_str = str(struct.unpack("<i", struct.pack("<I", kd))[0])
+                else:
+                    k_str = str(kd)
+                obj[k_str] = _dec()
+            return obj
+        if tag == 0xFFFF0009:  # BACK_REFERENCE_OBJECT
+            return refs[data] if 0 <= data < len(refs) else None
+        if tag == 0xFFFF0015:  # MAP_OBJECT
+            mp: Dict[str, Any] = {}
+            refs.append(mp)
+            while pos + 8 <= n:
+                pk_d, pk_t = struct.unpack_from("<II", buf, pos)
+                if pk_t == SCTAG_END_OF_KEYS:
+                    pos += 8
+                    break
+                mk = _dec()
+                mv = _dec()
+                mp[str(mk)] = mv
+            return mp
+        if tag == 0xFFFF0016:  # SET_OBJECT
+            st_list: List[Any] = []
+            refs.append(st_list)
+            while pos + 8 <= n:
+                pk_d, pk_t = struct.unpack_from("<II", buf, pos)
+                if pk_t == SCTAG_END_OF_KEYS:
+                    pos += 8
+                    break
+                st_list.append(_dec())
+            return st_list
+        if tag in (0xFFFF000A, 0xFFFF0014):  # ARRAY_BUFFER_OBJECT
+            blen = data & 0x7FFFFFFF
+            raw_ab = buf[pos : pos + blen]
+            pos += blen + ((-blen) & 7)
+            return base64.b64encode(raw_ab).decode("ascii")
+        if tag == 0xFFFF0017:  # BIGINT
+            length_u32 = data & 0x7FFFFFFF
+            blen = length_u32 * 8
+            pos += blen
+            return 0
+        raise ValueError(f"Unsupported SpiderMonkey structured clone tag {tag:#x}")
+
+    return _dec()
+
+
+def _resolve_chromium_i18n_string(ext_ver_dir: Path, manifest: Dict[str, Any], raw_val: Any) -> str:
+    s = str(raw_val or "").strip()
+    if not (s.startswith("__MSG_") and s.endswith("__") and len(s) > 8):
+        return s
+    msg_key = s[6:-2].lower()
+    locales_root = ext_ver_dir / "_locales"
+    if not locales_root.is_dir():
+        return s
+    candidates: List[Path] = []
+    def_loc = str(manifest.get("default_locale") or "").strip()
+    for loc in (def_loc, "zh_CN", "zh", "en", "en_US"):
+        if loc and (locales_root / loc / "messages.json").is_file():
+            candidates.append(locales_root / loc / "messages.json")
+    try:
+        for p in sorted(locales_root.glob("*/messages.json")):
+            if p not in candidates:
+                candidates.append(p)
+    except OSError:
+        pass
+    for mf in candidates[:6]:
+        try:
+            msgs = json.loads(mf.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(msgs, dict):
+                for k, v in msgs.items():
+                    if k.lower() == msg_key and isinstance(v, dict) and v.get("message"):
+                        return str(v["message"]).strip()
+        except Exception:
+            continue
+    return s
+
+
+def _summarize_chromium_leveldb_json_dir(ldb_dir: Path) -> Tuple[int, List[str]]:
+    if not ldb_dir.is_dir():
+        return 0, []
+    try:
+        files = [f for f in ldb_dir.iterdir() if f.is_file() and f.name != "LOCK"]
+        if not files:
+            return 0, []
+        sig = (
+            len(files),
+            max(int(f.stat().st_mtime_ns) for f in files),
+            sum(int(f.stat().st_size) for f in files),
+        )
+    except OSError:
+        return 0, []
+    cache_key = str(ldb_dir)
+    with _CACHE_LOCK:
+        cached = _EXT_STORAGE_SUMMARY_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return int(cached[1]), list(cached[2])
+    try:
+        kv = _read_all_leveldb_live_entries(ldb_dir)
+        keys_decoded = sorted(k.decode("utf-8", errors="replace") for k in kv.keys())
+        res = (len(keys_decoded), keys_decoded[:12])
+        with _CACHE_LOCK:
+            if len(_EXT_STORAGE_SUMMARY_CACHE) >= 512:
+                _EXT_STORAGE_SUMMARY_CACHE.clear()
+            _EXT_STORAGE_SUMMARY_CACHE[cache_key] = (sig, res[0], res[1])
+        return res
+    except Exception:
+        return 0, []
+
+
+def _summarize_chromium_ext_idb(profile_dir: Path, crx_id: str) -> Tuple[List[str], int]:
+    ldb_dir = profile_dir / "IndexedDB" / f"chrome-extension_{crx_id}_0.indexeddb.leveldb"
+    if not ldb_dir.is_dir():
+        return [], 0
+    cache_key = f"idb::{ldb_dir}"
+    try:
+        files = [f for f in ldb_dir.iterdir() if f.is_file() and f.name != "LOCK"]
+        if not files:
+            return [], 0
+        sig = (len(files), max(int(f.stat().st_mtime_ns) for f in files), sum(int(f.stat().st_size) for f in files))
+    except OSError:
+        return [], 0
+    with _CACHE_LOCK:
+        cached = _EXT_STORAGE_SUMMARY_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return list(cached[1]), int(cached[2])
+    try:
+        kv = _dump_idb_leveldb_live_records(ldb_dir)
+        db_id_to_name: Dict[int, str] = {}
+        db_counts: Dict[int, int] = {}
+        for k, v in kv.items():
+            try:
+                dbid, osid, idxid, pos = _decode_idb_key_prefix(k, 0)
+                if dbid == 0 and osid == 0 and idxid == 0 and pos < len(k) and k[pos] == 201:
+                    _, p2 = _read_idb_utf16be_with_len(k, pos + 1)
+                    dbn, _ = _read_idb_utf16be_with_len(k, p2)
+                    did, _ = _read_varint(v, 0, len(v)) if v else (0, 0)
+                    if not did and len(v) <= 8:
+                        did = int.from_bytes(v, "little") if v else 0
+                    if dbn:
+                        db_id_to_name[did or (len(db_id_to_name) + 1)] = dbn
+                elif dbid > 0 and osid >= 1 and idxid == 1:
+                    db_counts[dbid] = db_counts.get(dbid, 0) + 1
+            except Exception:
+                continue
+        total_items = sum(db_counts.values())
+        labels: List[str] = []
+        if db_id_to_name:
+            for did, nm in sorted(db_id_to_name.items()):
+                cnt = db_counts.get(did, 0)
+                labels.append(f"{nm} ({cnt})" if cnt else nm)
+        elif total_items > 0:
+            labels.append(f"IDB ({total_items})")
+        with _CACHE_LOCK:
+            _EXT_STORAGE_SUMMARY_CACHE[cache_key] = (sig, labels, total_items)
+        return labels, total_items
+    except Exception:
+        return [], 0
+
+
+def discover_chromium_profile_extensions(profile_dir: Path, profile_label: str) -> List[Dict[str, Any]]:
+    pref_settings: Dict[str, Any] = {}
+    for pfn in ("Secure Preferences", "Preferences"):
+        fp = profile_dir / pfn
+        if fp.is_file():
+            try:
+                d = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                es = ((d.get("extensions") or {}).get("settings") or {})
+                if isinstance(es, dict):
+                    for k, v in es.items():
+                        if isinstance(v, dict) and k not in pref_settings:
+                            pref_settings[k] = v
+            except Exception:
+                pass
+
+    candidates: Dict[str, Tuple[Path, Dict[str, Any], bool]] = {}
+    ext_root = profile_dir / "Extensions"
+    if ext_root.is_dir():
+        try:
+            for ed in sorted(ext_root.iterdir()):
+                if not ed.is_dir() or ed.name == "Temp" or ed.name.startswith("."):
+                    continue
+                eid = ed.name.lower()
+                if eid in _CHROMIUM_INTERNAL_COMPONENT_IDS:
+                    continue
+                vers = sorted([v for v in ed.iterdir() if v.is_dir() and (v / "manifest.json").is_file()])
+                if not vers:
+                    continue
+                pinfo = pref_settings.get(eid) or {}
+                loc = int(pinfo.get("location") or 1)
+                if loc in (5, 10) and eid not in _CRX_TO_KNOWN_EXT:
+                    continue
+                candidates[eid] = (vers[-1], pinfo, loc == 4)
+        except OSError:
+            pass
+
+    for eid_raw, pinfo in sorted(pref_settings.items()):
+        eid = eid_raw.lower()
+        if eid in candidates or eid in _CHROMIUM_INTERNAL_COMPONENT_IDS:
+            continue
+        loc = int(pinfo.get("location") or 0)
+        raw_p = str(pinfo.get("path") or "").strip()
+        if not raw_p:
+            continue
+        if loc == 4:
+            up_dir = Path(raw_p)
+            if not up_dir.is_absolute():
+                up_dir = profile_dir / "Extensions" / raw_p
+            if (up_dir / "manifest.json").is_file():
+                candidates[eid] = (up_dir, pinfo, True)
+        elif loc in (5, 10) and eid in _CRX_TO_KNOWN_EXT and (profile_dir / "Local Extension Settings" / eid).is_dir():
+            comp_dir = Path(raw_p)
+            if (comp_dir / "manifest.json").is_file():
+                candidates[eid] = (comp_dir, pinfo, False)
+
+    results: List[Dict[str, Any]] = []
+    for eid, (ver_dir, pinfo, is_unpacked) in sorted(candidates.items()):
+        try:
+            mf = json.loads((ver_dir / "manifest.json").read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(mf, dict):
+                continue
+        except Exception:
+            continue
+        if mf.get("theme") and not mf.get("background") and not mf.get("content_scripts") and not mf.get("permissions"):
+            continue
+        name = _resolve_chromium_i18n_string(ver_dir, mf, mf.get("name") or eid)
+        desc = _resolve_chromium_i18n_string(ver_dir, mf, mf.get("description") or "")
+        ver = str(mf.get("version") or ver_dir.name.split("_")[0])
+        hp = str(mf.get("homepage_url") or "")
+        bss = mf.get("browser_specific_settings") or mf.get("applications") or {}
+        manifest_gecko_id = str(((bss.get("gecko") or {}).get("id")) or "").strip() or None
+        state_val = pinfo.get("state")
+        dis_reasons = pinfo.get("disable_reasons")
+        enabled = (state_val != 0) and not bool(dis_reasons)
+
+        les_cnt, les_samples = _summarize_chromium_leveldb_json_dir(profile_dir / "Local Extension Settings" / eid)
+        ses_cnt, ses_samples = _summarize_chromium_leveldb_json_dir(profile_dir / "Sync Extension Settings" / eid)
+        idb_labels, idb_cnt = _summarize_chromium_ext_idb(profile_dir, eid)
+        samples = (les_samples + [f"sync:{k}" for k in ses_samples])[:12]
+
+        results.append({
+            "source_engine": "chromium",
+            "source_id": eid,
+            "name": name,
+            "version": ver,
+            "description": desc,
+            "homepage_url": hp,
+            "manifest_gecko_id": manifest_gecko_id,
+            "enabled": enabled,
+            "is_unpacked": is_unpacked,
+            "ext_dir": ver_dir,
+            "profile_dir": profile_dir,
+            "profile_label": profile_label,
+            "storage_local_count": les_cnt,
+            "storage_sync_count": ses_cnt,
+            "ext_ls_count": 0,
+            "idb_databases": idb_labels,
+            "idb_item_count": idb_cnt,
+            "sample_keys": samples,
+        })
+    return results
+
+
+def _parse_gecko_uuids_from_prefs(profile_dir: Path) -> Dict[str, str]:
+    prefs_p = profile_dir / "prefs.js"
+    if not prefs_p.is_file():
+        return {}
+    try:
+        for line in prefs_p.read_text(encoding="utf-8", errors="replace").splitlines():
+            if 'user_pref("extensions.webextensions.uuids",' in line:
+                s = line.find('", "')
+                e = line.rfind('");')
+                if s != -1 and e != -1 and e > s + 3:
+                    inner = json.loads(line[s + 3 : e + 1])
+                    parsed = json.loads(inner)
+                    if isinstance(parsed, dict):
+                        return {str(k): str(v) for k, v in parsed.items() if k and v}
+    except Exception:
+        pass
+    return {}
+
+
+def _read_gecko_sync_map(profile_dir: Path) -> Dict[str, Dict[str, Any]]:
+    sync_sq = profile_dir / "storage-sync-v2.sqlite"
+    if not sync_sq.is_file():
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    try:
+        with SQLiteSnapshot(sync_sq, prefix="c2f-extsync-") as snap:
+            conn = SQLiteSnapshot.connect_readonly(snap)
+            try:
+                rows = conn.execute("SELECT ext_id, data FROM storage_sync_data WHERE data IS NOT NULL").fetchall()
+            finally:
+                conn.close()
+        for ext_id, raw_json in rows:
+            if not ext_id or not raw_json:
+                continue
+            try:
+                d = json.loads(str(raw_json))
+                if isinstance(d, dict):
+                    out[str(ext_id)] = d
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
+def discover_gecko_profile_extensions(profile_dir: Path, profile_label: str) -> List[Dict[str, Any]]:
+    ext_json_p = profile_dir / "extensions.json"
+    uuids_map = _parse_gecko_uuids_from_prefs(profile_dir)
+    sync_map = _read_gecko_sync_map(profile_dir)
+    addons_raw: List[Dict[str, Any]] = []
+    if ext_json_p.is_file():
+        try:
+            data = json.loads(ext_json_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict) and isinstance(data.get("addons"), list):
+                addons_raw = list(data["addons"])
+        except Exception:
+            addons_raw = []
+
+    known_json_ids = {str(a.get("id") or "").strip().lower() for a in addons_raw if isinstance(a, dict)}
+    ext_xpis_dir = profile_dir / "extensions"
+    if ext_xpis_dir.is_dir():
+        for xp in sorted(ext_xpis_dir.glob("*.xpi"), key=lambda p: p.name):
+            aid_cand = xp.stem
+            if not aid_cand or aid_cand.lower() in known_json_ids:
+                continue
+            mf_name, mf_ver, mf_desc, mf_hp = aid_cand, "1.0", "", ""
+            try:
+                with zipfile.ZipFile(xp, "r") as zf:
+                    if "manifest.json" in zf.namelist():
+                        mf = json.loads(zf.read("manifest.json").decode("utf-8", errors="replace"))
+                        raw_nm = str(mf.get("name") or "").strip()
+                        if raw_nm and not raw_nm.startswith("__MSG_"):
+                            mf_name = raw_nm
+                        elif aid_cand.lower() in _GECKO_TO_KNOWN_EXT:
+                            mf_name = _GECKO_TO_KNOWN_EXT[aid_cand.lower()][0]
+                        mf_ver = str(mf.get("version") or "1.0")
+                        mf_desc = str(mf.get("description") or "")
+                        mf_hp = str(mf.get("homepage_url") or "")
+            except Exception:
+                if aid_cand.lower() in _GECKO_TO_KNOWN_EXT:
+                    mf_name = _GECKO_TO_KNOWN_EXT[aid_cand.lower()][0]
+            addons_raw.append({
+                "id": aid_cand,
+                "location": "app-profile",
+                "type": "extension",
+                "version": mf_ver,
+                "active": True,
+                "userDisabled": False,
+                "appDisabled": False,
+                "path": str(xp),
+                "defaultLocale": {"name": mf_name, "description": mf_desc, "homepageURL": mf_hp},
+            })
+            known_json_ids.add(aid_cand.lower())
+
+    seen_ids: Set[str] = set()
+    results: List[Dict[str, Any]] = []
+    for a in addons_raw:
+        if not isinstance(a, dict):
+            continue
+        loc = str(a.get("location") or "")
+        if loc in ("app-system-defaults", "app-builtin", "app-system-addons", "app-builtin-addons"):
+            continue
+        if str(a.get("type") or "extension") not in ("extension", "webextension"):
+            continue
+        aid = str(a.get("id") or "").strip()
+        if not aid or any(aid.lower().endswith(sfx) for sfx in _GECKO_BUILTIN_SUFFIXES):
+            continue
+        seen_ids.add(aid)
+        def_loc = a.get("defaultLocale") or {}
+        name = str(def_loc.get("name") or aid).strip()
+        desc = str(def_loc.get("description") or "").strip()
+        hp = str(def_loc.get("homepageURL") or "").strip()
+        ver = str(a.get("version") or "0.0")
+        enabled = bool(a.get("active")) and not bool(a.get("userDisabled")) and not bool(a.get("appDisabled"))
+        xpi_p = profile_dir / "extensions" / f"{aid}.xpi"
+        if not xpi_p.is_file() and a.get("path"):
+            cand_p = Path(str(a["path"]))
+            if cand_p.is_file():
+                xpi_p = cand_p
+
+        uid = uuids_map.get(aid)
+        loc_cnt = 0
+        samples: List[str] = []
+        idb_labels: List[str] = []
+        idb_cnt = 0
+        if uid:
+            sl_sq = profile_dir / "storage" / "default" / f"moz-extension+++{uid}^userContextId=4294967295" / "idb" / "3647222921wleabcEoxlt-eengsairo.sqlite"
+            if sl_sq.is_file():
+                try:
+                    with SQLiteSnapshot(sl_sq, prefix="c2f-gext-") as snap:
+                        conn = SQLiteSnapshot.connect_readonly(snap)
+                        try:
+                            loc_cnt = int(conn.execute("SELECT COUNT(*) FROM object_data").fetchone()[0])
+                            krows = conn.execute("SELECT key FROM object_data LIMIT 10").fetchall()
+                            samples.extend(str(decode_gecko_idb_key(bytes(r[0]))) for r in krows)
+                        finally:
+                            conn.close()
+                except Exception:
+                    pass
+            def_idb_dir = profile_dir / "storage" / "default" / f"moz-extension+++{uid}" / "idb"
+            if def_idb_dir.is_dir():
+                for sq in sorted(def_idb_dir.glob("*.sqlite")):
+                    try:
+                        with SQLiteSnapshot(sq, prefix="c2f-gidb-") as snap:
+                            conn = SQLiteSnapshot.connect_readonly(snap)
+                            try:
+                                dbn_row = conn.execute("SELECT name FROM database LIMIT 1").fetchone()
+                                cnt_row = conn.execute("SELECT COUNT(*) FROM object_data").fetchone()
+                                dbn = str(dbn_row[0]) if dbn_row else sq.stem
+                                rc = int(cnt_row[0]) if cnt_row else 0
+                                if rc > 0:
+                                    idb_labels.append(f"{dbn} ({rc})")
+                                    idb_cnt += rc
+                            finally:
+                                conn.close()
+                    except Exception:
+                        continue
+        if loc_cnt == 0:
+            leg_js = profile_dir / "browser-extension-data" / aid / "storage.js"
+            if leg_js.is_file():
+                try:
+                    jd = json.loads(leg_js.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(jd, dict):
+                        loc_cnt = len(jd)
+                        samples.extend(list(jd.keys())[:10])
+                except Exception:
+                    pass
+        s_dict = sync_map.get(aid) or {}
+        sync_cnt = len(s_dict)
+        if s_dict:
+            samples.extend(f"sync:{k}" for k in list(s_dict.keys())[:6])
+
+        results.append({
+            "source_engine": "gecko",
+            "source_id": aid,
+            "gecko_uuid": uid,
+            "name": name,
+            "version": ver,
+            "description": desc,
+            "homepage_url": hp,
+            "enabled": enabled,
+            "is_unpacked": xpi_p.is_dir(),
+            "xpi_path": xpi_p if xpi_p.is_file() else None,
+            "profile_dir": profile_dir,
+            "profile_label": profile_label,
+            "storage_local_count": loc_cnt,
+            "storage_sync_count": sync_cnt,
+            "ext_ls_count": 0,
+            "idb_databases": idb_labels,
+            "idb_item_count": idb_cnt,
+            "sample_keys": samples[:12],
+        })
+    return results
+
+
+def _get_local_peer_extension_index() -> Dict[str, Any]:
+    """Scan local Chromium & Gecko profiles once (cached 45s) for cross-browser name/homepage ID matching & local signed .xpi reuse."""
+    global _LOCAL_PEER_EXT_INDEX_CACHE
+    now_m = time.monotonic()
+    with _CACHE_LOCK:
+        if _LOCAL_PEER_EXT_INDEX_CACHE[1] and (now_m - _LOCAL_PEER_EXT_INDEX_CACHE[0]) < 45.0:
+            return _LOCAL_PEER_EXT_INDEX_CACHE[1]
+
+    gecko_by_id: Dict[str, Dict[str, Any]] = {}
+    gecko_by_name: Dict[str, Dict[str, Any]] = {}
+    gecko_by_hp: Dict[str, Dict[str, Any]] = {}
+    crx_by_id: Dict[str, Dict[str, Any]] = {}
+    crx_by_name: Dict[str, Dict[str, Any]] = {}
+    crx_by_hp: Dict[str, Dict[str, Any]] = {}
+
+    for _, _, g_profs in discover_installed_gecko_browsers():
+        try:
+            for zp in g_profs:
+                ext_j = zp.path / "extensions.json"
+                if not ext_j.is_file():
+                    continue
+                data = json.loads(ext_j.read_text(encoding="utf-8", errors="replace"))
+                for a in (data.get("addons") or []):
+                    if not isinstance(a, dict) or a.get("location") in ("app-system-defaults", "app-builtin", "app-system-addons"):
+                        continue
+                    aid = str(a.get("id") or "").strip()
+                    if not aid or any(aid.lower().endswith(s) for s in _GECKO_BUILTIN_SUFFIXES):
+                        continue
+                    dl = a.get("defaultLocale") or {}
+                    nm = str(dl.get("name") or "").strip()
+                    hp = _normalize_ext_homepage(str(dl.get("homepageURL") or ""))
+                    xpi = zp.path / "extensions" / f"{aid}.xpi"
+                    rec = {"gecko_id": aid, "name": nm, "xpi_path": xpi if xpi.is_file() else None}
+                    if aid.lower() not in gecko_by_id or (rec["xpi_path"] and not gecko_by_id[aid.lower()].get("xpi_path")):
+                        gecko_by_id[aid.lower()] = rec
+                    nn = _normalize_ext_match_name(nm)
+                    if nn and nn not in gecko_by_name:
+                        gecko_by_name[nn] = rec
+                    if hp and hp not in gecko_by_hp:
+                        gecko_by_hp[hp] = rec
+        except Exception:
+            continue
+
+    for _, c_root in discover_installed_chromium_browsers():
+        try:
+            for cp in discover_arc_profiles(c_root, include_storage_counts=False):
+                ext_d = cp.profile_dir / "Extensions"
+                if not ext_d.is_dir():
+                    continue
+                for ed in ext_d.iterdir():
+                    if not ed.is_dir() or ed.name == "Temp" or ed.name.lower() in _CHROMIUM_INTERNAL_COMPONENT_IDS:
+                        continue
+                    vers = sorted([v for v in ed.iterdir() if v.is_dir() and (v / "manifest.json").is_file()])
+                    if not vers:
+                        continue
+                    mf = json.loads((vers[-1] / "manifest.json").read_text(encoding="utf-8", errors="replace"))
+                    nm = _resolve_chromium_i18n_string(vers[-1], mf, mf.get("name") or "")
+                    hp = _normalize_ext_homepage(str(mf.get("homepage_url") or ""))
+                    rec_c = {"crx_id": ed.name.lower(), "name": nm}
+                    crx_by_id[ed.name.lower()] = rec_c
+                    nn = _normalize_ext_match_name(nm)
+                    if nn and nn not in crx_by_name:
+                        crx_by_name[nn] = rec_c
+                    if hp and hp not in crx_by_hp:
+                        crx_by_hp[hp] = rec_c
+        except Exception:
+            continue
+
+    idx = {
+        "gecko_by_id": gecko_by_id,
+        "gecko_by_name": gecko_by_name,
+        "gecko_by_hp": gecko_by_hp,
+        "crx_by_id": crx_by_id,
+        "crx_by_name": crx_by_name,
+        "crx_by_hp": crx_by_hp,
+    }
+    with _CACHE_LOCK:
+        _LOCAL_PEER_EXT_INDEX_CACHE = (time.monotonic(), idx)
+    return idx
+
+
+def _match_extension_to_target(
+    ext_item: Dict[str, Any],
+    target_engine: str,
+    peer_idx: Dict[str, Any],
+) -> Tuple[Optional[str], Optional[str], str, Optional[Path]]:
+    """Return `(target_id, amo_slug, match_source, local_cached_xpi_path)`."""
+    src_eng = str(ext_item.get("source_engine") or "")
+    src_id = str(ext_item.get("source_id") or "")
+    name = str(ext_item.get("name") or "")
+    norm_nm = _normalize_ext_match_name(name)
+    norm_hp = _normalize_ext_homepage(str(ext_item.get("homepage_url") or ""))
+
+    if target_engine == "gecko":
+        if src_eng == "gecko":
+            cached_xpi = ext_item.get("xpi_path") or (peer_idx["gecko_by_id"].get(src_id.lower()) or {}).get("xpi_path")
+            k_ent = _GECKO_TO_KNOWN_EXT.get(src_id.lower())
+            return src_id, (k_ent[3] if k_ent else None), "same_engine", cached_xpi
+        if ext_item.get("target_gecko_id"):
+            gid = str(ext_item["target_gecko_id"])
+            cxpi = (peer_idx["gecko_by_id"].get(gid.lower()) or {}).get("xpi_path")
+            return gid, ext_item.get("amo_slug"), "bundle_meta", cxpi
+        mf_gid = ext_item.get("manifest_gecko_id")
+        if mf_gid:
+            cxpi = (peer_idx["gecko_by_id"].get(str(mf_gid).lower()) or {}).get("xpi_path")
+            k_ent = _GECKO_TO_KNOWN_EXT.get(str(mf_gid).lower())
+            return str(mf_gid), (k_ent[3] if k_ent else None), "manifest", cxpi
+        k_ent = _CRX_TO_KNOWN_EXT.get(src_id.lower()) or (
+            _NORM_NAME_TO_KNOWN_EXT.get(norm_nm) if norm_nm else None
+        )
+        if k_ent:
+            gid = k_ent[2]
+            slug = k_ent[3]
+            if not gid and norm_nm and norm_nm in peer_idx["gecko_by_name"]:
+                gid = peer_idx["gecko_by_name"][norm_nm]["gecko_id"]
+            cxpi = (peer_idx["gecko_by_id"].get(gid.lower()) or {}).get("xpi_path") if gid else None
+            return gid, slug, "registry", cxpi
+        peer_hit = (peer_idx["gecko_by_hp"].get(norm_hp) if norm_hp else None) or (
+            peer_idx["gecko_by_name"].get(norm_nm) if norm_nm else None
+        )
+        if peer_hit:
+            gid = peer_hit["gecko_id"]
+            return gid, None, "local_peer", peer_hit.get("xpi_path")
+        return None, None, "amo_auto", None
+
+    # target_engine == "chromium"
+    if src_eng == "chromium":
+        return src_id.lower(), None, "same_engine", None
+    if ext_item.get("target_crx_id"):
+        return str(ext_item["target_crx_id"]).lower(), None, "bundle_meta", None
+    k_ent = _GECKO_TO_KNOWN_EXT.get(src_id.lower()) or (
+        _NORM_NAME_TO_KNOWN_EXT.get(norm_nm) if norm_nm else None
+    )
+    if k_ent and k_ent[1]:
+        return k_ent[1][0].lower(), k_ent[3], "registry", None
+    peer_c = (peer_idx["crx_by_hp"].get(norm_hp) if norm_hp else None) or (
+        peer_idx["crx_by_name"].get(norm_nm) if norm_nm else None
+    )
+    if peer_c:
+        return str(peer_c["crx_id"]).lower(), None, "local_peer", None
+    return None, None, "unmatched", None
+
+
+def _collect_source_extensions_raw(
+    src_ep: Optional[ResolvedEndpoint],
+    *,
+    source_profile_filters: Sequence[str] = (),
+    bundle_data: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    low_pf = {str(x).strip().lower() for x in source_profile_filters if str(x).strip()}
+    merged: Dict[str, Dict[str, Any]] = {}
+
+    if bundle_data is not None:
+        for b_ext in (bundle_data.get("extensions") or []):
+            if not isinstance(b_ext, dict):
+                continue
+            e_profs = [str(x) for x in (b_ext.get("source_profiles") or ["Default"])]
+            if low_pf and not any(p.lower() in low_pf for p in e_profs):
+                continue
+            sid = str(b_ext.get("source_id") or b_ext.get("ext_key") or "").strip()
+            if not sid:
+                continue
+            s_loc = b_ext.get("storage_local") or {}
+            s_syn = b_ext.get("storage_sync") or {}
+            s_els = b_ext.get("ext_local_storage") or {}
+            s_sty = b_ext.get("stylus_styles") or []
+            samples = (list(s_loc.keys())[:8] + [f"sync:{k}" for k in list(s_syn.keys())[:4]])[:12]
+            idb_lbls = [f"stylish ({len(s_sty)})"] if s_sty else []
+            merged[sid] = {
+                "source_engine": str(b_ext.get("source_engine") or "bundle"),
+                "source_id": sid,
+                "target_crx_id": b_ext.get("crx_id"),
+                "target_gecko_id": b_ext.get("gecko_id"),
+                "amo_slug": b_ext.get("amo_slug"),
+                "name": str(b_ext.get("name") or sid),
+                "version": str(b_ext.get("version") or "1.0"),
+                "description": str(b_ext.get("description") or ""),
+                "homepage_url": str(b_ext.get("homepage_url") or ""),
+                "enabled": bool(b_ext.get("enabled", True)),
+                "is_unpacked": False,
+                "source_profiles": e_profs,
+                "storage_local_count": len(s_loc),
+                "storage_sync_count": len(s_syn),
+                "ext_ls_count": len(s_els),
+                "idb_databases": idb_lbls,
+                "idb_item_count": len(s_sty),
+                "sample_keys": samples,
+                "bundle_payload": b_ext,
+            }
+        return list(merged.values())
+
+    if src_ep is None:
+        return []
+
+    if src_ep.engine == "chromium":
+        c_profs = src_ep.chromium_profiles
+        if low_pf:
+            c_profs = [p for p in c_profs if p.dir_name.lower() in low_pf or p.display_name.lower() in low_pf]
+        for cp in c_profs:
+            for item in discover_chromium_profile_extensions(cp.profile_dir, cp.display_name):
+                sid = item["source_id"]
+                prev = merged.get(sid)
+                if prev is None:
+                    item["source_profiles"] = [cp.display_name]
+                    merged[sid] = item
+                else:
+                    if cp.display_name not in prev["source_profiles"]:
+                        prev["source_profiles"].append(cp.display_name)
+                    if (item["storage_local_count"] + item["storage_sync_count"] + item["idb_item_count"]) > (
+                        prev["storage_local_count"] + prev["storage_sync_count"] + prev["idb_item_count"]
+                    ):
+                        profs_acc = prev["source_profiles"]
+                        item["source_profiles"] = profs_acc
+                        merged[sid] = item
+    else:
+        g_profs = src_ep.gecko_profiles
+        if low_pf:
+            g_profs = [p for p in g_profs if p.name.lower() in low_pf or p.path.name.lower() in low_pf or str(p.path).lower() in low_pf]
+        for gp in g_profs:
+            for item in discover_gecko_profile_extensions(gp.path, gp.name):
+                sid = item["source_id"]
+                prev = merged.get(sid)
+                if prev is None:
+                    item["source_profiles"] = [gp.name]
+                    merged[sid] = item
+                else:
+                    if gp.name not in prev["source_profiles"]:
+                        prev["source_profiles"].append(gp.name)
+                    if (item["storage_local_count"] + item["storage_sync_count"] + item["idb_item_count"]) > (
+                        prev["storage_local_count"] + prev["storage_sync_count"] + prev["idb_item_count"]
+                    ):
+                        profs_acc = prev["source_profiles"]
+                        item["source_profiles"] = profs_acc
+                        merged[sid] = item
+
+    return list(merged.values())
+
+
+def scan_any_extension_catalog(
+    src_ep: Optional[ResolvedEndpoint],
+    *,
+    source_profile_filters: Sequence[str] = (),
+    target_ep: Optional[ResolvedEndpoint] = None,
+    target_profile_selector: Optional[str] = None,
+    bundle_data: Optional[Dict[str, Any]] = None,
+) -> List[ExtensionCatalogEntry]:
+    raw_items = _collect_source_extensions_raw(
+        src_ep,
+        source_profile_filters=source_profile_filters,
+        bundle_data=bundle_data,
+    )
+    peer_idx = _get_local_peer_extension_index()
+    tgt_engine = target_ep.engine if target_ep is not None else ("gecko" if (src_ep and src_ep.engine == "chromium") else "chromium")
+
+    target_installed_map: Dict[str, bool] = {}
+    gecko_allows_unsigned = False
+    if target_ep is not None:
+        if target_ep.engine == "gecko" and target_ep.gecko_profiles:
+            tzp = select_zen_profile(target_ep.gecko_profiles, target_profile_selector)
+            for te in discover_gecko_profile_extensions(tzp.path, tzp.name):
+                target_installed_map[str(te["source_id"]).lower()] = bool(te["enabled"])
+            prefs_p = tzp.path / "prefs.js"
+            if prefs_p.is_file():
+                try:
+                    gecko_allows_unsigned = 'user_pref("xpinstall.signatures.required", false)' in prefs_p.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
+        elif target_ep.engine == "chromium" and target_ep.chromium_profiles:
+            tcp = select_chromium_profile(target_ep.chromium_profiles, target_profile_selector)
+            for te in discover_chromium_profile_extensions(tcp.profile_dir, tcp.display_name):
+                target_installed_map[str(te["source_id"]).lower()] = bool(te["enabled"])
+
+    entries: List[ExtensionCatalogEntry] = []
+    for item in raw_items:
+        tgt_id, amo_slug, match_src, local_xpi = _match_extension_to_target(item, tgt_engine, peer_idx)
+        t_inst = bool(tgt_id and tgt_id.lower() in target_installed_map)
+        t_en = bool(tgt_id and target_installed_map.get(tgt_id.lower(), False))
+        has_cfg = (item["storage_local_count"] + item["storage_sync_count"] + item["idb_item_count"] + item["ext_ls_count"]) > 0
+
+        if tgt_engine == "gecko":
+            if t_inst:
+                inst_mode = "already_installed"
+                inst_label = "目标已安装 · 同步配置" if t_en else "目标已安装(禁用) · 启用并同步配置"
+                can_mig = True
+            elif local_xpi is not None and local_xpi.is_file():
+                inst_mode = "local_xpi"
+                inst_label = "本地签名 .xpi 零联网直装 + 配置"
+                can_mig = True
+            elif tgt_id or amo_slug:
+                inst_mode = "amo_download"
+                inst_label = "AMO 官方签名 .xpi 直装 + 配置"
+                can_mig = True
+            elif item.get("is_unpacked") and gecko_allows_unsigned:
+                inst_mode = "unpacked_repack"
+                inst_label = "未打包拓展打包 .xpi 直装 + 配置"
+                can_mig = True
+            else:
+                inst_mode = "amo_auto"
+                inst_label = "导入时 AMO 自动检索直装 + 配置"
+                can_mig = True
+        else:
+            if t_inst:
+                inst_mode = "already_installed"
+                inst_label = "目标已安装 · 直接同步配置"
+                can_mig = True
+            elif item.get("is_unpacked") and item.get("ext_dir") and tgt_id:
+                inst_mode = "unpacked_copy"
+                inst_label = "复制未打包目录 + 预写入配置"
+                can_mig = True
+            elif tgt_id:
+                inst_mode = "external_json"
+                inst_label = "预写入配置 + External Extensions 挂载"
+                can_mig = True
+            else:
+                inst_mode = "unmatched"
+                inst_label = "未匹配到 Chromium 商店 ID"
+                can_mig = False
+
+        entries.append(
+            ExtensionCatalogEntry(
+                ext_key=str(item["source_id"]),
+                name=str(item["name"]),
+                version=str(item["version"]),
+                source_engine=str(item["source_engine"]),
+                source_id=str(item["source_id"]),
+                source_profiles=list(item.get("source_profiles") or []),
+                enabled=bool(item.get("enabled", True)),
+                is_unpacked=bool(item.get("is_unpacked", False)),
+                homepage_url=str(item.get("homepage_url") or ""),
+                description=str(item.get("description") or ""),
+                target_engine=tgt_engine,
+                target_id=tgt_id,
+                amo_slug=amo_slug,
+                match_source=match_src,
+                install_mode=inst_mode,
+                install_label=inst_label,
+                target_installed=t_inst,
+                target_enabled=t_en,
+                storage_local_count=int(item["storage_local_count"]),
+                storage_sync_count=int(item["storage_sync_count"]),
+                ext_ls_count=int(item["ext_ls_count"]),
+                idb_databases=list(item["idb_databases"]),
+                idb_item_count=int(item["idb_item_count"]),
+                sample_keys=list(item["sample_keys"]),
+                has_config=has_cfg,
+                can_migrate=can_mig,
+            )
+        )
+
+    entries.sort(
+        key=lambda e: (
+            0 if e.can_migrate else 1,
+            0 if e.enabled else 1,
+            0 if e.has_config else 1,
+            -(e.storage_local_count + e.storage_sync_count + e.idb_item_count),
+            e.name.lower(),
+        )
+    )
+    return entries
+
+
+def _is_rebuildable_ext_cache_key(ext_id_or_name: str, key: str, raw_size: int = 0) -> bool:
+    k = str(key or "")
+    low_id = ext_id_or_name.lower()
+    if "ublock" in low_id or low_id in ("cjpalhdlnbpafiamejdnhcphjbkeiagm", "blockjmkbacgjkknlgpkjjiijinjdanf", "ublock0@raymondhill.net"):
+        if k.startswith(("cache/", "selfie/")) or (raw_size > 200_000 and "assets" in k):
+            return True
+    return False
+
+
+def _unwrap_chromium_blink_idb_value(
+    val_bytes: bytes,
+    idx1_key: bytes,
+    all_kv: Dict[bytes, bytes],
+    blob_root: Path,
+    db_id: int,
+) -> Optional[Any]:
+    if not val_bytes:
+        return None
+    _, pos = _read_varint(val_bytes, 0, len(val_bytes))
+    payload = val_bytes[pos:]
+    if len(payload) >= 3 and payload[0] == 0xFF and payload[1] == 0x11 and payload[2] == 0x01:
+        # Externalized Blob wrapper: look up sibling idx_id == 3 record
+        hdr_len = len(_encode_idb_key_prefix_bytes(db_id, 1, 1))
+        idx3_prefix = _encode_idb_key_prefix_bytes(db_id, 1, 3)
+        ext_rec = all_kv.get(idx3_prefix + idx1_key[hdr_len:])
+        if not ext_rec or ext_rec[0] != 0x00:
+            return None
+        blob_num, _ = _read_varint(ext_rec, 1, len(ext_rec))
+        blob_file = blob_root / f"{db_id:x}" / f"{(blob_num & 0xFF00) >> 8:02x}" / f"{blob_num:x}"
+        if not blob_file.is_file():
+            return None
+        payload = blob_file.read_bytes()
+    if len(payload) >= 3 and payload[0] == 0xFF and payload[1] == 0x11 and payload[2] == 0x02:
+        payload = snappy_decompress(payload[3:])
+    dec = decode_blink_v8_serialized_value(payload, raw_Includes_seq_varint=False) if "raw_Includes_seq_varint" in decode_blink_v8_serialized_value.__code__.co_varnames else decode_blink_v8_serialized_value(b"\x01" + payload)
+    return None if dec is _V8_UNDEF else dec
+
+
+def read_chromium_extension_config(
+    profile_dir: Path,
+    crx_id: str,
+    *,
+    strip_rebuildable_caches: bool = False,
+) -> Dict[str, Any]:
+    storage_local: Dict[str, Any] = {}
+    storage_sync: Dict[str, Any] = {}
+    ext_ls: Dict[str, str] = {}
+    stylus_styles: List[Dict[str, Any]] = []
+
+    les_dir = profile_dir / "Local Extension Settings" / crx_id
+    if les_dir.is_dir():
+        for k_b, v_b in _read_all_leveldb_live_entries(les_dir).items():
+            ks = k_b.decode("utf-8", errors="replace")
+            if strip_rebuildable_caches and _is_rebuildable_ext_cache_key(crx_id, ks, len(v_b)):
+                continue
+            try:
+                storage_local[ks] = json.loads(v_b.decode("utf-8"))
+            except Exception:
+                continue
+
+    ses_dir = profile_dir / "Sync Extension Settings" / crx_id
+    if ses_dir.is_dir():
+        for k_b, v_b in _read_all_leveldb_live_entries(ses_dir).items():
+            ks = k_b.decode("utf-8", errors="replace")
+            try:
+                storage_sync[ks] = json.loads(v_b.decode("utf-8"))
+            except Exception:
+                continue
+
+    # Read chrome-extension://<crx_id> keys from Local Storage/leveldb if any
+    ls_dir = profile_dir / "Local Storage" / "leveldb"
+    if ls_dir.is_dir():
+        ext_prefix = f"_chrome-extension://{crx_id}\x00".encode("utf-8")
+        for k_b, v_b in _read_all_leveldb_live_entries(ls_dir).items():
+            if k_b.startswith(ext_prefix):
+                ks = decode_chromium_domstorage_string(k_b[len(ext_prefix) :])
+                vs = decode_chromium_domstorage_string(v_b)
+                if ks is not None and vs is not None:
+                    ext_ls[ks] = vs
+
+    # Extract Stylus `stylish` IndexedDB userstyles if present
+    idb_ldb = profile_dir / "IndexedDB" / f"chrome-extension_{crx_id}_0.indexeddb.leveldb"
+    idb_blob = profile_dir / "IndexedDB" / f"chrome-extension_{crx_id}_0.indexeddb.blob"
+    if idb_ldb.is_dir() and crx_id == "clngdbkpkpeebahjckkjfobafhncgmne":
+        try:
+            kv = _dump_idb_leveldb_live_records(idb_ldb)
+            stylish_db_id: Optional[int] = None
+            for k_b, v_b in kv.items():
+                dbid, osid, idxid, pos = _decode_idb_key_prefix(k_b, 0)
+                if dbid == 0 and osid == 0 and idxid == 0 and pos < len(k_b) and k_b[pos] == 201:
+                    _, p2 = _read_idb_utf16be_with_len(k_b, pos + 1)
+                    dbn, _ = _read_idb_utf16be_with_len(k_b, p2)
+                    if dbn == "stylish":
+                        did, _ = _read_varint(v_b, 0, len(v_b)) if v_b else (0, 0)
+                        stylish_db_id = did or int.from_bytes(v_b, "little")
+            if stylish_db_id:
+                for k_b, v_b in sorted(kv.items()):
+                    dbid, osid, idxid, _ = _decode_idb_key_prefix(k_b, 0)
+                    if dbid == stylish_db_id and osid == 1 and idxid == 1:
+                        st_obj = _unwrap_chromium_blink_idb_value(v_b, k_b, kv, idb_blob, stylish_db_id)
+                        if isinstance(st_obj, dict) and ("sections" in st_obj or "sourceCode" in st_obj or "name" in st_obj):
+                            stylus_styles.append(st_obj)
+        except Exception:
+            pass
+
+    return {
+        "storage_local": storage_local,
+        "storage_sync": storage_sync,
+        "ext_local_storage": ext_ls,
+        "stylus_styles": stylus_styles,
+    }
+
+
+def read_gecko_extension_config(
+    profile_dir: Path,
+    addon_id: str,
+    uuid_str: Optional[str] = None,
+    *,
+    strip_rebuildable_caches: bool = False,
+) -> Dict[str, Any]:
+    uid = uuid_str or _parse_gecko_uuids_from_prefs(profile_dir).get(addon_id)
+    storage_local: Dict[str, Any] = {}
+    storage_sync: Dict[str, Any] = _read_gecko_sync_map(profile_dir).get(addon_id) or {}
+    stylus_styles: List[Dict[str, Any]] = []
+
+    if uid:
+        sl_sq = profile_dir / "storage" / "default" / f"moz-extension+++{uid}^userContextId=4294967295" / "idb" / "3647222921wleabcEoxlt-eengsairo.sqlite"
+        if sl_sq.is_file():
+            fdir = sl_sq.with_suffix(".files")
+            try:
+                with SQLiteSnapshot(sl_sq, prefix="c2f-gread-") as snap:
+                    conn = SQLiteSnapshot.connect_readonly(snap)
+                    try:
+                        rows = conn.execute("SELECT key, file_ids, data FROM object_data").fetchall()
+                    finally:
+                        conn.close()
+                for k_b, fids, d_b in rows:
+                    ks = str(decode_gecko_idb_key(bytes(k_b)))
+                    if fids:
+                        fid = str(fids).lstrip(".").split(",")[0].strip()
+                        fp = fdir / fid
+                        if not fp.is_file():
+                            continue
+                        if strip_rebuildable_caches and _is_rebuildable_ext_cache_key(addon_id, ks, fp.stat().st_size):
+                            continue
+                        raw_sc = decompress_snappy_framed(fp.read_bytes())
+                    else:
+                        if strip_rebuildable_caches and _is_rebuildable_ext_cache_key(addon_id, ks, len(d_b)):
+                            continue
+                        raw_sc = snappy_decompress(bytes(d_b))
+                    storage_local[ks] = decode_spidermonkey_structured_clone(raw_sc)
+            except Exception:
+                pass
+
+        # Read Stylus `stylish` IndexedDB styles if present
+        def_idb = profile_dir / "storage" / "default" / f"moz-extension+++{uid}" / "idb"
+        if def_idb.is_dir() and addon_id.lower() == "{7a7a4a92-a2a0-41d1-9fd7-1e92480d612d}":
+            for sq in sorted(def_idb.glob("*shtsyil.sqlite")):
+                fdir_s = sq.with_suffix(".files")
+                try:
+                    with SQLiteSnapshot(sq, prefix="c2f-gsty-") as snap:
+                        conn = SQLiteSnapshot.connect_readonly(snap)
+                        try:
+                            s_rows = conn.execute("SELECT key, file_ids, data FROM object_data WHERE object_store_id = 1").fetchall()
+                        finally:
+                            conn.close()
+                    for k_b, fids, d_b in s_rows:
+                        raw_sc = (
+                            decompress_snappy_framed((fdir_s / str(fids).lstrip(".").split(",")[0].strip()).read_bytes())
+                            if fids
+                            else snappy_decompress(bytes(d_b))
+                        )
+                        st_obj = decode_spidermonkey_structured_clone(raw_sc)
+                        if isinstance(st_obj, dict):
+                            if "id" not in st_obj:
+                                kid = decode_gecko_idb_key(bytes(k_b))
+                                if isinstance(kid, int):
+                                    st_obj["id"] = kid
+                            stylus_styles.append(st_obj)
+                except Exception:
+                    continue
+
+    if not storage_local:
+        leg_js = profile_dir / "browser-extension-data" / addon_id / "storage.js"
+        if leg_js.is_file():
+            try:
+                jd = json.loads(leg_js.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(jd, dict):
+                    storage_local = jd
+            except Exception:
+                pass
+
+    return {
+        "storage_local": storage_local,
+        "storage_sync": storage_sync,
+        "ext_local_storage": {},
+        "stylus_styles": stylus_styles,
+    }
+
+
+def _rewrite_ext_origin_refs(obj: Any, src_origin: Optional[str], dst_origin: Optional[str]) -> Any:
+    if not src_origin or not dst_origin or src_origin == dst_origin:
+        return obj
+    if isinstance(obj, str):
+        return obj.replace(src_origin, dst_origin) if src_origin in obj else obj
+    if isinstance(obj, list):
+        return [_rewrite_ext_origin_refs(x, src_origin, dst_origin) for x in obj]
+    if isinstance(obj, dict):
+        return {str(k): _rewrite_ext_origin_refs(v, src_origin, dst_origin) for k, v in obj.items()}
+    return obj
+
+
+def _bridge_stylus_styles_into_storage_local(storage_local: Dict[str, Any], stylus_styles: Sequence[Dict[str, Any]]) -> int:
+    if not stylus_styles:
+        return 0
+    existing_style_keys = [k for k in storage_local.keys() if k.startswith("style-")]
+    if existing_style_keys:
+        return 0
+    bridged = 0
+    for idx, st_obj in enumerate(stylus_styles, 1):
+        if not isinstance(st_obj, dict):
+            continue
+        sid = st_obj.get("id")
+        if not isinstance(sid, int) or sid <= 0:
+            sid = idx
+        cp = dict(st_obj)
+        cp["id"] = sid
+        storage_local[f"style-{sid}"] = cp
+        bridged += 1
+    if bridged > 0:
+        storage_local["dbInChromeStorage"] = True
+    return bridged
+
+
+def _lookup_amo_addon(
+    *,
+    slug_or_guid: Optional[str] = None,
+    search_name: Optional[str] = None,
+    homepage_url: str = "",
+) -> Optional[Dict[str, Any]]:
+    cache_k = f"{slug_or_guid or ''}||{search_name or ''}"
+    with _CACHE_LOCK:
+        if cache_k in _AMO_LOOKUP_CACHE:
+            return _AMO_LOOKUP_CACHE[cache_k]
+
+    headers = {"User-Agent": f"browser-sessions/{TOOL_VERSION} (Extension-Migrator)", "Accept": "application/json"}
+    result: Optional[Dict[str, Any]] = None
+
+    if slug_or_guid:
+        enc_k = urllib.parse.quote(slug_or_guid, safe="")
+        url = f"https://addons.mozilla.org/api/v5/addons/addon/{enc_k}/"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            f_obj = ((data.get("current_version") or {}).get("file") or {})
+            if data.get("guid") and f_obj.get("url"):
+                result = {
+                    "guid": str(data["guid"]),
+                    "slug": str(data.get("slug") or ""),
+                    "version": str((data.get("current_version") or {}).get("version") or ""),
+                    "url": str(f_obj["url"]),
+                    "hash": str(f_obj.get("hash") or ""),
+                }
+        except Exception:
+            result = None
+
+    if result is None and search_name:
+        q = urllib.parse.quote(search_name.strip())
+        s_url = f"https://addons.mozilla.org/api/v5/addons/search/?q={q}&app=firefox&type=extension&page_size=6"
+        norm_target_nm = _normalize_ext_match_name(search_name)
+        norm_target_hp = _normalize_ext_homepage(homepage_url)
+        try:
+            req = urllib.request.Request(s_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                s_data = json.loads(resp.read().decode("utf-8"))
+            for cand in (s_data.get("results") or []):
+                if not isinstance(cand, dict):
+                    continue
+                nm_obj = cand.get("name")
+                cand_names = list(nm_obj.values()) if isinstance(nm_obj, dict) else [str(nm_obj or "")]
+                hp_obj = cand.get("homepage")
+                cand_hps = []
+                if isinstance(hp_obj, dict):
+                    for v in hp_obj.values():
+                        if isinstance(v, dict):
+                            cand_hps.extend(str(x) for x in v.values())
+                        elif isinstance(v, str):
+                            cand_hps.append(v)
+                elif isinstance(hp_obj, str):
+                    cand_hps.append(hp_obj)
+                nm_match = bool(norm_target_nm and any(_normalize_ext_match_name(cn) == norm_target_nm for cn in cand_names))
+                hp_match = bool(norm_target_hp and any(_normalize_ext_homepage(ch) == norm_target_hp for ch in cand_hps))
+                f_obj = ((cand.get("current_version") or {}).get("file") or {})
+                if (nm_match or hp_match) and cand.get("guid") and f_obj.get("url"):
+                    result = {
+                        "guid": str(cand["guid"]),
+                        "slug": str(cand.get("slug") or ""),
+                        "version": str((cand.get("current_version") or {}).get("version") or ""),
+                        "url": str(f_obj["url"]),
+                        "hash": str(f_obj.get("hash") or ""),
+                    }
+                    break
+        except Exception:
+            result = None
+
+    with _CACHE_LOCK:
+        _AMO_LOOKUP_CACHE[cache_k] = result
+    return result
+
+
+def _download_verified_amo_xpi(amo_meta: Dict[str, Any], dest_xpi: Path) -> bool:
+    dl_url = str(amo_meta.get("url") or "")
+    exp_hash = str(amo_meta.get("hash") or "").strip().lower()
+    if not dl_url.startswith("https://"):
+        return False
+    req = urllib.request.Request(dl_url, headers={"User-Agent": f"browser-sessions/{TOOL_VERSION}"})
+    with urllib.request.urlopen(req, timeout=25.0) as resp:
+        raw_xpi = resp.read()
+    if len(raw_xpi) < 64 or raw_xpi[:2] != b"PK":
+        return False
+    if exp_hash.startswith("sha256:"):
+        actual = hashlib.sha256(raw_xpi).hexdigest().lower()
+        if actual != exp_hash.split(":", 1)[1]:
+            raise MigrationError(f"AMO 拓展包 SHA-256 校验不匹配 ({dest_xpi.name})", "xpi_hash_mismatch")
+    dest_xpi.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = dest_xpi.parent / f".{dest_xpi.name}.tmp-{os.getpid()}"
+    tmp_p.write_bytes(raw_xpi)
+    if os.name != "nt":
+        tmp_p.chmod(0o644)
+    os.replace(tmp_p, dest_xpi)
+    return True
+
+
+def _package_unpacked_dir_as_xpi(src_dir: Path, gecko_id: str, dest_xpi: Path) -> bool:
+    mf_path = src_dir / "manifest.json"
+    if not mf_path.is_file():
+        return False
+    mf = json.loads(mf_path.read_text(encoding="utf-8", errors="replace"))
+    bss = dict(mf.get("browser_specific_settings") or {})
+    g_sub = dict(bss.get("gecko") or {})
+    g_sub["id"] = gecko_id
+    bss["gecko"] = g_sub
+    mf["browser_specific_settings"] = bss
+    dest_xpi.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = dest_xpi.parent / f".{dest_xpi.name}.tmp-{os.getpid()}"
+    with zipfile.ZipFile(tmp_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps(mf, indent=2, ensure_ascii=False).encode("utf-8"))
+        for rp, dnames, fnames in os.walk(src_dir):
+            dnames[:] = [d for d in dnames if d != "_metadata" and not d.startswith(".")]
+            for fn in sorted(fnames):
+                fp = Path(rp) / fn
+                rel = fp.relative_to(src_dir).as_posix()
+                if rel == "manifest.json" or fn.startswith("."):
+                    continue
+                zf.write(fp, rel)
+    if os.name != "nt":
+        tmp_p.chmod(0o644)
+    os.replace(tmp_p, dest_xpi)
+    return True
+
+
+def _filter_selected_raw_extensions(
+    raw_items: Sequence[Dict[str, Any]],
+    selected_extension_ids: Optional[Sequence[str]],
+) -> List[Dict[str, Any]]:
+    if selected_extension_ids is None:
+        return list(raw_items)
+    wanted = {str(x).strip().lower() for x in selected_extension_ids if str(x).strip()}
+    if not wanted:
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in raw_items:
+        sid = str(item.get("source_id") or "").lower()
+        nm = str(item.get("name") or "").lower()
+        if sid in wanted or nm in wanted or any(w in nm for w in wanted if len(w) >= 4):
+            out.append(item)
+    return out
+
+
+def plan_gecko_extension_backup_targets(
+    src_ep: Optional[ResolvedEndpoint],
+    zen_prof: ZenProfileInfo,
+    *,
+    source_profile_filters: Sequence[str] = (),
+    bundle_data: Optional[Dict[str, Any]] = None,
+    selected_extension_ids: Optional[Sequence[str]] = None,
+) -> Tuple[List[str], List[str]]:
+    raw_items = _filter_selected_raw_extensions(
+        _collect_source_extensions_raw(src_ep, source_profile_filters=source_profile_filters, bundle_data=bundle_data),
+        selected_extension_ids,
+    )
+    peer_idx = _get_local_peer_extension_index()
+    existing_uuids = _parse_gecko_uuids_from_prefs(zen_prof.path)
+    touched_dirs: List[str] = []
+    touched_xpis: List[str] = []
+    for item in raw_items:
+        gid, _, _, _ = _match_extension_to_target(item, "gecko", peer_idx)
+        if gid:
+            touched_xpis.append(f"{gid}.xpi")
+            uid = existing_uuids.get(gid)
+            if uid:
+                touched_dirs.append(f"moz-extension+++{uid}")
+                touched_dirs.append(f"moz-extension+++{uid}^userContextId=4294967295")
+    return touched_dirs, touched_xpis
+
+
+def plan_chromium_extension_backup_targets(
+    src_ep: Optional[ResolvedEndpoint],
+    target_profile: ArcProfileInfo,
+    target_root: Path,
+    *,
+    source_profile_filters: Sequence[str] = (),
+    bundle_data: Optional[Dict[str, Any]] = None,
+    selected_extension_ids: Optional[Sequence[str]] = None,
+) -> Tuple[List[str], List[str], List[Path]]:
+    raw_items = _filter_selected_raw_extensions(
+        _collect_source_extensions_raw(src_ep, source_profile_filters=source_profile_filters, bundle_data=bundle_data),
+        selected_extension_ids,
+    )
+    peer_idx = _get_local_peer_extension_index()
+    ud = target_root / "User Data" if (target_root / "User Data").is_dir() else target_root
+    idb_dirs: List[str] = []
+    ext_ids: List[str] = []
+    desc_paths: List[Path] = []
+    for item in raw_items:
+        cid, _, _, _ = _match_extension_to_target(item, "chromium", peer_idx)
+        if not cid:
+            continue
+        ext_ids.append(cid)
+        idb_dirs.append(f"chrome-extension_{cid}_0.indexeddb.leveldb")
+        idb_dirs.append(f"chrome-extension_{cid}_0.indexeddb.blob")
+        desc_paths.append(ud / "External Extensions" / f"{cid}.json")
+        if ud != target_root:
+            desc_paths.append(target_root / "External Extensions" / f"{cid}.json")
+        if item.get("is_unpacked"):
+            desc_paths.append(ud / "Migrated Unpacked Extensions" / cid)
+    return idb_dirs, ext_ids, desc_paths
+
+
+def _write_gecko_webext_storage_local_sqlite(
+    zen_prof: ZenProfileInfo,
+    uuid_str: str,
+    kv_dict: Dict[str, Any],
+    *,
+    conflict_policy: str,
+    now_us: int,
+    idb_user_ver: int,
+) -> int:
+    if not kv_dict:
+        return 0
+    origin_suffix = "^userContextId=4294967295"
+    full_origin = f"moz-extension://{uuid_str}{origin_suffix}"
+    group_str = f"{uuid_str}{origin_suffix}"
+    mdir = zen_prof.path / "storage" / "default" / f"moz-extension+++{uuid_str}{origin_suffix}"
+    (mdir / "idb").mkdir(parents=True, exist_ok=True)
+    mv2_p = mdir / ".metadata-v2"
+    if mv2_p.is_file():
+        mv2_p.write_bytes(strip_gecko_metadata_v2_usage_trailer(mv2_p.read_bytes()))
+    else:
+        mv2_p.write_bytes(
+            build_gecko_metadata_v2(
+                timestamp_us=now_us,
+                suffix=origin_suffix,
+                group=group_str,
+                full_origin=full_origin,
+            )
+        )
+
+    sq_path = mdir / "idb" / "3647222921wleabcEoxlt-eengsairo.sqlite"
+    is_new = not sq_path.is_file()
+    conn = sqlite3.connect(str(sq_path), timeout=10.0)
+    conn.create_function("update_refcount", 2, lambda a, b: None)
+    written = 0
+    try:
+        if is_new:
+            conn.executescript(
+                f"""
+                PRAGMA page_size = 32768;
+                PRAGMA user_version = {int(idb_user_ver)};
+                CREATE TABLE database( name TEXT PRIMARY KEY, origin TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, last_vacuum_time INTEGER NOT NULL DEFAULT 0, last_analyze_time INTEGER NOT NULL DEFAULT 0, last_vacuum_size INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+                CREATE TABLE object_store( id INTEGER PRIMARY KEY, auto_increment INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, key_path TEXT );
+                CREATE TABLE object_store_index( id INTEGER PRIMARY KEY, object_store_id INTEGER NOT NULL, name TEXT NOT NULL, key_path TEXT NOT NULL, unique_index INTEGER NOT NULL, multientry INTEGER NOT NULL, locale TEXT, auto_locale BOOLEAN, FOREIGN KEY (object_store_id) REFERENCES object_store(id) );
+                CREATE TABLE object_data( object_store_id INTEGER NOT NULL, key BLOB NOT NULL, index_data_values BLOB DEFAULT NULL, file_ids TEXT, data BLOB NOT NULL, PRIMARY KEY (object_store_id, key), FOREIGN KEY (object_store_id) REFERENCES object_store(id) ) WITHOUT ROWID;
+                CREATE TABLE index_data( index_id INTEGER NOT NULL, value BLOB NOT NULL, object_data_key BLOB NOT NULL, object_store_id INTEGER NOT NULL, value_locale BLOB, PRIMARY KEY (index_id, value, object_data_key), FOREIGN KEY (index_id) REFERENCES object_store_index(id) , FOREIGN KEY (object_store_id, object_data_key) REFERENCES object_data(object_store_id, key) ) WITHOUT ROWID;
+                CREATE TABLE unique_index_data( index_id INTEGER NOT NULL, value BLOB NOT NULL, object_store_id INTEGER NOT NULL, object_data_key BLOB NOT NULL, value_locale BLOB, PRIMARY KEY (index_id, value), FOREIGN KEY (index_id) REFERENCES object_store_index(id) , FOREIGN KEY (object_store_id, object_data_key) REFERENCES object_data(object_store_id, key) ) WITHOUT ROWID;
+                CREATE TABLE file (id INTEGER PRIMARY KEY, refcount INTEGER NOT NULL);
+                """
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO database(name, origin, version, last_vacuum_time, last_analyze_time, last_vacuum_size) VALUES (?, ?, 1, 0, 0, 0)",
+                ("webExtensions-storage-local", full_origin),
+            )
+            conn.execute("INSERT OR REPLACE INTO object_store(id, auto_increment, name, key_path) VALUES (1, 0, 'storage-local-data', NULL)")
+
+        existing_keys: Set[bytes] = {bytes(r[0]) for r in conn.execute("SELECT key FROM object_data WHERE object_store_id = 1").fetchall()}
+        if conflict_policy in ("overwrite", "newer") and existing_keys:
+            conn.execute("DELETE FROM object_data WHERE object_store_id = 1")
+            conn.execute("DELETE FROM file")
+            fdir_old = sq_path.with_suffix(".files")
+            if fdir_old.is_dir():
+                shutil.rmtree(fdir_old, ignore_errors=True)
+            existing_keys.clear()
+
+        for k_str, val in sorted(kv_dict.items()):
+            ek = encode_gecko_idb_key(str(k_str))
+            if conflict_policy == "skip" and ek in existing_keys:
+                continue
+            sc_bytes = encode_spidermonkey_structured_clone(val)
+            comp_bytes = snappy_compress(sc_bytes)
+            conn.execute(
+                "INSERT OR REPLACE INTO object_data(object_store_id, key, index_data_values, file_ids, data) VALUES (1, ?, NULL, NULL, ?)",
+                (ek, comp_bytes),
+            )
+            written += 1
+        conn.commit()
+    finally:
+        conn.close()
+    for side in ("-wal", "-shm"):
+        Path(str(sq_path) + side).unlink(missing_ok=True)
+    return written
+
+
+def _upsert_gecko_storage_sync(zen_prof: ZenProfileInfo, sync_entries: Dict[str, Dict[str, Any]], *, conflict_policy: str) -> int:
+    if not sync_entries:
+        return 0
+    sync_sq = zen_prof.path / "storage-sync-v2.sqlite"
+    conn = sqlite3.connect(str(sync_sq), timeout=10.0)
+    written_keys = 0
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS storage_sync_data (
+                ext_id TEXT NOT NULL PRIMARY KEY,
+                data TEXT,
+                sync_change_counter INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS storage_sync_mirror (
+                guid TEXT NOT NULL PRIMARY KEY,
+                ext_id TEXT UNIQUE,
+                data TEXT,
+                CHECK((ext_id IS NULL AND data IS NULL) OR (ext_id IS NOT NULL AND data IS NOT NULL))
+            );
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value NOT NULL
+            ) WITHOUT ROWID;
+            """
+        )
+        for aid, incoming_dict in sorted(sync_entries.items()):
+            if not incoming_dict:
+                continue
+            row = conn.execute("SELECT data, sync_change_counter FROM storage_sync_data WHERE ext_id = ?", (aid,)).fetchone()
+            existing_dict: Dict[str, Any] = {}
+            counter = 1
+            if row and row[0]:
+                counter = int(row[1] or 1) + 1
+                try:
+                    p = json.loads(str(row[0]))
+                    if isinstance(p, dict):
+                        existing_dict = p
+                except Exception:
+                    pass
+            if conflict_policy == "skip" and existing_dict:
+                merged = dict(incoming_dict)
+                merged.update(existing_dict)
+            else:
+                merged = dict(incoming_dict)
+            conn.execute(
+                "INSERT INTO storage_sync_data(ext_id, data, sync_change_counter) VALUES (?, ?, ?) "
+                "ON CONFLICT(ext_id) DO UPDATE SET data = excluded.data, sync_change_counter = excluded.sync_change_counter",
+                (aid, json.dumps(merged, ensure_ascii=False), counter),
+            )
+            written_keys += len(merged)
+        conn.commit()
+    finally:
+        conn.close()
+    return written_keys
+
+
+def apply_extensions_to_gecko(
+    src_ep: Optional[ResolvedEndpoint],
+    zen_prof: ZenProfileInfo,
+    stats: ProfileImportStats,
+    *,
+    source_profile_filters: Sequence[str] = (),
+    bundle_data: Optional[Dict[str, Any]] = None,
+    selected_extension_ids: Optional[Sequence[str]] = None,
+    install_missing: bool = True,
+    conflict_policy: str = "overwrite",
+    now_us: int,
+    dry_run: bool = False,
+) -> List[Dict[str, Any]]:
+    raw_items = _filter_selected_raw_extensions(
+        _collect_source_extensions_raw(src_ep, source_profile_filters=source_profile_filters, bundle_data=bundle_data),
+        selected_extension_ids,
+    )
+    if not raw_items:
+        return []
+
+    peer_idx = _get_local_peer_extension_index()
+    uuids_map = _parse_gecko_uuids_from_prefs(zen_prof.path)
+    idb_ver = _detect_zen_idb_user_version(zen_prof)
+
+    existing_addons_by_id: Dict[str, Dict[str, Any]] = {}
+    ext_json_p = zen_prof.path / "extensions.json"
+    ext_json_obj: Optional[Dict[str, Any]] = None
+    if ext_json_p.is_file():
+        try:
+            ext_json_obj = json.loads(ext_json_p.read_text(encoding="utf-8", errors="replace"))
+            for a in (ext_json_obj.get("addons") or []):
+                if isinstance(a, dict) and a.get("id"):
+                    existing_addons_by_id[str(a["id"]).lower()] = a
+        except Exception:
+            ext_json_obj = None
+
+    prefs_p = zen_prof.path / "prefs.js"
+    prefs_raw = prefs_p.read_text(encoding="utf-8", errors="replace") if prefs_p.is_file() else ""
+    allows_unsigned = 'user_pref("xpinstall.signatures.required", false)' in prefs_raw
+
+    sync_batch: Dict[str, Dict[str, Any]] = {}
+    migrated_Ids: List[str] = []
+    did_touch_xpis_or_state = False
+    did_touch_storage = False
+    results: List[Dict[str, Any]] = []
+
+    for item in raw_items:
+        gid, amo_slug, match_src, local_xpi = _match_extension_to_target(item, "gecko", peer_idx)
+        amo_meta: Optional[Dict[str, Any]] = None
+        if not gid or (install_missing and (gid.lower() not in existing_addons_by_id) and not (local_xpi and local_xpi.is_file())):
+            if not dry_run:
+                amo_meta = _lookup_amo_addon(
+                    slug_or_guid=(amo_slug or gid),
+                    search_name=str(item.get("name") or ""),
+                    homepage_url=str(item.get("homepage_url") or ""),
+                )
+                if amo_meta and not gid:
+                    gid = amo_meta["guid"]
+                    match_src = "amo_search"
+
+        if not gid and item.get("is_unpacked") and allows_unsigned:
+            slug_base = re.sub(r"[^a-z0-9]+", "-", str(item.get("name") or "ext").lower()).strip("-") or "unpacked"
+            gid = f"{slug_base}@migrated.local"
+
+        if not gid:
+            stats.extensions_skipped += 1
+            results.append({"name": item["name"], "status": "skipped", "reason": "未在 Mozilla AMO 找到对应拓展 ID"})
+            continue
+
+        already_rec = existing_addons_by_id.get(gid.lower())
+        xpi_dst = zen_prof.path / "extensions" / f"{gid}.xpi"
+        already_installed = already_rec is not None or xpi_dst.is_file()
+
+        uid = uuids_map.get(gid) or str(uuid.uuid4())
+        uuids_map[gid] = uid
+
+        action_status = "updated" if already_installed else "installed"
+        if not already_installed:
+            if not install_missing:
+                stats.extensions_skipped += 1
+                results.append({"name": item["name"], "target_id": gid, "status": "skipped", "reason": "目标未安装（已关闭自动安装）"})
+                continue
+            if not dry_run:
+                installed_ok = False
+                src_xpi = item.get("xpi_path") or local_xpi
+                if src_xpi and Path(src_xpi).is_file():
+                    xpi_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_xpi, xpi_dst)
+                    if os.name != "nt":
+                        xpi_dst.chmod(0o644)
+                    installed_ok = True
+                elif amo_meta:
+                    try:
+                        installed_ok = _download_verified_amo_xpi(amo_meta, xpi_dst)
+                    except Exception as dl_exc:
+                        stats.warnings.append(f"下载 {item['name']} (.xpi) 失败: {dl_exc}")
+                elif item.get("is_unpacked") and item.get("ext_dir") and allows_unsigned:
+                    installed_ok = _package_unpacked_dir_as_xpi(Path(item["ext_dir"]), gid, xpi_dst)
+
+                if not installed_ok:
+                    stats.extensions_skipped += 1
+                    results.append({"name": item["name"], "target_id": gid, "status": "skipped", "reason": "无法获取官方签名 .xpi 安装包"})
+                    continue
+                did_touch_xpis_or_state = True
+            stats.extensions_installed += 1
+        else:
+            if (
+                not dry_run
+                and conflict_policy != "skip"
+                and already_rec is not None
+                and item.get("enabled", True)
+                and already_rec.get("userDisabled")
+                and not already_rec.get("appDisabled")
+            ):
+                already_rec["userDisabled"] = False
+                already_rec["active"] = True
+                already_rec["seen"] = True
+                did_touch_xpis_or_state = True
+            stats.extensions_updated += 1
+
+        # Migrate extension configuration
+        src_eng = str(item.get("source_engine") or "")
+        keys_written_this = 0
+        idb_written_this = 0
+
+        if src_eng == "gecko" and item.get("profile_dir") and item.get("gecko_uuid") and conflict_policy in ("overwrite", "newer"):
+            src_pdir = Path(item["profile_dir"])
+            src_uid = str(item["gecko_uuid"])
+            for sfx in ("", "^userContextId=4294967295"):
+                s_mdir = src_pdir / "storage" / "default" / f"moz-extension+++{src_uid}{sfx}"
+                if not s_mdir.is_dir():
+                    continue
+                d_mdir = zen_prof.path / "storage" / "default" / f"moz-extension+++{uid}{sfx}"
+                if dry_run:
+                    keys_written_this += int(item.get("storage_local_count") or 0) if sfx else 0
+                    idb_written_this += int(item.get("idb_item_count") or 0) if not sfx else 0
+                    continue
+                if d_mdir.exists():
+                    shutil.rmtree(d_mdir)
+                d_mdir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(s_mdir, d_mdir)
+                full_orig = f"moz-extension://{uid}{sfx}"
+                grp_s = f"{uid}{sfx}"
+                (d_mdir / ".metadata-v2").write_bytes(
+                    build_gecko_metadata_v2(timestamp_us=now_us, suffix=sfx, group=grp_s, full_origin=full_orig)
+                )
+                if src_uid != uid and (d_mdir / "idb").is_dir():
+                    for sq_f in (d_mdir / "idb").glob("*.sqlite"):
+                        c_fix = sqlite3.connect(str(sq_f), timeout=10.0)
+                        try:
+                            c_fix.execute("UPDATE database SET origin = ?", (full_orig,))
+                            c_fix.commit()
+                        finally:
+                            c_fix.close()
+                did_touch_storage = True
+                if sfx:
+                    keys_written_this += max(1, int(item.get("storage_local_count") or 0))
+                else:
+                    idb_written_this += int(item.get("idb_item_count") or 0)
+            s_sync = _read_gecko_sync_map(src_pdir).get(str(item["source_id"])) or {}
+            if s_sync:
+                sync_batch[gid] = _rewrite_ext_origin_refs(s_sync, f"moz-extension://{src_uid}/", f"moz-extension://{uid}/")
+            migrated_Ids.append(gid)
+        else:
+            if "bundle_payload" in item:
+                bp = item["bundle_payload"]
+                cfg = {
+                    "storage_local": dict(bp.get("storage_local") or {}),
+                    "storage_sync": dict(bp.get("storage_sync") or {}),
+                    "stylus_styles": list(bp.get("stylus_styles") or []),
+                }
+                src_origin_pfx = bp.get("origin_prefix")
+            elif src_eng == "chromium" and item.get("profile_dir"):
+                cfg = read_chromium_extension_config(Path(item["profile_dir"]), str(item["source_id"]))
+                src_origin_pfx = f"chrome-extension://{item['source_id']}/"
+            elif src_eng == "gecko" and item.get("profile_dir"):
+                cfg = read_gecko_extension_config(Path(item["profile_dir"]), str(item["source_id"]), item.get("gecko_uuid"))
+                src_origin_pfx = f"moz-extension://{item['gecko_uuid']}/" if item.get("gecko_uuid") else None
+            else:
+                cfg = {"storage_local": {}, "storage_sync": {}, "stylus_styles": []}
+                src_origin_pfx = None
+
+            dst_origin_pfx = f"moz-extension://{uid}/"
+            s_loc = _rewrite_ext_origin_refs(dict(cfg["storage_local"]), src_origin_pfx, dst_origin_pfx)
+            s_syn = _rewrite_ext_origin_refs(dict(cfg["storage_sync"]), src_origin_pfx, dst_origin_pfx)
+            sty_list = _rewrite_ext_origin_refs(list(cfg.get("stylus_styles") or []), src_origin_pfx, dst_origin_pfx)
+            bridged_sty = _bridge_stylus_styles_into_storage_local(s_loc, sty_list)
+
+            if dry_run:
+                keys_written_this += len(s_loc) + len(s_syn)
+                idb_written_this += bridged_sty
+            else:
+                if s_loc:
+                    w_cnt = _write_gecko_webext_storage_local_sqlite(
+                        zen_prof, uid, s_loc, conflict_policy=conflict_policy, now_us=now_us, idb_user_ver=idb_ver
+                    )
+                    keys_written_this += w_cnt
+                    idb_written_this += bridged_sty
+                    did_touch_storage = True
+                if s_syn:
+                    sync_batch[gid] = s_syn
+                migrated_Ids.append(gid)
+
+        stats.ext_storage_keys_written += keys_written_this
+        stats.ext_idb_items_written += idb_written_this
+        results.append({
+            "name": item["name"],
+            "target_id": gid,
+            "status": action_status,
+            "keys_written": keys_written_this,
+            "idb_written": idb_written_this,
+        })
+
+    if not dry_run:
+        if sync_batch:
+            sync_w = _upsert_gecko_storage_sync(zen_prof, sync_batch, conflict_policy=conflict_policy)
+            stats.ext_storage_keys_written += sync_w
+        if ext_json_obj is not None and did_touch_xpis_or_state:
+            tmp_ej = zen_prof.path / f".extensions.json.tmp-{os.getpid()}"
+            tmp_ej.write_text(json.dumps(ext_json_obj, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_ej, ext_json_p)
+
+        # Update prefs.js atomically
+        existing_lines = prefs_raw.splitlines()
+        mig_pref_keys = {f'extensions.webextensions.ExtensionStorageIDB.migrated.{gid}' for gid in migrated_Ids}
+        kept_lines: List[str] = []
+        for ln in existing_lines:
+            if 'user_pref("extensions.webextensions.uuids",' in ln:
+                continue
+            if did_touch_xpis_or_state and any(
+                k in ln for k in ('"extensions.autoDisableScopes"', '"extensions.enabledScopes"', '"extensions.lastAppBuildId"', '"extensions.lastAppVersion"')
+            ):
+                continue
+            if any(f'"{mk}"' in ln for mk in mig_pref_keys):
+                continue
+            kept_lines.append(ln)
+        if did_touch_xpis_or_state:
+            kept_lines.append('user_pref("extensions.autoDisableScopes", 0);')
+            kept_lines.append('user_pref("extensions.enabledScopes", 15);')
+        kept_lines.append(f'user_pref("extensions.webextensions.uuids", {json.dumps(json.dumps(uuids_map, ensure_ascii=False))});')
+        for gid in sorted(set(migrated_Ids)):
+            kept_lines.append(f'user_pref("extensions.webextensions.ExtensionStorageIDB.migrated.{gid}", true);')
+        tmp_pf = zen_prof.path / f".prefs.js.tmp-{os.getpid()}"
+        tmp_pf.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+        if os.name != "nt":
+            tmp_pf.chmod(0o600)
+        os.replace(tmp_pf, prefs_p)
+
+        if did_touch_xpis_or_state:
+            (zen_prof.path / "addonStartup.json.lz4").unlink(missing_ok=True)
+        if did_touch_storage:
+            _invalidate_zen_storage_sqlite_cache(zen_prof)
+
+    return results
+
+
+def _write_chromium_json_leveldb_dir(target_dir: Path, kv_dict: Dict[str, Any], *, conflict_policy: str) -> int:
+    if not kv_dict:
+        return 0
+    existing_raw = _read_all_leveldb_live_entries(target_dir) if target_dir.is_dir() else {}
+    merged: Dict[bytes, bytes] = {}
+    if conflict_policy == "skip" and existing_raw:
+        merged.update(existing_raw)
+        written = 0
+        for k_s, v_obj in sorted(kv_dict.items()):
+            kb = str(k_s).encode("utf-8")
+            if kb in merged:
+                continue
+            merged[kb] = json.dumps(v_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            written += 1
+        if written == 0:
+            return 0
+    else:
+        for k_s, v_obj in sorted(kv_dict.items()):
+            merged[str(k_s).encode("utf-8")] = json.dumps(v_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        written = len(merged)
+
+    sorted_puts: List[Tuple[bytes, Optional[bytes]]] = [(k, v) for k, v in sorted(merged.items())]
+    log_bytes, last_seq = build_leveldb_write_batches(sorted_puts, start_seq=1)
+    man_bytes = build_leveldb_manifest_bytes("leveldb.BytewiseComparator", log_num=3, next_file_num=4, last_seq=last_seq)
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_d = target_dir.parent / f".{target_dir.name}-tmp-{os.getpid()}"
+    if tmp_d.exists():
+        shutil.rmtree(tmp_d)
+    tmp_d.mkdir(parents=True, exist_ok=True)
+    (tmp_d / "MANIFEST-000001").write_bytes(man_bytes)
+    (tmp_d / "000003.log").write_bytes(log_bytes)
+    (tmp_d / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+    (tmp_d / "LOCK").write_bytes(b"")
+    if os.name != "nt":
+        for fn in ("MANIFEST-000001", "000003.log", "CURRENT", "LOCK"):
+            (tmp_d / fn).chmod(0o600)
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    os.replace(tmp_d, target_dir)
+    return written
+
+
+def _copy_leveldb_or_blob_tree_without_lock(src_dir: Path, dst_dir: Path) -> None:
+    if not src_dir.is_dir():
+        return
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_d = dst_dir.parent / f".{dst_dir.name}-cp-{os.getpid()}"
+    if tmp_d.exists():
+        shutil.rmtree(tmp_d)
+    shutil.copytree(src_dir, tmp_d, ignore=shutil.ignore_patterns("LOCK"))
+    if dst_dir.exists():
+        shutil.rmtree(dst_dir)
+    os.replace(tmp_d, dst_dir)
+
+
+def _build_pending_chromium_extensions_guide_html(
+    target_browser_name: str,
+    pending_items: Sequence[Dict[str, str]],
+) -> str:
+    rows_html = []
+    for it in pending_items:
+        cid = html_escape_attr(it["crx_id"])
+        nm = html_escape_attr(it["name"])
+        ver = html_escape_attr(it.get("version") or "")
+        cfg = html_escape_attr(it.get("config_summary") or "已预写入本地配置")
+        cws_url = f"https://chromewebstore.google.com/detail/{cid}"
+        rows_html.append(
+            f'<div class="item"><div><strong>{nm}</strong> <span class="ver">v{ver}</span>'
+            f'<div class="sub">{cfg} · ID: <code>{cid}</code></div></div>'
+            f'<a class="btn" href="{cws_url}" target="_blank" rel="noopener">一键打开商店安装</a></div>'
+        )
+    joined = "\n".join(rows_html)
+    return f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>待确认拓展安装引导 — {html_escape_attr(target_browser_name)}</title>
+<style>
+body{{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#141413;color:#ECEAE4;max-width:780px;margin:36px auto;padding:0 20px;line-height:1.5}}
+h1{{font-size:18px;margin:0 0 6px}}p{{font-size:13px;color:#9C988E;margin:0 0 18px}}
+.card{{background:#1D1D1B;border:1px solid #2E2E2B;border-radius:8px;overflow:hidden}}
+.item{{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 16px;border-bottom:1px solid #262624}}
+.item:last-child{{border-bottom:none}}.ver,.sub{{font-size:12px;color:#9C988E}}code{{font-family:ui-monospace,monospace}}
+.btn{{background:#EDEDEA;color:#141413;text-decoration:none;font-size:12px;font-weight:600;padding:6px 12px;border-radius:5px;white-space:nowrap}}
+</style></head><body>
+<h1>{html_escape_attr(target_browser_name)} — 拓展本体一键启用 / 商店安装引导</h1>
+<p>以下拓展的全部本地配置、脚本与规则已预先写入到位。若浏览器已在右上角弹出「已添加新扩展程序」可直接点击启用；若目标浏览器（如 Helium）禁用了后台静默拉取，点击右侧按钮安装后配置将自动生效：</p>
+<div class="card">{joined}</div></body></html>"""
+
+
+def html_escape_attr(s: str) -> str:
+    return (
+        str(s or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def apply_extensions_to_chromium(
+    src_ep: Optional[ResolvedEndpoint],
+    target_profile: ArcProfileInfo,
+    target_root: Path,
+    target_spec: ChromiumBrowserSpec,
+    stats: ProfileImportStats,
+    *,
+    source_profile_filters: Sequence[str] = (),
+    bundle_data: Optional[Dict[str, Any]] = None,
+    selected_extension_ids: Optional[Sequence[str]] = None,
+    install_missing: bool = True,
+    conflict_policy: str = "overwrite",
+    now_us: int,
+    dry_run: bool = False,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    raw_items = _filter_selected_raw_extensions(
+        _collect_source_extensions_raw(src_ep, source_profile_filters=source_profile_filters, bundle_data=bundle_data),
+        selected_extension_ids,
+    )
+    if not raw_items:
+        return [], None
+
+    peer_idx = _get_local_peer_extension_index()
+    existing_target_ids = {
+        str(te["source_id"]).lower()
+        for te in discover_chromium_profile_extensions(target_profile.profile_dir, target_profile.display_name)
+    }
+    ud = target_root / "User Data" if (target_root / "User Data").is_dir() else target_root
+    update_url = (
+        "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
+        if target_spec.browser_id == "edge"
+        else "https://clients2.google.com/service/update2/crx"
+    )
+
+    ext_ls_batches: List[Tuple[str, Dict[str, str], int]] = []
+    pending_store_items: List[Dict[str, str]] = []
+    results: List[Dict[str, Any]] = []
+
+    for item in raw_items:
+        cid, _, _, _ = _match_extension_to_target(item, "chromium", peer_idx)
+        if not cid or len(cid) != 32:
+            stats.extensions_skipped += 1
+            results.append({"name": item["name"], "status": "skipped", "reason": "未匹配到对应的 32 位 Chromium 拓展 ID"})
+            continue
+
+        already_installed = cid in existing_target_ids
+        if not already_installed and not install_missing:
+            stats.extensions_skipped += 1
+            results.append({"name": item["name"], "target_id": cid, "status": "skipped", "reason": "目标未安装（已关闭自动挂载）"})
+            continue
+
+        src_eng = str(item.get("source_engine") or "")
+        keys_w = 0
+        idb_w = 0
+
+        if src_eng == "chromium" and item.get("profile_dir") and conflict_policy in ("overwrite", "newer"):
+            src_pdir = Path(item["profile_dir"])
+            if dry_run:
+                keys_w += int(item.get("storage_local_count") or 0) + int(item.get("storage_sync_count") or 0)
+                idb_w += int(item.get("idb_item_count") or 0)
+            else:
+                s_les = src_pdir / "Local Extension Settings" / cid
+                if s_les.is_dir():
+                    _copy_leveldb_or_blob_tree_without_lock(s_les, target_profile.profile_dir / "Local Extension Settings" / cid)
+                    keys_w += int(item.get("storage_local_count") or 0)
+                s_ses = src_pdir / "Sync Extension Settings" / cid
+                if s_ses.is_dir():
+                    _copy_leveldb_or_blob_tree_without_lock(s_ses, target_profile.profile_dir / "Sync Extension Settings" / cid)
+                    keys_w += int(item.get("storage_sync_count") or 0)
+                for idb_sfx in (".indexeddb.leveldb", ".indexeddb.blob"):
+                    s_idb = src_pdir / "IndexedDB" / f"chrome-extension_{cid}_0{idb_sfx}"
+                    if s_idb.is_dir():
+                        _copy_leveldb_or_blob_tree_without_lock(s_idb, target_profile.profile_dir / "IndexedDB" / f"chrome-extension_{cid}_0{idb_sfx}")
+                idb_w += int(item.get("idb_item_count") or 0)
+        else:
+            if "bundle_payload" in item:
+                bp = item["bundle_payload"]
+                cfg = {
+                    "storage_local": dict(bp.get("storage_local") or {}),
+                    "storage_sync": dict(bp.get("storage_sync") or {}),
+                    "ext_local_storage": dict(bp.get("ext_local_storage") or {}),
+                    "stylus_styles": list(bp.get("stylus_styles") or []),
+                }
+                src_pfx = bp.get("origin_prefix")
+            elif src_eng == "gecko" and item.get("profile_dir"):
+                cfg = read_gecko_extension_config(Path(item["profile_dir"]), str(item["source_id"]), item.get("gecko_uuid"))
+                src_pfx = f"moz-extension://{item['gecko_uuid']}/" if item.get("gecko_uuid") else None
+            elif src_eng == "chromium" and item.get("profile_dir"):
+                cfg = read_chromium_extension_config(Path(item["profile_dir"]), str(item["source_id"]))
+                src_pfx = f"chrome-extension://{item['source_id']}/"
+            else:
+                cfg = {"storage_local": {}, "storage_sync": {}, "ext_local_storage": {}, "stylus_styles": []}
+                src_pfx = None
+
+            dst_pfx = f"chrome-extension://{cid}/"
+            s_loc = _rewrite_ext_origin_refs(dict(cfg["storage_local"]), src_pfx, dst_pfx)
+            s_syn = _rewrite_ext_origin_refs(dict(cfg["storage_sync"]), src_pfx, dst_pfx)
+            sty_l = _rewrite_ext_origin_refs(list(cfg.get("stylus_styles") or []), src_pfx, dst_pfx)
+            bridged = _bridge_stylus_styles_into_storage_local(s_loc, sty_l)
+
+            if dry_run:
+                keys_w += len(s_loc) + len(s_syn)
+                idb_w += bridged
+            else:
+                if s_loc:
+                    keys_w += _write_chromium_json_leveldb_dir(
+                        target_profile.profile_dir / "Local Extension Settings" / cid,
+                        s_loc,
+                        conflict_policy=conflict_policy,
+                    )
+                    idb_w += bridged
+                if s_syn:
+                    keys_w += _write_chromium_json_leveldb_dir(
+                        target_profile.profile_dir / "Sync Extension Settings" / cid,
+                        s_syn,
+                        conflict_policy=conflict_policy,
+                    )
+                if cfg.get("ext_local_storage"):
+                    ext_ls_batches.append((f"chrome-extension://{cid}", dict(cfg["ext_local_storage"]), now_us))
+
+        if already_installed:
+            stats.extensions_updated += 1
+            status_str = "updated"
+        else:
+            if not dry_run:
+                if item.get("is_unpacked") and item.get("ext_dir") and Path(item["ext_dir"]).is_dir():
+                    up_dst = ud / "Migrated Unpacked Extensions" / cid
+                    if up_dst.exists():
+                        shutil.rmtree(up_dst)
+                    up_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(Path(item["ext_dir"]), up_dst)
+                else:
+                    desc_json = json.dumps({"external_update_url": update_url}, indent=2)
+                    for ext_root_d in ({ud / "External Extensions", target_root / "External Extensions"}):
+                        ext_root_d.mkdir(parents=True, exist_ok=True)
+                        jf = ext_root_d / f"{cid}.json"
+                        jf.write_text(desc_json, encoding="utf-8")
+                        if os.name != "nt":
+                            jf.chmod(0o644)
+                    pending_store_items.append({
+                        "crx_id": cid,
+                        "name": str(item["name"]),
+                        "version": str(item["version"]),
+                        "config_summary": f"已预写入 {keys_w} 项配置键" + (f" / {idb_w} 项样式" if idb_w else ""),
+                    })
+            stats.extensions_installed += 1
+            status_str = "installed"
+
+        stats.ext_storage_keys_written += keys_w
+        stats.ext_idb_items_written += idb_w
+        results.append({
+            "name": item["name"],
+            "target_id": cid,
+            "status": status_str,
+            "keys_written": keys_w,
+            "idb_written": idb_w,
+        })
+
+    if not dry_run and ext_ls_batches:
+        dummy_st = ProfileImportStats(target_profile.dir_name, target_profile.display_name, 0, target_profile.display_name)
+        apply_local_storage_to_chromium(target_profile, [(ext_ls_batches, dummy_st)], conflict_policy=conflict_policy, now_us=now_us, dry_run=False)
+
+    guide_path_str: Optional[str] = None
+    if not dry_run and pending_store_items:
+        guide_dir = ud / "Migrated Extensions"
+        guide_dir.mkdir(parents=True, exist_ok=True)
+        gp = guide_dir / "install_pending_extensions.html"
+        gp.write_text(_build_pending_chromium_extensions_guide_html(target_spec.display_name, pending_store_items), encoding="utf-8")
+        guide_path_str = str(gp)
+
+    return results, guide_path_str
+
+
+def export_extensions_for_bundle(
+    src_ep: ResolvedEndpoint,
+    *,
+    source_profile_filters: Sequence[str] = (),
+    selected_extension_ids: Optional[Sequence[str]] = None,
+    strip_rebuildable_caches: bool = True,
+) -> List[Dict[str, Any]]:
+    raw_items = _filter_selected_raw_extensions(
+        _collect_source_extensions_raw(src_ep, source_profile_filters=source_profile_filters),
+        selected_extension_ids,
+    )
+    peer_idx = _get_local_peer_extension_index()
+    exported: List[Dict[str, Any]] = []
+    for item in raw_items:
+        src_eng = str(item["source_engine"])
+        sid = str(item["source_id"])
+        pdir = Path(item["profile_dir"])
+        if src_eng == "chromium":
+            cfg = read_chromium_extension_config(pdir, sid, strip_rebuildable_caches=strip_rebuildable_caches)
+            gid, slug, _, _ = _match_extension_to_target(item, "gecko", peer_idx)
+            cid = sid
+            orig_pfx = f"chrome-extension://{sid}/"
+        else:
+            cfg = read_gecko_extension_config(pdir, sid, item.get("gecko_uuid"), strip_rebuildable_caches=strip_rebuildable_caches)
+            cid, slug, _, _ = _match_extension_to_target(item, "chromium", peer_idx)
+            gid = sid
+            orig_pfx = f"moz-extension://{item['gecko_uuid']}/" if item.get("gecko_uuid") else None
+
+        exported.append({
+            "ext_key": sid,
+            "source_engine": src_eng,
+            "source_id": sid,
+            "crx_id": cid,
+            "gecko_id": gid,
+            "amo_slug": slug,
+            "origin_prefix": orig_pfx,
+            "name": item["name"],
+            "version": item["version"],
+            "description": item["description"],
+            "homepage_url": item["homepage_url"],
+            "enabled": item["enabled"],
+            "source_profiles": item.get("source_profiles") or [],
+            "storage_local": cfg["storage_local"],
+            "storage_sync": cfg["storage_sync"],
+            "ext_local_storage": cfg["ext_local_storage"],
+            "stylus_styles": cfg["stylus_styles"],
+        })
+    return exported
+
+
+def print_extensions_table(
+    entries: Sequence[ExtensionCatalogEntry],
+    *,
+    source_name: str = "来源",
+    target_name: str = "目标",
+) -> None:
+    cfg_cnt = sum(1 for e in entries if e.has_config)
+    miss_cnt = sum(1 for e in entries if not e.target_installed)
+    print("=" * 102)
+    print(f"  {source_name} 拓展与配置目录 (共 {len(entries)} 个拓展 | 含本地配置: {cfg_cnt} 个 | {target_name} 未安装: {miss_cnt} 个)")
+    print("=" * 102)
+    print(f"  {'拓展名称':<28} {'版本':<10} {'本地配置':<16} {'目标状态':<16} {'迁移方案'}")
+    print("-" * 102)
+    for e in entries:
+        nm = e.name[:26] + ".." if len(e.name) > 28 else e.name
+        ver = e.version[:9]
+        cfg_parts = []
+        if e.storage_local_count:
+            cfg_parts.append(f"{e.storage_local_count}L")
+        if e.storage_sync_count:
+            cfg_parts.append(f"{e.storage_sync_count}S")
+        if e.idb_item_count:
+            cfg_parts.append(f"{e.idb_item_count}IDB")
+        cfg_s = "+".join(cfg_parts) if cfg_parts else "-"
+        tgt_s = "已安装(启用)" if (e.target_installed and e.target_enabled) else ("已安装(禁用)" if e.target_installed else "未安装")
+        print(f"  {nm:<28} {ver:<10} {cfg_s:<16} {tgt_s:<16} {e.install_label}")
+    print("=" * 102 + "\n")
+
+
 def export_sessions_to_bundle_dict(
     *,
     source_selector: Any = None,
@@ -8636,6 +11142,8 @@ def export_sessions_to_bundle_dict(
     include_cookies: bool = True,
     include_session: bool = True,
     include_local_storage: bool = True,
+    include_extensions: bool = False,
+    selected_extension_ids: Optional[Sequence[str]] = None,
     strip_waf_cookies: bool = True,
     auto_link_sso: bool = True,
     explicit_passphrase: Optional[str] = None,
@@ -8648,8 +11156,12 @@ def export_sessions_to_bundle_dict(
     if selected_base_domains is not None:
         allowed_bds = {strip_brackets_and_dots(d) for d in selected_base_domains if strip_brackets_and_dots(d)}
         if not allowed_bds:
-            raise MigrationError("未选择任何要导出的站点。", "empty_site_selection")
-        if auto_link_sso:
+            if include_extensions and (selected_extension_ids is None or len(selected_extension_ids) > 0):
+                include_cookies = False
+                include_local_storage = False
+            else:
+                raise MigrationError("未选择任何要导出的站点或拓展。", "empty_site_selection")
+        elif auto_link_sso:
             extra: Set[str] = set()
             for bd in list(allowed_bds):
                 extra.update(get_sso_companion_domains(bd)[0])
@@ -8763,7 +11275,16 @@ def export_sessions_to_bundle_dict(
                     "firebase_idb": fb_out,
                 })
 
-    return {
+    exported_exts = (
+        export_extensions_for_bundle(
+            src_ep,
+            source_profile_filters=source_profile_filters,
+            selected_extension_ids=selected_extension_ids,
+        )
+        if include_extensions
+        else []
+    )
+    out_bundle: Dict[str, Any] = {
         "format": "browser-sessions-bundle",
         "version": 1,
         "tool_version": TOOL_VERSION,
@@ -8771,6 +11292,9 @@ def export_sessions_to_bundle_dict(
         "source": {"engine": src_ep.engine, "browser_id": src_ep.browser_id, "browser_name": src_ep.display_name},
         "profiles": bundle_profiles,
     }
+    if exported_exts:
+        out_bundle["extensions"] = exported_exts
+    return out_bundle
 
 
 def write_session_bundle_file(output_path: Path, bundle_dict: Dict[str, Any], passphrase: Optional[str] = None) -> Path:
@@ -8904,6 +11428,9 @@ def run_universal_session_migration(
     include_cookies: bool = True,
     include_session: bool = False,
     include_local_storage: bool = True,
+    include_extensions: bool = False,
+    selected_extension_ids: Optional[Sequence[str]] = None,
+    install_missing_extensions: bool = True,
     strip_waf_cookies: bool = True,
     auto_link_sso: bool = True,
     session_ttl_hours: float = 24.0,
@@ -8968,6 +11495,9 @@ def run_universal_session_migration(
             include_cookies=include_cookies,
             include_session=include_session,
             include_local_storage=include_local_storage,
+            include_extensions=include_extensions,
+            selected_extension_ids=selected_extension_ids,
+            install_missing_extensions=install_missing_extensions,
             strip_waf_cookies=strip_waf_cookies,
             auto_link_sso=auto_link_sso,
             session_ttl_hours=session_ttl_hours,
@@ -8981,8 +11511,8 @@ def run_universal_session_migration(
             explicit_passphrase=explicit_passphrase,
         )
 
-    if not include_cookies and not include_local_storage:
-        raise MigrationError("不能同时关闭 Cookie 与 Local Storage 迁移。", "bad_args")
+    if not include_cookies and not include_local_storage and not include_extensions:
+        raise MigrationError("不能同时关闭 Cookie、Local Storage 与拓展迁移。", "bad_args")
 
     if auto_link_sso and domain_filters:
         domain_filters = expand_domain_filters_with_sso(domain_filters)
@@ -8991,8 +11521,12 @@ def run_universal_session_migration(
     if selected_base_domains is not None:
         allowed_bds = {strip_brackets_and_dots(d) for d in selected_base_domains if strip_brackets_and_dots(d)}
         if not allowed_bds:
-            raise MigrationError("未勾选任何要导入的站点（请至少勾选 1 个站点）。", "empty_site_selection")
-        if auto_link_sso:
+            if include_extensions and (selected_extension_ids is None or len(selected_extension_ids) > 0):
+                include_cookies = False
+                include_local_storage = False
+            else:
+                raise MigrationError("未勾选任何要导入的站点或拓展（请至少勾选 1 项）。", "empty_site_selection")
+        elif auto_link_sso:
             extra_s: Set[str] = set()
             for bd in list(allowed_bds):
                 extra_s.update(get_sso_companion_domains(bd)[0])
@@ -9147,6 +11681,9 @@ def run_universal_session_migration(
                             fb_t[ou] = max(fb_t.get(ou, 0), fts_cid.get(cid, {}).get(ou, 0))
             src_units.append((gp.name, gp.name, gp.path, cks, st, ls_m, ls_t, fb_m, fb_t))
 
+    if not src_units and bundle_data is not None:
+        src_units.append(("bundle", "会话包", None, [], ProfileImportStats("bundle", "会话包", 0, "Default"), {}, {}, {}, {}))
+
     if tgt_ep.engine == "chromium":
         tgt_cp = select_chromium_profile(tgt_ep.chromium_profiles, target_profile_selector)
         for _, _, src_pdir, _, _, _, _, _, _ in src_units:
@@ -9191,11 +11728,32 @@ def run_universal_session_migration(
                 fb_list.append((ou, recs, int(fb_t.get(ou, 0)), src_chr_dir))
             c_fb_batches.append((fb_list, st))
 
+        ext_plan_idbs: List[str] = []
+        ext_plan_ids: List[str] = []
+        ext_plan_descs: List[Path] = []
+        if include_extensions:
+            ext_plan_idbs, ext_plan_ids, ext_plan_descs = plan_chromium_extension_backup_targets(
+                src_ep,
+                tgt_cp,
+                tgt_ep.root_path,
+                source_profile_filters=source_profile_filters,
+                bundle_data=bundle_data,
+                selected_extension_ids=selected_extension_ids,
+            )
+            touched_idb_names.extend(ext_plan_idbs)
+
         bk_dir: Optional[Path] = None
         db_ver, verified_tot = 24, None
+        c_ext_results: List[Dict[str, Any]] = []
+        c_ext_guide: Optional[str] = None
         try:
             if not dry_run:
-                bk_dir = create_chromium_backup(tgt_cp, touched_idb_dir_names=touched_idb_names)
+                bk_dir = create_chromium_backup(
+                    tgt_cp,
+                    touched_idb_dir_names=touched_idb_names,
+                    touched_ext_ids=ext_plan_ids,
+                    external_descriptor_paths=ext_plan_descs,
+                )
 
             tgt_ud = tgt_ep.root_path / "User Data" if (tgt_ep.root_path / "User Data").is_dir() else tgt_ep.root_path
             tkc = tgt_spec.keychain_services[0] if tgt_spec.keychain_services else ("Chrome Safe Storage", "Chrome")
@@ -9205,7 +11763,7 @@ def run_universal_session_migration(
                 with EphemeralArcKeyVault(tgt_ud, keychain_service=tkc[0], keychain_account=tkc[1], explicit_passphrase=eff_tgt_pw, keychain_candidates=tgt_spec.keychain_services) as tgt_vault:
                     db_ver, verified_tot = apply_cookies_to_chromium(tgt_cp, c_batches, tgt_vault, conflict_policy=conflict_policy, dry_run=dry_run)
 
-            if strip_waf_cookies and c_batches:
+            if strip_waf_cookies and include_cookies and c_batches:
                 bds_f = waf_bds if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
                 pwaf = purge_chromium_waf_cookies(tgt_cp, target_domains=bds_f, dry_run=dry_run)
                 if pwaf > 0:
@@ -9220,6 +11778,22 @@ def run_universal_session_migration(
             if include_local_storage:
                 apply_local_storage_to_chromium(tgt_cp, c_ls_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
                 apply_firebase_idb_to_chromium(tgt_cp, c_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
+
+            if include_extensions and c_batches:
+                c_ext_results, c_ext_guide = apply_extensions_to_chromium(
+                    src_ep,
+                    tgt_cp,
+                    tgt_ep.root_path,
+                    tgt_spec,
+                    c_batches[0][1],
+                    source_profile_filters=source_profile_filters,
+                    bundle_data=bundle_data,
+                    selected_extension_ids=selected_extension_ids,
+                    install_missing=install_missing_extensions,
+                    conflict_policy=conflict_policy,
+                    now_us=now_us,
+                    dry_run=dry_run,
+                )
             write_ok = not dry_run
         finally:
             if not dry_run:
@@ -9239,6 +11813,8 @@ def run_universal_session_migration(
             verified_target_total=verified_tot,
             target_was_running=was_running,
             target_relaunched=did_relaunch,
+            extension_results=c_ext_results,
+            pending_extension_guide=c_ext_guide,
         )
 
     tgt_zp = select_zen_profile(tgt_ep.gecko_profiles, target_profile_selector)
@@ -9296,12 +11872,34 @@ def run_universal_session_migration(
                 touched_ls.append(spec.dir_name)
         g_fb_batches.append((p_fb, st))
 
+    g_ext_dirs: List[str] = []
+    g_ext_xpis: List[str] = []
+    if include_extensions:
+        g_ext_dirs, g_ext_xpis = plan_gecko_extension_backup_targets(
+            src_ep,
+            tgt_zp,
+            source_profile_filters=source_profile_filters,
+            bundle_data=bundle_data,
+            selected_extension_ids=selected_extension_ids,
+        )
+        touched_ls.extend(g_ext_dirs)
+
     bk_dir = None
     schema_ver, verified_tot = tgt_zp.schema_version, None
+    g_ext_results: List[Dict[str, Any]] = []
     try:
-        bk_dir = create_zen_backup(tgt_zp, touched_ls_dir_names=touched_ls) if not dry_run else None
+        bk_dir = (
+            create_zen_backup(
+                tgt_zp,
+                touched_ls_dir_names=touched_ls,
+                include_extensions=include_extensions,
+                touched_xpi_names=g_ext_xpis,
+            )
+            if not dry_run
+            else None
+        )
         schema_ver, verified_tot = apply_cookies_to_zen(tgt_zp, g_batches, conflict_policy=conflict_policy, dry_run=dry_run) if include_cookies else (tgt_zp.schema_version, None)
-        if strip_waf_cookies and g_batches:
+        if strip_waf_cookies and include_cookies and g_batches:
             cf = waf_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
             pw = purge_zen_waf_cookies(tgt_zp, target_cohorts=cf, dry_run=dry_run)
             if pw > 0:
@@ -9315,6 +11913,19 @@ def run_universal_session_migration(
         if include_local_storage:
             apply_local_storage_to_zen(tgt_zp, g_ls_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
             apply_firebase_idb_to_zen(tgt_zp, g_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
+        if include_extensions and g_batches:
+            g_ext_results = apply_extensions_to_gecko(
+                src_ep,
+                tgt_zp,
+                g_batches[0][1],
+                source_profile_filters=source_profile_filters,
+                bundle_data=bundle_data,
+                selected_extension_ids=selected_extension_ids,
+                install_missing=install_missing_extensions,
+                conflict_policy=conflict_policy,
+                now_us=now_us,
+                dry_run=dry_run,
+            )
         write_ok = not dry_run
     finally:
         if not dry_run:
@@ -9334,6 +11945,7 @@ def run_universal_session_migration(
         verified_target_total=verified_tot,
         target_was_running=was_running,
         target_relaunched=did_relaunch,
+        extension_results=g_ext_results,
     )
 
 
@@ -9357,6 +11969,9 @@ def run_cookie_migration(
     include_cookies: bool = True,
     include_session: bool = False,
     include_local_storage: bool = True,
+    include_extensions: bool = False,
+    selected_extension_ids: Optional[Sequence[str]] = None,
+    install_missing_extensions: bool = True,
     strip_waf_cookies: bool = True,
     auto_link_sso: bool = True,
     session_ttl_hours: float = 24.0,
@@ -9388,6 +12003,9 @@ def run_cookie_migration(
         include_cookies=include_cookies,
         include_session=include_session,
         include_local_storage=include_local_storage,
+        include_extensions=include_extensions,
+        selected_extension_ids=selected_extension_ids,
+        install_missing_extensions=install_missing_extensions,
         strip_waf_cookies=strip_waf_cookies,
         auto_link_sso=auto_link_sso,
         session_ttl_hours=session_ttl_hours,
@@ -9519,6 +12137,12 @@ def print_import_report(report: ImportRunReport) -> None:
         if st.skipped_waf or st.purged_waf:
             print(
                 f"      WAF 指纹剥离  : 跳过源端瞬态盾 {st.skipped_waf} 条 | 清理目标残留盾 {st.purged_waf} 条"
+            )
+        if st.extensions_installed or st.extensions_updated or st.extensions_skipped or st.ext_storage_keys_written:
+            print(
+                f"      拓展与配置    : 新装 {st.extensions_installed} 个 | 同步已有 {st.extensions_updated} 个 | "
+                f"跳过 {st.extensions_skipped} 个 | 写入配置键 {st.ext_storage_keys_written} 项"
+                + (f" (含样式/IDB {st.ext_idb_items_written} 项)" if st.ext_idb_items_written else "")
             )
         for w_msg in st.warnings:
             print(f"      [提示]        : {w_msg}")
@@ -9660,7 +12284,7 @@ select:hover:not(:disabled), input[type="text"]:hover { border-color: var(--bord
 select:focus, input[type="text"]:focus { border-color: var(--ink); }
 #sourceBrowser, #targetBrowser { min-width: 136px; max-width: 245px; font-weight: 500; }
 #zenProfile { min-width: 170px; max-width: 340px; font-size: 12px; }
-#conflictPolicy { max-width: 178px; }
+#conflictPolicy { max-width: 164px; }
 
 .status-badge {
   display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px;
@@ -9763,16 +12387,20 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 .mapping-table th { font-weight: 500; color: var(--ink-muted); background: var(--surface-subtle); }
 .mapping-table tr:last-child td { border-bottom: none; }
 
-.options-wrap { display: flex; align-items: center; gap: 5px 9px; flex-wrap: wrap; min-width: 0; }
+.options-wrap { display: flex; align-items: center; gap: 5px 8px; flex-wrap: wrap; min-width: 0; }
 .check-label { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--ink-secondary); cursor: pointer; user-select: none; white-space: nowrap; }
 .check-label:hover { color: var(--ink); }
 .check-label input[type="checkbox"] { margin: 0; width: 13.5px; height: 13.5px; accent-color: var(--ink); cursor: pointer; flex-shrink: 0; }
 
 .inspector-panel { display: flex; flex-direction: column; flex: 1; min-height: 260px; flex-shrink: 1; }
+.inspector-subview { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
 .inspector-bar {
   padding: 7px 12px; display: flex; align-items: center; justify-content: space-between;
   gap: 10px; flex-wrap: wrap; border-bottom: 1px solid var(--border); flex-shrink: 0;
 }
+.inspector-bar-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.view-switcher { background: var(--surface-subtle); border-color: var(--border-strong); }
+.view-switcher .seg-btn.is-active { font-weight: 600; border-color: var(--border-strong); }
 .segmented {
   display: inline-flex; align-items: center; padding: 2px; gap: 2px;
   background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 4px; flex-wrap: wrap;
@@ -9788,7 +12416,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 
 .search-box { position: relative; display: flex; align-items: center; flex: 1; min-width: 230px; max-width: 430px; }
 .search-box .search-icon { position: absolute; left: 8px; color: var(--ink-muted); pointer-events: none; }
-#siteSearch { width: 100%; padding-left: 27px; padding-right: 46px; }
+#siteSearch, #extSearch { width: 100%; padding-left: 27px; padding-right: 46px; }
 .search-clear {
   position: absolute; right: 26px; width: 18px; height: 18px; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
@@ -9846,12 +12474,15 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 .col-signal { width: auto; }
 .col-cookies { width: 164px; text-align: right !important; }
 .col-ls { width: 114px; text-align: right !important; }
+.col-ext-storage { width: 152px; text-align: right !important; }
+.col-ext-idb { width: 128px; text-align: right !important; }
 .col-zen { width: 188px; }
 
 .site-row { cursor: pointer; transition: background-color 0.08s ease; }
 .site-row:hover { background: var(--surface-hover); }
 .site-row.is-selected { background: var(--surface-selected); }
-.site-row input[type="checkbox"], #masterCheck {
+.site-row.is-disabled-row { opacity: 0.58; }
+.site-row input[type="checkbox"], #masterCheck, #extMasterCheck {
   margin: 0; width: 13.5px; height: 13.5px; accent-color: var(--ink); cursor: pointer; vertical-align: middle;
 }
 
@@ -9944,7 +12575,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
         <span class="brand-title mono">browser-sessions</span>
         <span class="version-tag mono">v__TOOL_VERSION__</span>
         <span class="v-sep" aria-hidden="true"></span>
-        <span class="brand-caption">Chromium ↔ Firefox 全向登录会话互导与导入/导出工作台</span>
+        <span class="brand-caption">Chromium ↔ Firefox 全向登录会话 · 拓展与配置一键互导工作台</span>
       </div>
       <div class="topbar-controls">
         <button type="button" class="btn" id="refreshBtn">
@@ -10035,109 +12666,196 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
               <option value="skip">仅补充缺失键 (保留目标已有项)</option>
             </select>
           </label>
-          <label class="check-label">
+          <label class="check-label" title="同步站点 Local Storage 与 Firebase Auth IndexedDB">
             <input type="checkbox" id="includeLocalStorage" checked>
-            <span>同步 LS &amp; Firebase IDB</span>
+            <span>同步 LS &amp; IDB</span>
           </label>
-          <label class="check-label">
+          <label class="check-label" title="一键同步所选浏览器拓展及本地配置 (storage.local / sync / IndexedDB 脚本与样式)">
+            <input type="checkbox" id="includeExtensions" checked>
+            <span>同步拓展与配置</span>
+          </label>
+          <label class="check-label" title="剥离绑定旧浏览器指纹的瞬态反爬 Cookie (防 403)">
             <input type="checkbox" id="stripWafCookies" checked>
-            <span>剥离 WAF 指纹 (防 403)</span>
+            <span>剥离 WAF</span>
           </label>
-          <label class="check-label">
+          <label class="check-label" title="自动联动一级 SSO 关联主域">
             <input type="checkbox" id="autoLinkSso" checked>
-            <span>SSO 关联域联动</span>
+            <span>SSO 联动</span>
           </label>
-          <label class="check-label">
+          <label class="check-label" title="包含 24 小时内有效会话 Cookie">
             <input type="checkbox" id="includeSession" checked>
-            <span>含会话 Cookie (24h)</span>
+            <span>会话 Cookie</span>
           </label>
-          <label class="check-label">
+          <label class="check-label" title="往返转换 CHIPS 分区 Cookie">
             <input type="checkbox" id="convertPartitioned" checked>
             <span>CHIPS 分区</span>
           </label>
-          <label class="check-label">
+          <label class="check-label" title="导入或回滚前自动优雅关闭并在完成后重启目标浏览器">
             <input type="checkbox" id="autoQuitZen" checked>
-            <span id="autoQuitLabel">自动关闭并重启目标浏览器</span>
+            <span id="autoQuitLabel">自动重启目标浏览器</span>
           </label>
         </div>
       </div>
     </section>
 
-    <section class="panel inspector-panel" aria-label="站点筛选列表">
+    <section class="panel inspector-panel" aria-label="站点与拓展筛选列表">
       <div class="inspector-bar">
-        <div class="segmented" id="filterTabs" role="tablist">
-          <button type="button" class="seg-btn is-active" data-tab="all"><span>全部</span><span class="seg-count mono" id="cnt-all">0</span></button>
-          <button type="button" class="seg-btn" data-tab="auth"><span>登录凭证</span><span class="seg-count mono" id="cnt-auth">0</span></button>
-          <button type="button" class="seg-btn" data-tab="ls"><span>Local Storage</span><span class="seg-count mono" id="cnt-ls">0</span></button>
-          <button type="button" class="seg-btn" data-tab="missing"><span id="missingTabLabel">目标未收录</span><span class="seg-count mono" id="cnt-missing">0</span></button>
-          <button type="button" class="seg-btn" data-tab="selected"><span>已选</span><span class="seg-count mono" id="cnt-selected">0</span></button>
+        <div class="inspector-bar-left">
+          <div class="segmented view-switcher" id="viewModeTabs" role="tablist">
+            <button type="button" class="seg-btn is-active" data-view="sites"><span>站点会话</span><span class="seg-count mono" id="viewSiteCount">0</span></button>
+            <button type="button" class="seg-btn" data-view="extensions"><span>拓展与配置</span><span class="seg-count mono" id="viewExtCount">0</span></button>
+          </div>
+          <span class="v-sep" aria-hidden="true"></span>
+          <div class="segmented" id="filterTabs" role="tablist">
+            <button type="button" class="seg-btn is-active" data-tab="all"><span>全部</span><span class="seg-count mono" id="cnt-all">0</span></button>
+            <button type="button" class="seg-btn" data-tab="auth"><span>登录凭证</span><span class="seg-count mono" id="cnt-auth">0</span></button>
+            <button type="button" class="seg-btn" data-tab="ls"><span>Local Storage</span><span class="seg-count mono" id="cnt-ls">0</span></button>
+            <button type="button" class="seg-btn" data-tab="missing"><span id="missingTabLabel">目标未收录</span><span class="seg-count mono" id="cnt-missing">0</span></button>
+            <button type="button" class="seg-btn" data-tab="selected"><span>已选</span><span class="seg-count mono" id="cnt-selected">0</span></button>
+          </div>
+          <div class="segmented" id="extFilterTabs" role="tablist" hidden>
+            <button type="button" class="seg-btn is-active" data-ext-tab="all"><span>全部</span><span class="seg-count mono" id="ecnt-all">0</span></button>
+            <button type="button" class="seg-btn" data-ext-tab="cfg"><span>含配置</span><span class="seg-count mono" id="ecnt-cfg">0</span></button>
+            <button type="button" class="seg-btn" data-ext-tab="missing"><span id="extMissingTabLabel">目标未安装</span><span class="seg-count mono" id="ecnt-missing">0</span></button>
+            <button type="button" class="seg-btn" data-ext-tab="enabled"><span>来源已启用</span><span class="seg-count mono" id="ecnt-enabled">0</span></button>
+            <button type="button" class="seg-btn" data-ext-tab="selected"><span>已选</span><span class="seg-count mono" id="ecnt-selected">0</span></button>
+          </div>
         </div>
-        <label class="check-label">
+        <label class="check-label" id="hideTrackersWrap">
           <input type="checkbox" id="hideTrackers" checked>
           <span>隐藏纯追踪域 (<span class="mono" id="trackerCountLabel">0</span>)</span>
         </label>
+        <label class="check-label" id="installMissingExtWrap" hidden>
+          <input type="checkbox" id="installMissingExt" checked>
+          <span>自动安装目标缺失拓展</span>
+        </label>
       </div>
 
-      <div class="inspector-bar">
-        <div class="search-box">
-          <svg class="svg-icon search-icon" viewBox="0 0 16 16" aria-hidden="true">
-            <circle cx="7" cy="7" r="4.6"/><path d="M10.4 10.4L14 14"/>
-          </svg>
-          <input type="text" id="siteSearch" placeholder="搜索域名、子域、Cookie 或 Local Storage 键名…" autocomplete="off">
-          <button type="button" class="search-clear" id="searchClearBtn" title="清空" hidden>
-            <svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
-          </button>
-          <span class="kbd-badge mono">/</span>
-        </div>
-
-        <div class="toolbar-right">
-          <div class="quick-actions">
-            <button type="button" class="quick-btn" data-preset="auth">仅选登录凭证</button>
-            <span class="quick-sep">·</span>
-            <button type="button" class="quick-btn" data-preset="ls">仅选含 LS</button>
-            <span class="quick-sep">·</span>
-            <button type="button" class="quick-btn" data-preset="missing">仅选缺失站点</button>
-            <span class="quick-sep">·</span>
-            <button type="button" class="quick-btn" id="btnSelectVis">全选当前</button>
-            <span class="quick-sep">·</span>
-            <button type="button" class="quick-btn" id="btnInvertVis">反选</button>
-            <span class="quick-sep">·</span>
-            <button type="button" class="quick-btn" data-preset="none">清空</button>
+      <div class="inspector-subview" id="sitesInspectorWrap">
+        <div class="inspector-bar">
+          <div class="search-box">
+            <svg class="svg-icon search-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.6"/><path d="M10.4 10.4L14 14"/>
+            </svg>
+            <input type="text" id="siteSearch" placeholder="搜索域名、子域、Cookie 或 Local Storage 键名…" autocomplete="off">
+            <button type="button" class="search-clear" id="searchClearBtn" title="清空" hidden>
+              <svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+            </button>
+            <span class="kbd-badge mono">/</span>
           </div>
-          <select id="siteSort" aria-label="排序方式">
-            <option value="recommended" selected>排序: 登录凭证优先</option>
-            <option value="recent">排序: 最近活跃</option>
-            <option value="count">排序: Cookie 数量</option>
-            <option value="ls">排序: Local Storage 键数</option>
-            <option value="alpha">排序: 域名 A → Z</option>
-          </select>
+
+          <div class="toolbar-right">
+            <div class="quick-actions">
+              <button type="button" class="quick-btn" data-preset="auth">仅选登录凭证</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" data-preset="ls">仅选含 LS</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" data-preset="missing">仅选缺失站点</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" id="btnSelectVis">全选当前</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" id="btnInvertVis">反选</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" data-preset="none">清空</button>
+            </div>
+            <select id="siteSort" aria-label="排序方式">
+              <option value="recommended" selected>排序: 登录凭证优先</option>
+              <option value="recent">排序: 最近活跃</option>
+              <option value="count">排序: Cookie 数量</option>
+              <option value="ls">排序: Local Storage 键数</option>
+              <option value="alpha">排序: 域名 A → Z</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table class="site-table">
+            <colgroup>
+              <col class="col-check">
+              <col class="col-domain">
+              <col class="col-signal">
+              <col class="col-cookies">
+              <col class="col-ls">
+              <col class="col-zen">
+            </colgroup>
+            <thead>
+              <tr>
+                <th class="col-check"><input type="checkbox" id="masterCheck" title="全选或取消当前列表"></th>
+                <th class="col-domain">站点主域名</th>
+                <th class="col-signal">凭证特征</th>
+                <th class="col-cookies">Cookies</th>
+                <th class="col-ls">Local Storage</th>
+                <th class="col-zen" id="targetColHeader">目标状态 / 活跃</th>
+              </tr>
+            </thead>
+            <tbody id="sitesBody">
+              <tr><td colspan="6" class="empty-state">正在读取本地存储目录…</td></tr>
+            </tbody>
+          </table>
         </div>
       </div>
 
-      <div class="table-scroll">
-        <table class="site-table">
-          <colgroup>
-            <col class="col-check">
-            <col class="col-domain">
-            <col class="col-signal">
-            <col class="col-cookies">
-            <col class="col-ls">
-            <col class="col-zen">
-          </colgroup>
-          <thead>
-            <tr>
-              <th class="col-check"><input type="checkbox" id="masterCheck" title="全选或取消当前列表"></th>
-              <th class="col-domain">站点主域名</th>
-              <th class="col-signal">凭证特征</th>
-              <th class="col-cookies">Cookies</th>
-              <th class="col-ls">Local Storage</th>
-              <th class="col-zen" id="targetColHeader">目标状态 / 活跃</th>
-            </tr>
-          </thead>
-          <tbody id="sitesBody">
-            <tr><td colspan="6" class="empty-state">正在读取本地存储目录…</td></tr>
-          </tbody>
-        </table>
+      <div class="inspector-subview" id="extsInspectorWrap" hidden>
+        <div class="inspector-bar">
+          <div class="search-box">
+            <svg class="svg-icon search-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.6"/><path d="M10.4 10.4L14 14"/>
+            </svg>
+            <input type="text" id="extSearch" placeholder="搜索拓展名称、ID、AMO 标识或配置键名…" autocomplete="off">
+            <button type="button" class="search-clear" id="extSearchClearBtn" title="清空" hidden>
+              <svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+            </button>
+            <span class="kbd-badge mono">/</span>
+          </div>
+
+          <div class="toolbar-right">
+            <div class="quick-actions">
+              <button type="button" class="quick-btn" data-ext-preset="cfg">仅选含配置</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" data-ext-preset="missing">仅选目标未装</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" data-ext-preset="enabled">仅选已启用</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" id="btnExtSelectVis">全选当前</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" id="btnExtInvertVis">反选</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" data-ext-preset="none">清空</button>
+            </div>
+            <select id="extSort" aria-label="拓展排序方式">
+              <option value="recommended" selected>排序: 含配置与启用优先</option>
+              <option value="config">排序: 配置项数量</option>
+              <option value="idb">排序: 脚本 / 样式数量</option>
+              <option value="alpha">排序: 名称 A → Z</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table class="site-table">
+            <colgroup>
+              <col class="col-check">
+              <col class="col-domain">
+              <col class="col-signal">
+              <col class="col-ext-storage">
+              <col class="col-ext-idb">
+              <col class="col-zen">
+            </colgroup>
+            <thead>
+              <tr>
+                <th class="col-check"><input type="checkbox" id="extMasterCheck" title="全选或取消当前拓展列表"></th>
+                <th class="col-domain">拓展名称与版本</th>
+                <th class="col-signal">跨内核安装方案与配置采样</th>
+                <th class="col-ext-storage">Storage 配置</th>
+                <th class="col-ext-idb">IndexedDB 脚本/样式</th>
+                <th class="col-zen" id="extTargetColHeader">目标状态 / 来源</th>
+              </tr>
+            </thead>
+            <tbody id="extsBody">
+              <tr><td colspan="6" class="empty-state">正在读取本地拓展与配置…</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -10145,6 +12863,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
       <div class="report-header">
         <strong id="reportTitle">执行报告</strong>
         <div style="display:flex;align-items:center;gap:6px;">
+          <button type="button" class="btn btn-subtle" id="openExtGuideBtn" hidden>打开待装拓展引导页</button>
           <button type="button" class="btn btn-subtle" id="openTargetBtn" hidden>启动目标浏览器</button>
           <button type="button" class="btn btn-subtle" id="closeReportBtn">收起</button>
         </div>
@@ -10168,7 +12887,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
         </button>
         <button type="button" class="btn btn-primary" id="btnImport">
           <span class="spinner" id="spinImp" hidden></span>
-          <span>备份并导入所选站点</span>
+          <span id="btnImportLabel">备份并一键导入</span>
         </button>
       </div>
     </div>
@@ -10180,6 +12899,7 @@ const TOKEN = __CSRF_TOKEN__;
 const PRELOADED = window.__ARC2ZEN_PREVIEW_DATA__ || null;
 
 let allSites = [];
+let allExtensions = [];
 let loadedBundleData = null;
 let loadedBundleName = "";
 let currentSourceId = "";
@@ -10191,6 +12911,7 @@ let currentViewerId = "";
 let currentTargetRunning = false;
 let scanReqSeq = 0;
 let sitesReqSeq = 0;
+let extsReqSeq = 0;
 const CLIENT_BROWSER_HINT = (function() {
   try {
     const brands = (navigator.userAgentData && Array.isArray(navigator.userAgentData.brands))
@@ -10204,10 +12925,17 @@ const CLIENT_BROWSER_HINT = (function() {
 })();
 let selectedDomains = new Set();
 let expandedDomains = new Set();
+let activeView = "sites";
 let activeTab = "all";
 let visibleList = [];
 let lastClickedIdx = -1;
 let initializedSelection = false;
+let selectedExtIds = new Set();
+let expandedExtIds = new Set();
+let activeExtTab = "all";
+let visibleExtList = [];
+let lastClickedExtIdx = -1;
+let initializedExtSelection = false;
 let busy = false;
 let rollbackArmed = false;
 let rollbackTimer = null;
@@ -10244,6 +12972,7 @@ async function api(path, payload) {
   if (PRELOADED) {
     if (path === "/api/scan") return PRELOADED.scan;
     if (path === "/api/sites") return PRELOADED.sites;
+    if (path === "/api/extensions") return PRELOADED.extensions || { extensions: [] };
     if (path === "/api/import") return PRELOADED.report;
     if (path === "/api/export") return { bundle: PRELOADED.bundle || { format: "browser-sessions-bundle", version: 1, profiles: [] }, filename: "preview-export.json" };
     if (path === "/api/rollback") return { restored_from: "backup-20261218-preview", target_relaunched: false };
@@ -10393,9 +13122,11 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
     syncSelectTitle(sel);
 
     currentTargetRunning = Boolean(scan.zen_running);
-    document.getElementById("autoQuitLabel").textContent = "自动关闭并重启 " + currentTargetName;
+    document.getElementById("autoQuitLabel").textContent = "自动重启 " + currentTargetName;
     document.getElementById("missingTabLabel").textContent = currentTargetName + " 未收录";
+    document.getElementById("extMissingTabLabel").textContent = currentTargetName + " 未安装";
     document.getElementById("targetColHeader").textContent = currentTargetName + " 状态 / 活跃";
+    document.getElementById("extTargetColHeader").textContent = currentTargetName + " 状态 / 来源";
     const openBtn = document.getElementById("openTargetBtn");
     if (openBtn) {
       openBtn.textContent = "启动 " + currentTargetName;
@@ -10436,6 +13167,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       cb.addEventListener("change", function() {
         lbl.classList.toggle("is-checked", cb.checked);
         loadSitesCatalog();
+        loadExtensionsCatalog();
       });
       strip.appendChild(lbl);
 
@@ -10450,7 +13182,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       mbody.appendChild(tr);
     });
 
-    await loadSitesCatalog();
+    await Promise.all([loadSitesCatalog(), loadExtensionsCatalog()]);
     return true;
   } catch (err) {
     if (myScanSeq !== scanReqSeq) return false;
@@ -10528,6 +13260,7 @@ function renderSitesTable() {
     return usableCountsForSite(s).total > 0;
   });
 
+  document.getElementById("viewSiteCount").textContent = String(basePool.length);
   document.getElementById("cnt-all").textContent = String(basePool.length);
   document.getElementById("cnt-auth").textContent = String(basePool.filter(function(s) { return s.has_auth_signal; }).length);
   document.getElementById("cnt-ls").textContent = String(basePool.filter(function(s) { return (s.ls_key_count || 0) > 0; }).length);
@@ -10712,6 +13445,248 @@ function applyRangeSelection(idx, nextChecked, shiftKey) {
   renderSitesTable();
 }
 
+function setViewMode(nextView) {
+  activeView = (nextView === "extensions") ? "extensions" : "sites";
+  const isExt = (activeView === "extensions");
+  document.querySelectorAll("#viewModeTabs .seg-btn").forEach(function(b) {
+    b.classList.toggle("is-active", b.dataset.view === activeView);
+  });
+  document.getElementById("filterTabs").hidden = isExt;
+  document.getElementById("hideTrackersWrap").hidden = isExt;
+  document.getElementById("sitesInspectorWrap").hidden = isExt;
+  document.getElementById("extFilterTabs").hidden = !isExt;
+  document.getElementById("installMissingExtWrap").hidden = !isExt;
+  document.getElementById("extsInspectorWrap").hidden = !isExt;
+}
+
+function extConfigTotal(e) {
+  return (e.storage_local_count || 0) + (e.storage_sync_count || 0) + (e.ext_ls_count || 0) + (e.idb_item_count || 0);
+}
+
+async function loadExtensionsCatalog() {
+  const myExtsSeq = ++extsReqSeq;
+  const profs = getCheckedProfiles();
+  if (!profs.length) {
+    allExtensions = [];
+    renderExtensionsTable();
+    return;
+  }
+  try {
+    const res = await api("/api/extensions", {
+      source_browser: loadedBundleData ? null : (currentSourceId || null),
+      target_browser: currentTargetId || null,
+      zen_profile: document.getElementById("zenProfile").value,
+      arc_profiles: profs,
+      bundle_data: loadedBundleData
+    });
+    if (myExtsSeq !== extsReqSeq) return;
+    allExtensions = res.extensions || [];
+    if (!initializedExtSelection) {
+      selectedExtIds = new Set(
+        allExtensions.filter(function(e) { return e.can_migrate && e.enabled; }).map(function(e) { return e.ext_key; })
+      );
+      initializedExtSelection = true;
+    } else {
+      const valid = new Set(allExtensions.filter(function(e) { return e.can_migrate; }).map(function(e) { return e.ext_key; }));
+      selectedExtIds = new Set(Array.from(selectedExtIds).filter(function(k) { return valid.has(k); }));
+    }
+    renderExtensionsTable();
+  } catch (err) {
+    if (myExtsSeq === extsReqSeq) {
+      if (!allExtensions.length) {
+        document.getElementById("extsBody").innerHTML = '<tr><td colspan="6" class="empty-state">加载拓展列表失败：请查看上方提示或点击右上角「刷新」重试</td></tr>';
+      }
+      showNotice("error", err.message);
+    }
+  }
+}
+
+function renderExtensionsTable() {
+  const q = document.getElementById("extSearch").value.trim().toLowerCase();
+  document.getElementById("extSearchClearBtn").hidden = !q;
+  const sortMode = document.getElementById("extSort").value;
+  const incExtGlobal = document.getElementById("includeExtensions").checked;
+
+  document.getElementById("viewExtCount").textContent = String(allExtensions.length);
+  document.getElementById("ecnt-all").textContent = String(allExtensions.length);
+  document.getElementById("ecnt-cfg").textContent = String(allExtensions.filter(function(e) { return e.has_config; }).length);
+  document.getElementById("ecnt-missing").textContent = String(allExtensions.filter(function(e) { return !e.target_installed; }).length);
+  document.getElementById("ecnt-enabled").textContent = String(allExtensions.filter(function(e) { return e.enabled; }).length);
+  document.getElementById("ecnt-selected").textContent = String(allExtensions.filter(function(e) { return selectedExtIds.has(e.ext_key); }).length);
+
+  const filtered = allExtensions.filter(function(e) {
+    if (activeExtTab === "cfg" && !e.has_config) return false;
+    if (activeExtTab === "missing" && e.target_installed) return false;
+    if (activeExtTab === "enabled" && !e.enabled) return false;
+    if (activeExtTab === "selected" && !selectedExtIds.has(e.ext_key)) return false;
+    if (q) {
+      const hitName = (e.name || "").toLowerCase().includes(q);
+      const hitSid = (e.source_id || "").toLowerCase().includes(q);
+      const hitTid = (e.target_id || "").toLowerCase().includes(q);
+      const hitSlug = (e.amo_slug || "").toLowerCase().includes(q);
+      const hitDesc = (e.description || "").toLowerCase().includes(q);
+      const hitKeys = (e.sample_keys || []).some(function(k) { return String(k).toLowerCase().includes(q); });
+      if (!hitName && !hitSid && !hitTid && !hitSlug && !hitDesc && !hitKeys) return false;
+    }
+    return true;
+  });
+
+  filtered.sort(function(a, b) {
+    const ca = extConfigTotal(a), cb = extConfigTotal(b);
+    if (sortMode === "config") return (cb - ca) || a.name.localeCompare(b.name);
+    if (sortMode === "idb") return ((b.idb_item_count || 0) - (a.idb_item_count || 0)) || (cb - ca) || a.name.localeCompare(b.name);
+    if (sortMode === "alpha") return a.name.localeCompare(b.name);
+    if (a.can_migrate !== b.can_migrate) return a.can_migrate ? -1 : 1;
+    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+    if (a.has_config !== b.has_config) return a.has_config ? -1 : 1;
+    return (cb - ca) || a.name.localeCompare(b.name);
+  });
+
+  visibleExtList = filtered;
+  lastClickedExtIdx = -1;
+
+  const tbody = document.getElementById("extsBody");
+  const master = document.getElementById("extMasterCheck");
+  if (!filtered.length) {
+    const emptyMsg = (!allExtensions.length)
+      ? (loadedBundleData ? "当前会话包中未包含拓展与配置数据（导出时勾选「同步拓展与配置」即可打包）" : "当前来源浏览器未检测到已安装的 WebExtension 拓展")
+      : "当前筛选条件下无匹配拓展";
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + esc(emptyMsg) + '</td></tr>';
+    master.checked = false;
+    updateSummaryBar();
+    return;
+  }
+
+  const migratableVis = filtered.filter(function(e) { return e.can_migrate; });
+  master.checked = migratableVis.length > 0 && migratableVis.every(function(e) { return selectedExtIds.has(e.ext_key); });
+
+  const htmlParts = [];
+  filtered.forEach(function(e, idx) {
+    const isSel = e.can_migrate && selectedExtIds.has(e.ext_key);
+    const isExp = expandedExtIds.has(e.ext_key);
+    const locCnt = e.storage_local_count || 0;
+    const synCnt = e.storage_sync_count || 0;
+    const elsCnt = e.ext_ls_count || 0;
+    const idbCnt = e.idb_item_count || 0;
+
+    let planTag = "";
+    if (!e.can_migrate) {
+      planTag = '<span class="micro-tag is-muted">' + esc(e.install_label || "暂不支持自动映射") + '</span>';
+    } else if (e.install_mode === "already_installed") {
+      const dotCls = e.target_enabled ? "is-ok" : "is-warn";
+      planTag = '<span class="micro-tag is-auth"><span class="status-dot ' + dotCls + '"></span>' + esc(e.install_label) + '</span>';
+    } else {
+      planTag = '<span class="micro-tag is-auth"><span class="status-dot is-ok"></span>' + esc(e.install_label) + '</span>';
+    }
+    const samplePreview = (e.sample_keys || []).slice(0, 3).join(", ");
+    const subHint = samplePreview || (e.target_id ? ("目标 ID: " + e.target_id) : (e.amo_slug ? ("AMO: " + e.amo_slug) : ""));
+    const planHtml = '<div class="signal-cell">' + planTag +
+      (subHint ? '<span class="signal-keys mono" title="' + esc(subHint) + '">' + esc(subHint) + '</span>' : '') + '</div>';
+
+    let stCell = '<span class="mono cell-sub">—</span>';
+    if (locCnt + synCnt + elsCnt > 0) {
+      const stParts = [];
+      if (locCnt > 0) stParts.push('<span class="mono cell-primary">' + locCnt + '</span><span class="cell-sub">本地</span>');
+      if (synCnt > 0) stParts.push('<span class="mono cell-sub">+' + synCnt + ' 同步</span>');
+      if (elsCnt > 0) stParts.push('<span class="mono cell-sub">+' + elsCnt + ' LS</span>');
+      stCell = stParts.join(" ");
+    }
+
+    let idbCell = '<span class="mono cell-sub">—</span>';
+    if (idbCnt > 0 || (e.idb_databases || []).length > 0) {
+      idbCell = (idbCnt > 0 ? ('<span class="mono cell-primary">' + idbCnt + '</span><span class="cell-sub">项</span> ') : '') +
+        '<span class="micro-tag">IDB</span>';
+    }
+
+    let tgtBadge = "";
+    if (e.target_installed && e.target_enabled) {
+      tgtBadge = '<span class="micro-tag is-muted"><span class="status-dot is-ok"></span><span class="zen-badge-txt">目标已启用</span></span>';
+    } else if (e.target_installed) {
+      tgtBadge = '<span class="micro-tag"><span class="status-dot is-warn"></span><span class="zen-badge-txt">目标已装(禁用)</span></span>';
+    } else {
+      tgtBadge = '<span class="micro-tag"><span class="zen-badge-txt">未安装</span></span>';
+    }
+    const srcProfLabel = (e.source_profiles || [])[0] || "";
+
+    const extraBadges = [];
+    extraBadges.push('<span class="micro-tag is-muted mono sso-tag"><span class="sso-tag-txt">v' + esc(e.version || "1.0") + '</span></span>');
+    if (!e.enabled) extraBadges.push('<span class="micro-tag is-muted sso-tag"><span class="sso-tag-txt">来源已禁用</span></span>');
+    else if (e.is_unpacked) extraBadges.push('<span class="micro-tag sso-tag"><span class="sso-tag-txt">开发版</span></span>');
+
+    const rowCls = "site-row" + (isSel && incExtGlobal ? " is-selected" : "") + (!e.can_migrate ? " is-disabled-row" : "");
+    htmlParts.push(
+      '<tr class="' + rowCls + '" data-ext-idx="' + idx + '">' +
+        '<td class="col-check"><input type="checkbox" class="ext-row-cb" data-ext-idx="' + idx + '"' + (isSel ? ' checked' : '') + (!e.can_migrate ? ' disabled' : '') + '></td>' +
+        '<td class="col-domain"><div class="domain-cell has-sso">' +
+          '<button type="button" class="disclose-btn' + (isExp ? ' is-open' : '') + '" data-ext-disclose="' + esc(e.ext_key) + '" title="展开拓展与配置详情">' +
+            '<svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></svg>' +
+          '</button>' +
+          '<span class="domain-name" title="' + esc(e.name + (e.description ? (" — " + e.description) : "")) + '">' + esc(e.name) + '</span>' +
+          extraBadges.join("") +
+        '</div></td>' +
+        '<td class="col-signal">' + planHtml + '</td>' +
+        '<td class="col-ext-storage"><div class="num-cell">' + stCell + '</div></td>' +
+        '<td class="col-ext-idb"><div class="num-cell">' + idbCell + '</div></td>' +
+        '<td class="col-zen"><div class="zen-meta">' + tgtBadge + '<span class="time-text mono" title="' + esc((e.source_profiles || []).join(", ")) + '">' + esc(srcProfLabel) + '</span></div></td>' +
+      '</tr>'
+    );
+
+    if (isExp) {
+      const idChips = [
+        '<span class="key-chip mono">来源 (' + esc(e.source_engine) + '): ' + esc(e.source_id) + '</span>',
+        '<span class="key-chip mono is-auth">目标 (' + esc(e.target_engine) + '): ' + esc(e.target_id || (e.amo_slug ? ("AMO/" + e.amo_slug) : "自动匹配")) + '</span>',
+        '<span class="key-chip mono">匹配依据: ' + esc(e.match_source || "name") + '</span>'
+      ].join("");
+
+      const layerChips = [];
+      layerChips.push('<span class="key-chip mono' + (locCnt > 0 ? ' is-auth' : '') + '">storage.local: ' + locCnt + ' 键</span>');
+      layerChips.push('<span class="key-chip mono' + (synCnt > 0 ? ' is-auth' : '') + '">storage.sync: ' + synCnt + ' 键</span>');
+      if (elsCnt > 0) layerChips.push('<span class="key-chip mono is-auth">extension LS: ' + elsCnt + ' 键</span>');
+      (e.idb_databases || []).forEach(function(dbn) {
+        layerChips.push('<span class="key-chip mono is-auth">IDB: ' + esc(dbn) + '</span>');
+      });
+
+      const sampleHtml = (e.sample_keys || []).map(function(k) {
+        return '<span class="key-chip mono is-auth">' + esc(k) + '</span>';
+      }).join("") || '<span class="cell-sub">无自定义配置键（仅安装/对齐拓展本体）</span>';
+
+      htmlParts.push(
+        '<tr class="detail-row"><td colspan="6">' +
+          '<div class="detail-grid">' +
+            '<div class="detail-block"><div class="detail-head"><span>跨内核标识映射</span><span class="mono">' + esc(e.install_mode) + '</span></div><div class="chip-list">' + idChips + '</div></div>' +
+            '<div class="detail-block"><div class="detail-head"><span>配置存储分层</span><span class="mono">' + extConfigTotal(e) + ' 项</span></div><div class="chip-list">' + layerChips.join("") + '</div></div>' +
+            '<div class="detail-block"><div class="detail-head"><span>配置键名采样</span><span class="mono">' + (e.sample_keys || []).length + '</span></div><div class="chip-list">' + sampleHtml + '</div></div>' +
+          '</div>' +
+        '</td></tr>'
+      );
+    }
+  });
+
+  tbody.innerHTML = htmlParts.join("");
+  updateSummaryBar();
+}
+
+function applyExtRangeSelection(idx, nextChecked, shiftKey) {
+  if (idx < 0 || idx >= visibleExtList.length) return;
+  if (!document.getElementById("includeExtensions").checked && nextChecked) {
+    document.getElementById("includeExtensions").checked = true;
+  }
+  if (shiftKey && lastClickedExtIdx >= 0 && lastClickedExtIdx < visibleExtList.length) {
+    const lo = Math.min(lastClickedExtIdx, idx);
+    const hi = Math.max(lastClickedExtIdx, idx);
+    for (let i = lo; i <= hi; i++) {
+      if (!visibleExtList[i].can_migrate) continue;
+      if (nextChecked) selectedExtIds.add(visibleExtList[i].ext_key);
+      else selectedExtIds.delete(visibleExtList[i].ext_key);
+    }
+  } else if (visibleExtList[idx].can_migrate) {
+    if (nextChecked) selectedExtIds.add(visibleExtList[idx].ext_key);
+    else selectedExtIds.delete(visibleExtList[idx].ext_key);
+  }
+  lastClickedExtIdx = idx;
+  renderExtensionsTable();
+}
+
 function updateSummaryBar() {
   let siteCnt = 0, ckTotal = 0, lsTotal = 0;
   const usablePoolCount = allSites.filter(function(s) { return usableCountsForSite(s).total > 0; }).length;
@@ -10723,11 +13698,39 @@ function updateSummaryBar() {
     ckTotal += u.cookies;
     lsTotal += u.ls;
   });
-  document.getElementById("selectionSummary").textContent =
-    "已选 " + siteCnt + " / " + usablePoolCount + " 站点 — " + ckTotal + " 条 Cookie · " + lsTotal + " 项 Local Storage";
-  document.getElementById("btnDryRun").disabled = busy || siteCnt === 0;
-  document.getElementById("btnImport").disabled = busy || siteCnt === 0;
-  document.getElementById("btnExport").disabled = busy || siteCnt === 0;
+
+  const incExt = document.getElementById("includeExtensions").checked;
+  const migratableExts = allExtensions.filter(function(e) { return e.can_migrate; });
+  let extCnt = 0, extCfgItems = 0;
+  if (incExt) {
+    migratableExts.forEach(function(e) {
+      if (!selectedExtIds.has(e.ext_key)) return;
+      extCnt++;
+      extCfgItems += extConfigTotal(e);
+    });
+  }
+
+  let summaryStr = "已选 " + siteCnt + " / " + usablePoolCount + " 站点 (" + ckTotal + " Cookie · " + lsTotal + " LS)";
+  if (incExt) {
+    summaryStr += " · " + extCnt + " / " + migratableExts.length + " 拓展 (" + extCfgItems + " 项配置)";
+  } else if (allExtensions.length > 0) {
+    summaryStr += " · 拓展同步已关";
+  }
+  document.getElementById("selectionSummary").textContent = summaryStr;
+
+  const impLbl = document.getElementById("btnImportLabel");
+  if (siteCnt > 0 && incExt && extCnt > 0) {
+    impLbl.textContent = "备份并一键导入 (站点 + 拓展)";
+  } else if (siteCnt === 0 && incExt && extCnt > 0) {
+    impLbl.textContent = "备份并一键导入所选拓展";
+  } else {
+    impLbl.textContent = "备份并导入所选站点";
+  }
+
+  const hasWork = (siteCnt > 0) || (incExt && extCnt > 0);
+  document.getElementById("btnDryRun").disabled = busy || !hasWork;
+  document.getElementById("btnImport").disabled = busy || !hasWork;
+  document.getElementById("btnExport").disabled = busy || !hasWork;
   document.getElementById("btnRollback").disabled = busy;
 }
 
@@ -10798,8 +13801,11 @@ async function pollLiveSelfJobUntilExitOrDone(jobId, fallbackSiteCount) {
       await refreshAll(st.target_profile || document.getElementById("zenProfile").value, st.source_browser || currentSourceId || null, st.target_browser || currentTargetId || null);
       const tName = st.target_name || currentTargetName;
       const rNote = st.report.target_relaunched ? ("，已自动重启 " + tName) : "";
-      showNotice("ok", "迁移完成：所选 " + (st.site_count || fallbackSiteCount || 0) + " 个站点的 Cookie 与 Local Storage 已写入并通过完整性自检" + rNote + "。");
-      renderReportPanel(st.report, st.site_count || fallbackSiteCount || 0);
+      const eCnt = st.ext_count || ((st.report.extension_results || []).length);
+      const sCnt = st.site_count != null ? st.site_count : (fallbackSiteCount || 0);
+      const scopeDesc = (sCnt > 0 && eCnt > 0) ? (sCnt + " 个站点与 " + eCnt + " 个拓展/配置") : (eCnt > 0 ? (eCnt + " 个拓展及配置") : (sCnt + " 个站点会话"));
+      showNotice("ok", "迁移完成：所选 " + scopeDesc + " 已写入并通过完整性自检" + rNote + "。");
+      renderReportPanel(st.report, sCnt, eCnt);
     } else if (st.kind === "rollback") {
       await refreshAll(st.target_profile || document.getElementById("zenProfile").value, currentSourceId || null, st.target_browser || currentTargetId || null);
       const tName = st.target_name || currentTargetName;
@@ -10821,13 +13827,25 @@ async function executeMigration(dryRun) {
   const chosen = allSites.filter(function(s) {
     return selectedDomains.has(s.base_domain) && usableCountsForSite(s).total > 0;
   }).map(function(s) { return s.base_domain; });
-  if (!chosen.length) { showNotice("warn", "请至少勾选一个含有效数据的站点。"); return; }
-  if (!dryRun && !confirmTargetQuitIfNeeded("写入所选站点登录会话")) return;
+  const incExtFlag = document.getElementById("includeExtensions").checked;
+  const chosenExts = incExtFlag
+    ? allExtensions.filter(function(e) { return e.can_migrate && selectedExtIds.has(e.ext_key); }).map(function(e) { return e.ext_key; })
+    : [];
+  const hasSites = chosen.length > 0;
+  const hasExts = chosenExts.length > 0;
+  if (!hasSites && !hasExts) {
+    showNotice("warn", "请至少勾选一个有效站点或可迁移的拓展。");
+    return;
+  }
+  const scopeLabel = (hasSites && hasExts)
+    ? (chosen.length + " 个站点与 " + chosenExts.length + " 个拓展/配置")
+    : (hasExts ? (chosenExts.length + " 个拓展及配置") : (chosen.length + " 个站点的 Cookie 与 Local Storage"));
+  if (!dryRun && !confirmTargetQuitIfNeeded("写入所选 " + scopeLabel)) return;
 
   setBusy(true, dryRun);
   showNotice("warn", dryRun
-    ? ("正在预演所选 " + chosen.length + " 个站点的解密与存储映射（如弹出钥匙串授权请点击允许）…")
-    : ("正在创建 SHA-256 快照备份并迁移所选 " + chosen.length + " 个站点的 Cookie 与 Local Storage…"));
+    ? ("正在预演所选 " + scopeLabel + " 的映射与兼容性校验…")
+    : ("正在创建 SHA-256 快照备份并迁移所选 " + scopeLabel + "…"));
 
   let awaitingSelfRelaunch = false;
   try {
@@ -10840,8 +13858,12 @@ async function executeMigration(dryRun) {
       arc_profiles: profs,
       selected_base_domains: chosen,
       conflict_policy: document.getElementById("conflictPolicy").value,
+      include_cookies: hasSites,
       include_session: document.getElementById("includeSession").checked,
-      include_local_storage: document.getElementById("includeLocalStorage").checked,
+      include_local_storage: hasSites && document.getElementById("includeLocalStorage").checked,
+      include_extensions: hasExts,
+      selected_extension_ids: chosenExts,
+      install_missing_extensions: document.getElementById("installMissingExt").checked,
       strip_waf_cookies: document.getElementById("stripWafCookies").checked,
       auto_link_sso: document.getElementById("autoLinkSso").checked,
       quit_zen: document.getElementById("autoQuitZen").checked,
@@ -10850,16 +13872,16 @@ async function executeMigration(dryRun) {
     const tgtLabel = currentTargetName;
     if (rep && rep.deferred_self_relaunch) {
       awaitingSelfRelaunch = true;
-      showNotice("warn", "正在安全关闭并自动重启当前浏览器 (" + (rep.target_name || tgtLabel) + ")，如弹出钥匙串授权请点击允许，迁移完成后将自动恢复结果报告页面…");
+      showNotice("warn", "正在安全关闭并自动重启当前浏览器 (" + (rep.target_name || tgtLabel) + ")，迁移完成后将自动恢复结果报告页面…");
       pollLiveSelfJobUntilExitOrDone(rep.job_id, chosen.length);
       return;
     }
     const relaunchNote = (!dryRun && rep.target_relaunched) ? ("，已自动重启 " + tgtLabel) : "";
     if (!dryRun) await refreshAll(document.getElementById("zenProfile").value);
     showNotice("ok", dryRun
-      ? ("模拟预演完成：共校验 " + chosen.length + " 个站点，未改动任何目标浏览器本地文件。")
-      : ("迁移完成：所选 " + chosen.length + " 个站点的 Cookie 与 Local Storage 已写入并通过完整性自检" + relaunchNote + "。"));
-    renderReportPanel(rep, chosen.length);
+      ? ("模拟预演完成：共校验 " + scopeLabel + "，未改动任何目标浏览器本地文件。")
+      : ("迁移完成：所选 " + scopeLabel + " 已写入并通过完整性自检" + relaunchNote + "。"));
+    renderReportPanel(rep, chosen.length, chosenExts.length);
   } catch (err) {
     showNotice("error", err.message);
   } finally {
@@ -10912,28 +13934,55 @@ async function handleRollbackClick() {
   }
 }
 
-function renderReportPanel(rep, siteCount) {
+function renderReportPanel(rep, siteCount, extCount) {
   const panel = document.getElementById("reportPanel");
   const title = document.getElementById("reportTitle");
   const body = document.getElementById("reportBody");
   const openBtn = document.getElementById("openTargetBtn");
+  const guideBtn = document.getElementById("openExtGuideBtn");
   panel.hidden = false;
   const relaunchTag = (!rep.dry_run && rep.target_relaunched) ? (" · 已自动重启 " + currentTargetName) : "";
-  title.textContent = (rep.dry_run ? "模拟预演报告" : "导入执行报告") + " · " + siteCount + " 个站点" + relaunchTag;
+  const extRes = rep.extension_results || [];
+  const effExtCnt = (extCount != null ? extCount : extRes.length);
+  const scopeTitle = (siteCount > 0 && effExtCnt > 0)
+    ? (siteCount + " 个站点 + " + effExtCnt + " 个拓展")
+    : (effExtCnt > 0 ? (effExtCnt + " 个拓展与配置") : (siteCount + " 个站点"));
+  title.textContent = (rep.dry_run ? "模拟预演报告" : "导入执行报告") + " · " + scopeTitle + relaunchTag;
   if (openBtn) {
     openBtn.textContent = "启动 " + currentTargetName;
     openBtn.hidden = Boolean(rep.dry_run || rep.target_relaunched || currentTargetRunning);
   }
+  if (guideBtn) {
+    guideBtn.hidden = !Boolean(!rep.dry_run && rep.has_extension_guide);
+  }
   const t = rep.totals || {};
+  const extInst = t.extensions_installed || 0;
+  const extUpd = t.extensions_updated || 0;
+  const extKeys = t.ext_storage_keys_written || 0;
+  const extIdb = t.ext_idb_items_written || 0;
+  const showExtBoxes = (effExtCnt > 0 || extInst > 0 || extUpd > 0 || extKeys > 0 || extIdb > 0);
+  const extBoxesHtml = showExtBoxes ? (
+    '<div class="metric-box"><div class="metric-label">拓展直装 / 已装对齐</div><div class="metric-val mono">+' + extInst + ' / ~' + extUpd + '</div></div>' +
+    '<div class="metric-box"><div class="metric-label">拓展配置键 / 脚本样式</div><div class="metric-val mono">' + extKeys + ' 键 / ' + extIdb + ' 项</div></div>'
+  ) : '';
+  const extChipsHtml = extRes.length ? (
+    '<div class="chip-list" style="max-height:72px;">' +
+      extRes.map(function(r) {
+        const stTag = r.status === "installed" ? "新装" : (r.status === "updated" ? "同步" : "跳过");
+        return '<span class="key-chip mono is-auth">' + esc(r.name) + ' (' + stTag + ': ' + (r.keys_written || 0) + '键' + (r.idb_written ? ('/' + r.idb_written + '项') : '') + ')</span>';
+      }).join("") +
+    '</div>'
+  ) : '';
   body.innerHTML =
     '<div class="metrics-strip">' +
       '<div class="metric-box"><div class="metric-label">Cookie 新增 / 覆盖</div><div class="metric-val mono">+' + (t.added || 0) + ' / ~' + (t.updated || 0) + '</div></div>' +
       '<div class="metric-box"><div class="metric-label">清理冲突旧残余 Cookie</div><div class="metric-val mono">' + (t.purged_stale || 0) + '</div></div>' +
       '<div class="metric-box"><div class="metric-label">Local Storage 写入源</div><div class="metric-val mono">' + (t.ls_origins_written || 0) + ' 个源</div></div>' +
-      '<div class="metric-box"><div class="metric-label">WAF 脏指纹跳过 / 清理</div><div class="metric-val mono">' + (t.skipped_waf || 0) + ' / ' + (t.purged_waf || 0) + '</div></div>' +
       '<div class="metric-box"><div class="metric-label">Firebase IDB 鉴权写入</div><div class="metric-val mono">' + (t.idb_origins_written || 0) + ' 源 (' + (t.idb_records_written || 0) + ' 项)</div></div>' +
-      '<div class="metric-box"><div class="metric-label">目标库当前有效 Cookie</div><div class="metric-val mono">' + (rep.verified_target_total != null ? rep.verified_target_total : "预演未落盘") + '</div></div>' +
+      extBoxesHtml +
+      '<div class="metric-box"><div class="metric-label">目标库当前有效 Cookie</div><div class="metric-val mono">' + (rep.verified_target_total != null ? rep.verified_target_total : "未改动/预演") + '</div></div>' +
     '</div>' +
+    extChipsHtml +
     (rep.backup_dir ? ('<div class="cell-sub mono" style="margin-left:0;overflow-wrap:anywhere;word-break:break-all;">备份位置: ' + esc(rep.backup_dir) + '</div>') : '');
   if (window.innerWidth <= 768 || window.innerHeight < 640) {
     panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -10946,6 +13995,7 @@ document.getElementById("refreshBtn").addEventListener("click", function() {
 document.getElementById("sourceBrowser").addEventListener("change", function(e) {
   if (e.target.value !== "__bundle__") { loadedBundleData = null; loadedBundleName = ""; }
   initializedSelection = false;
+  initializedExtSelection = false;
   const nextSrc = e.target.value === "__bundle__" ? null : e.target.value;
   const nextTgt = (nextSrc && nextSrc === currentTargetId)
     ? ((currentSourceId && currentSourceId !== "__bundle__" && currentSourceId !== nextSrc) ? currentSourceId : null)
@@ -10958,7 +14008,10 @@ document.getElementById("targetBrowser").addEventListener("change", function(e) 
   const nextSrc = (!loadedBundleData && nextTgt && nextTgt === currentSourceId)
     ? (currentTargetId && currentTargetId !== nextTgt ? currentTargetId : null)
     : currentSourceId;
-  if (nextSrc !== currentSourceId) initializedSelection = false;
+  if (nextSrc !== currentSourceId) {
+    initializedSelection = false;
+    initializedExtSelection = false;
+  }
   refreshAll(null, nextSrc, nextTgt);
 });
 document.getElementById("zenProfile").addEventListener("change", function(e) {
@@ -10977,6 +14030,9 @@ document.getElementById("toggleMappingBtn").addEventListener("click", function()
 });
 document.getElementById("closeReportBtn").addEventListener("click", function() {
   document.getElementById("reportPanel").hidden = true;
+});
+document.getElementById("openExtGuideBtn").addEventListener("click", function() {
+  window.open("/extensions-guide", "_blank");
 });
 document.getElementById("openTargetBtn").addEventListener("click", async function() {
   if (busy) return;
@@ -10998,6 +14054,15 @@ document.getElementById("openTargetBtn").addEventListener("click", async functio
 
 ["includeLocalStorage", "includeSession", "stripWafCookies", "hideTrackers"].forEach(function(id) {
   document.getElementById(id).addEventListener("change", renderSitesTable);
+});
+document.getElementById("includeExtensions").addEventListener("change", function() {
+  renderExtensionsTable();
+  updateSummaryBar();
+});
+document.getElementById("viewModeTabs").addEventListener("click", function(e) {
+  const btn = e.target.closest(".seg-btn");
+  if (!btn || !btn.dataset.view) return;
+  setViewMode(btn.dataset.view);
 });
 document.getElementById("siteSearch").addEventListener("input", renderSitesTable);
 document.getElementById("searchClearBtn").addEventListener("click", function() {
@@ -11069,15 +14134,97 @@ document.getElementById("sitesBody").addEventListener("click", function(e) {
   }
 });
 
+document.getElementById("extSearch").addEventListener("input", renderExtensionsTable);
+document.getElementById("extSearchClearBtn").addEventListener("click", function() {
+  document.getElementById("extSearch").value = "";
+  renderExtensionsTable();
+});
+document.getElementById("extSort").addEventListener("change", renderExtensionsTable);
+document.getElementById("extFilterTabs").addEventListener("click", function(e) {
+  const btn = e.target.closest(".seg-btn");
+  if (!btn) return;
+  activeExtTab = btn.dataset.extTab || "all";
+  document.querySelectorAll("#extFilterTabs .seg-btn").forEach(function(b) {
+    b.classList.toggle("is-active", b === btn);
+  });
+  renderExtensionsTable();
+});
+document.querySelectorAll("[data-ext-preset]").forEach(function(btn) {
+  btn.addEventListener("click", function() {
+    const mode = btn.dataset.extPreset;
+    if (mode !== "none" && !document.getElementById("includeExtensions").checked) {
+      document.getElementById("includeExtensions").checked = true;
+    }
+    if (mode === "none") selectedExtIds.clear();
+    else if (mode === "cfg") selectedExtIds = new Set(allExtensions.filter(function(e) { return e.can_migrate && e.has_config; }).map(function(e) { return e.ext_key; }));
+    else if (mode === "missing") selectedExtIds = new Set(allExtensions.filter(function(e) { return e.can_migrate && !e.target_installed; }).map(function(e) { return e.ext_key; }));
+    else if (mode === "enabled") selectedExtIds = new Set(allExtensions.filter(function(e) { return e.can_migrate && e.enabled; }).map(function(e) { return e.ext_key; }));
+    renderExtensionsTable();
+  });
+});
+document.getElementById("btnExtSelectVis").addEventListener("click", function() {
+  if (!document.getElementById("includeExtensions").checked) document.getElementById("includeExtensions").checked = true;
+  visibleExtList.forEach(function(e) { if (e.can_migrate) selectedExtIds.add(e.ext_key); });
+  renderExtensionsTable();
+});
+document.getElementById("btnExtInvertVis").addEventListener("click", function() {
+  if (!document.getElementById("includeExtensions").checked) document.getElementById("includeExtensions").checked = true;
+  visibleExtList.forEach(function(e) {
+    if (!e.can_migrate) return;
+    if (selectedExtIds.has(e.ext_key)) selectedExtIds.delete(e.ext_key);
+    else selectedExtIds.add(e.ext_key);
+  });
+  renderExtensionsTable();
+});
+document.getElementById("extMasterCheck").addEventListener("change", function(e) {
+  if (e.target.checked && !document.getElementById("includeExtensions").checked) {
+    document.getElementById("includeExtensions").checked = true;
+  }
+  visibleExtList.forEach(function(ext) {
+    if (!ext.can_migrate) return;
+    if (e.target.checked) selectedExtIds.add(ext.ext_key);
+    else selectedExtIds.delete(ext.ext_key);
+  });
+  renderExtensionsTable();
+});
+document.getElementById("extsBody").addEventListener("click", function(e) {
+  const disc = e.target.closest("[data-ext-disclose]");
+  if (disc) {
+    e.stopPropagation();
+    const ek = disc.getAttribute("data-ext-disclose");
+    if (expandedExtIds.has(ek)) expandedExtIds.delete(ek); else expandedExtIds.add(ek);
+    renderExtensionsTable();
+    return;
+  }
+  const cb = e.target.closest(".ext-row-cb");
+  if (cb) {
+    e.stopPropagation();
+    if (cb.disabled) return;
+    applyExtRangeSelection(Number(cb.dataset.extIdx), cb.checked, e.shiftKey);
+    return;
+  }
+  const row = e.target.closest("tr[data-ext-idx]");
+  if (row) {
+    const idx = Number(row.dataset.extIdx);
+    const ext = visibleExtList[idx];
+    if (!ext || !ext.can_migrate) return;
+    applyExtRangeSelection(idx, !selectedExtIds.has(ext.ext_key), e.shiftKey);
+  }
+});
+
 document.addEventListener("keydown", function(e) {
   const tag = (document.activeElement && document.activeElement.tagName) || "";
   if (e.key === "/" && tag !== "INPUT" && tag !== "SELECT" && tag !== "TEXTAREA") {
     e.preventDefault();
-    document.getElementById("siteSearch").focus();
+    document.getElementById(activeView === "extensions" ? "extSearch" : "siteSearch").focus();
   } else if (e.key === "Escape" && document.activeElement === document.getElementById("siteSearch")) {
     document.getElementById("siteSearch").value = "";
     document.getElementById("siteSearch").blur();
     renderSitesTable();
+  } else if (e.key === "Escape" && document.activeElement === document.getElementById("extSearch")) {
+    document.getElementById("extSearch").value = "";
+    document.getElementById("extSearch").blur();
+    renderExtensionsTable();
   }
 });
 
@@ -11091,6 +14238,7 @@ document.getElementById("swapBrowsersBtn").addEventListener("click", function() 
   if (loadedBundleData) { loadedBundleData = null; loadedBundleName = ""; }
   if (!prevTgt) return;
   initializedSelection = false;
+  initializedExtSelection = false;
   const nextTgt = (prevSrc && prevSrc !== prevTgt) ? prevSrc : null;
   refreshAll(null, prevTgt, nextTgt);
 });
@@ -11104,6 +14252,7 @@ document.getElementById("clearBundleBtn").addEventListener("click", function() {
   const restoredSrc = (lastLocalSourceId && lastLocalSourceId !== keepTgt) ? lastLocalSourceId : null;
   currentSourceId = restoredSrc || "";
   initializedSelection = false;
+  initializedExtSelection = false;
   refreshAll(keepTgt ? document.getElementById("zenProfile").value : null, restoredSrc, keepTgt);
 });
 function arrayBufferToBase64(buf) {
@@ -11147,6 +14296,7 @@ document.getElementById("bundleFileInput").addEventListener("change", function(e
       loadedBundleData = parsed;
       loadedBundleName = f.name;
       initializedSelection = false;
+      initializedExtSelection = false;
       await refreshAll(document.getElementById("zenProfile").value, null, currentTargetId);
       showNotice("ok", "已加载会话文件: " + f.name);
     } catch (err) {
@@ -11163,7 +14313,14 @@ document.getElementById("btnExport").addEventListener("click", async function() 
   const chosen = allSites.filter(function(s) {
     return selectedDomains.has(s.base_domain) && usableCountsForSite(s).total > 0;
   }).map(function(s) { return s.base_domain; });
-  if (!chosen.length) { showNotice("warn", "请先勾选要导出的站点。"); return; }
+  const incExtFlag = document.getElementById("includeExtensions").checked;
+  const chosenExts = incExtFlag
+    ? allExtensions.filter(function(e) { return e.can_migrate && selectedExtIds.has(e.ext_key); }).map(function(e) { return e.ext_key; })
+    : [];
+  if (!chosen.length && !chosenExts.length) {
+    showNotice("warn", "请先勾选要导出的站点或拓展。");
+    return;
+  }
   setBusy(true, "none");
   try {
     const res = await api("/api/export", {
@@ -11172,7 +14329,9 @@ document.getElementById("btnExport").addEventListener("click", async function() 
       arc_profiles: profs,
       selected_base_domains: chosen,
       include_session: document.getElementById("includeSession").checked,
-      include_local_storage: document.getElementById("includeLocalStorage").checked,
+      include_local_storage: chosen.length > 0 && document.getElementById("includeLocalStorage").checked,
+      include_extensions: chosenExts.length > 0,
+      selected_extension_ids: chosenExts,
       strip_waf_cookies: document.getElementById("stripWafCookies").checked,
       auto_link_sso: document.getElementById("autoLinkSso").checked
     });
@@ -11184,7 +14343,10 @@ document.getElementById("btnExport").addEventListener("click", async function() 
     a.click();
     a.remove();
     setTimeout(function() { URL.revokeObjectURL(a.href); }, 1500);
-    showNotice("ok", "已导出 " + chosen.length + " 个站点的会话文件 (" + (res.filename || "json") + ")。");
+    const expDesc = (chosen.length && chosenExts.length)
+      ? (chosen.length + " 个站点与 " + chosenExts.length + " 个拓展/配置")
+      : (chosenExts.length ? (chosenExts.length + " 个拓展及配置") : (chosen.length + " 个站点"));
+    showNotice("ok", "已导出 " + expDesc + " 的便携包 (" + (res.filename || "json") + ")。");
   } catch (err) {
     showNotice("error", err.message);
   } finally {
@@ -11269,8 +14431,11 @@ async function bootWorkbench() {
     await refreshAll(st.target_profile || null, st.source_browser || null, st.target_browser || null);
     if (st.kind === "import" && st.report) {
       const tName = st.target_name || currentTargetName;
-      showNotice("ok", "迁移完成：所选 " + (st.site_count || 0) + " 个站点的 Cookie 与 Local Storage 已写入并通过完整性自检，已自动重启 " + tName + "。");
-      renderReportPanel(st.report, st.site_count || 0);
+      const eCnt = st.ext_count || ((st.report.extension_results || []).length);
+      const sCnt = st.site_count || 0;
+      const scopeDesc = (sCnt > 0 && eCnt > 0) ? (sCnt + " 个站点与 " + eCnt + " 个拓展/配置") : (eCnt > 0 ? (eCnt + " 个拓展及配置") : (sCnt + " 个站点会话"));
+      showNotice("ok", "迁移完成：所选 " + scopeDesc + " 已写入并通过完整性自检，已自动重启 " + tName + "。");
+      renderReportPanel(st.report, sCnt, eCnt);
     } else if (st.kind === "rollback") {
       const tName = st.target_name || currentTargetName;
       showNotice("ok", "已无损恢复至最近备份: " + (st.restored_from || "") + "（已自动重启 " + tName + "）");
@@ -11297,6 +14462,7 @@ def create_gui_http_server(
     rendered_html = GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps(csrf_token)).replace("__TOOL_VERSION__", TOOL_VERSION)
     jobs_lock = threading.Lock()
     completed_jobs: Dict[str, Dict[str, Any]] = {}
+    latest_ext_guide_path: List[Optional[str]] = [None]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -11338,6 +14504,22 @@ def create_gui_http_server(
             req_path = urllib.parse.urlsplit(self.path).path
             if req_path == "/api/health":
                 self._send_json(200, {"ok": True, "app": "browser-sessions", "version": TOOL_VERSION, "pid": os.getpid()})
+                return
+            if req_path == "/extensions-guide":
+                gp = latest_ext_guide_path[0]
+                if gp and Path(gp).is_file():
+                    gbody = Path(gp).read_bytes()
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(gbody)))
+                        self.end_headers()
+                        self.wfile.write(gbody)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+                self.send_error(404)
                 return
             if req_path != "/":
                 self.send_error(404)
@@ -11544,6 +14726,16 @@ def create_gui_http_server(
                         bundle_data=bundle_in,
                     )
                     self._send_json(200, {"sites": [dataclasses.asdict(s) for s in catalog]})
+                elif self.path == "/api/extensions":
+                    src_ep, tgt_ep = _resolve_gui_endpoints()
+                    ext_cat = scan_any_extension_catalog(
+                        src_ep,
+                        source_profile_filters=req.get("arc_profiles") or (),
+                        target_ep=tgt_ep,
+                        target_profile_selector=req.get("zen_profile"),
+                        bundle_data=bundle_in,
+                    )
+                    self._send_json(200, {"extensions": [dataclasses.asdict(e) for e in ext_cat]})
                 elif self.path == "/api/export":
                     if bundle_in:
                         b_dict = bundle_in
@@ -11556,6 +14748,8 @@ def create_gui_http_server(
                             selected_base_domains=req.get("selected_base_domains"),
                             include_session=bool(req.get("include_session", True)),
                             include_local_storage=bool(req.get("include_local_storage", True)),
+                            include_extensions=bool(req.get("include_extensions", False)),
+                            selected_extension_ids=req.get("selected_extension_ids"),
                             strip_waf_cookies=bool(req.get("strip_waf_cookies", True)),
                             auto_link_sso=bool(req.get("auto_link_sso", True)),
                         )
@@ -11576,8 +14770,11 @@ def create_gui_http_server(
                     self._send_json(200, {"bundle": _encode_bundle_obj(decoded_b)})
                 elif self.path == "/api/import":
                     sel_bds = req.get("selected_base_domains")
+                    sel_exts = req.get("selected_extension_ids")
                     inc_ck = req.get("include_cookies")
                     inc_ls = req.get("include_local_storage")
+                    inc_ext = bool(req.get("include_extensions"))
+                    inst_miss_ext = bool(req.get("install_missing_extensions", True))
                     st_waf = req.get("strip_waf_cookies")
                     lnk_sso = req.get("auto_link_sso")
                     relaunch_flag = req.get("relaunch_target")
@@ -11593,6 +14790,7 @@ def create_gui_http_server(
                         srv_port = int(self.server.server_address[1])
                         reopen_url = f"http://127.0.0.1:{srv_port}/?job={job_id}"
                         site_cnt = len(sel_bds) if isinstance(sel_bds, list) else 0
+                        ext_cnt = len(sel_exts) if (inc_ext and isinstance(sel_exts, list)) else 0
                         with jobs_lock:
                             if len(completed_jobs) >= 16:
                                 completed_jobs.pop(next(iter(completed_jobs)), None)
@@ -11604,6 +14802,7 @@ def create_gui_http_server(
                                 "target_browser": tgt_ep_pre.browser_id,
                                 "target_profile": req.get("zen_profile"),
                                 "site_count": site_cnt,
+                                "ext_count": ext_cnt,
                             }
 
                         def _bg_import() -> None:
@@ -11621,6 +14820,9 @@ def create_gui_http_server(
                                     include_cookies=True if inc_ck is None else bool(inc_ck),
                                     include_session=bool(req.get("include_session")),
                                     include_local_storage=True if inc_ls is None else bool(inc_ls),
+                                    include_extensions=inc_ext,
+                                    selected_extension_ids=sel_exts if sel_exts is not None else None,
+                                    install_missing_extensions=inst_miss_ext,
                                     strip_waf_cookies=True if st_waf is None else bool(st_waf),
                                     auto_link_sso=True if lnk_sso is None else bool(lnk_sso),
                                     partitioned_mode=req.get("partitioned_mode") or "convert",
@@ -11630,6 +14832,8 @@ def create_gui_http_server(
                                     open_target_after=bool(req.get("open_target_after")),
                                     target_reopen_url=reopen_url,
                                 )
+                                if r_bg.pending_extension_guide:
+                                    latest_ext_guide_path[0] = r_bg.pending_extension_guide
                                 rep_dict = {
                                     "dry_run": r_bg.dry_run,
                                     "zen_schema_version": r_bg.zen_schema_version,
@@ -11640,6 +14844,8 @@ def create_gui_http_server(
                                     "target_relaunched": r_bg.target_relaunched,
                                     "totals": r_bg.summary_totals(),
                                     "profile_stats": [dataclasses.asdict(s) for s in r_bg.profile_stats],
+                                    "extension_results": r_bg.extension_results,
+                                    "has_extension_guide": bool(r_bg.pending_extension_guide),
                                 }
                                 with jobs_lock:
                                     completed_jobs[job_id] = {
@@ -11650,6 +14856,7 @@ def create_gui_http_server(
                                         "target_browser": tgt_ep_pre.browser_id,
                                         "target_profile": r_bg.zen_profile or req.get("zen_profile"),
                                         "site_count": site_cnt,
+                                        "ext_count": ext_cnt,
                                         "report": rep_dict,
                                     }
                             except Exception as bg_exc:
@@ -11679,6 +14886,9 @@ def create_gui_http_server(
                         include_cookies=True if inc_ck is None else bool(inc_ck),
                         include_session=bool(req.get("include_session")),
                         include_local_storage=True if inc_ls is None else bool(inc_ls),
+                        include_extensions=inc_ext,
+                        selected_extension_ids=sel_exts if sel_exts is not None else None,
+                        install_missing_extensions=inst_miss_ext,
                         strip_waf_cookies=True if st_waf is None else bool(st_waf),
                         auto_link_sso=True if lnk_sso is None else bool(lnk_sso),
                         partitioned_mode=req.get("partitioned_mode") or "convert",
@@ -11687,6 +14897,8 @@ def create_gui_http_server(
                         relaunch_target=do_relaunch,
                         open_target_after=bool(req.get("open_target_after")),
                     )
+                    if rep.pending_extension_guide:
+                        latest_ext_guide_path[0] = rep.pending_extension_guide
                     self._send_json(
                         200,
                         {
@@ -11699,6 +14911,8 @@ def create_gui_http_server(
                             "target_relaunched": rep.target_relaunched,
                             "totals": rep.summary_totals(),
                             "profile_stats": [dataclasses.asdict(s) for s in rep.profile_stats],
+                            "extension_results": rep.extension_results,
+                            "has_extension_guide": bool(rep.pending_extension_guide),
                         },
                     )
                 elif self.path == "/api/rollback":
@@ -11903,7 +15117,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sites.add_argument("--limit", type=int, default=60, help="终端表格最多显示行数 (0 表示不限制，默认 60)")
     p_sites.add_argument("--json", action="store_true", help="以 JSON 输出站点目录（不含任何敏感值）")
 
-    p_imp = sub.add_parser("import", help="读取来源浏览器或会话包的 Cookie 与 Local Storage 并按条件导入到目标浏览器")
+    p_exts = sub.add_parser("extensions", help="免钥匙串列出来源浏览器或会话包内的已安装拓展、本地配置键数与跨端匹配安装方案")
+    p_exts.add_argument("--only-with-config", action="store_true", help="仅显示含有本地配置 (storage.local / sync / IndexedDB) 的拓展")
+    p_exts.add_argument("--missing-in-target", action="store_true", help="仅显示目标浏览器尚未安装的拓展")
+    p_exts.add_argument("--search", help="按拓展名称或 ID 过滤")
+    p_exts.add_argument("--json", action="store_true", help="以 JSON 输出拓展目录")
+
+    p_imp = sub.add_parser("import", help="读取来源浏览器或会话包的 Cookie、Local Storage 及拓展+配置并导入目标浏览器")
     p_imp.add_argument("--dry-run", action="store_true", help="仅在内存中预演解密与冲突统计，不写入目标浏览器")
     p_imp.add_argument("--yes", "-y", action="store_true", help="跳过交互确认直接执行")
     p_imp.add_argument("--quit-target", "--quit-zen", dest="quit_zen", action="store_true", help="若目标浏览器正在运行，先自动优雅退出并在导入完成后自动重启")
@@ -11930,9 +15150,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--no-sso-link", action="store_true", help="按 --domain 过滤时禁止自动联动 SSO 关联认证主域（如 chatgpt.com <-> openai.com）")
     p_imp.add_argument("--session-ttl-hours", type=float, default=24.0, help="会话 Cookie 的缓冲有效期小时数")
     p_imp.add_argument("--partitioned", choices=("convert", "skip"), default="convert", help="CHIPS 分区 Cookie 处理方式")
+    p_imp.add_argument("--include-extensions", "--with-extensions", dest="include_extensions", action="store_true", help="一键同步导入拓展本体与对应的本地配置 (storage.local / sync / Stylus & Violentmonkey 脚本库)")
+    p_imp.add_argument("--only-extensions", action="store_true", help="仅导入拓展与对应配置（跳过站点 Cookie 与网页 Local Storage，不触发钥匙串）")
+    p_imp.add_argument("--extension", action="append", default=[], help="仅导入指定 ID 或名称的拓展 (可重复或逗号分隔)")
+    p_imp.add_argument("--no-extension-install", action="store_true", help="仅同步目标浏览器已安装拓展的配置，不自动安装缺失拓展包")
     p_imp.add_argument("--json", action="store_true", help="以 JSON 输出导入统计报告（不含任何敏感值）")
 
-    p_exp = sub.add_parser("export", help="将任意 Chromium 或 Firefox/Gecko 浏览器的登录会话导出为便携文件 (.json / .psb)")
+    p_exp = sub.add_parser("export", help="将任意 Chromium 或 Firefox/Gecko 浏览器的登录会话与拓展配置导出为便携文件 (.json / .psb)")
     p_exp.add_argument("--output", "-o", required=True, help="导出文件路径 (如 sessions.json)")
     p_exp.add_argument("--source-profile", "--arc-profile", dest="arc_profile", action="append", default=[], help="仅导出指定来源 Profile")
     p_exp.add_argument("--domain", action="append", default=[], help="仅导出匹配的站点域名")
@@ -11942,6 +15166,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--no-session", action="store_true", help="排除无固定过期时间的会话级记录")
     p_exp.add_argument("--no-cookies", action="store_true", help="跳过 HTTP Cookie")
     p_exp.add_argument("--no-local-storage", action="store_true", help="跳过 Local Storage 与 Firebase IDB")
+    p_exp.add_argument("--include-extensions", "--with-extensions", dest="include_extensions", action="store_true", help="连同已安装拓展与对应配置一并导出到便携文件")
+    p_exp.add_argument("--only-extensions", action="store_true", help="仅导出拓展与对应配置（不含网页 Cookie/LS）")
+    p_exp.add_argument("--extension", action="append", default=[], help="仅导出指定 ID 或名称的拓展 (可重复或逗号分隔)")
     p_exp.add_argument("--keep-waf-cookies", action="store_true", help="保留瞬态 WAF 记录")
     p_exp.add_argument("--no-sso-link", action="store_true", help="禁止自动联动 SSO 关联主域")
 
@@ -12167,6 +15394,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             return 0
 
+        if args.command == "extensions":
+            b_in = deserialize_session_bundle_bytes(Path(args.from_bundle).expanduser().read_bytes(), passphrase=args.bundle_passphrase) if args.from_bundle else None
+            if b_in:
+                s_ep = None
+                try:
+                    t_ep = resolve_any_endpoint(args.zen, prefer_engine="gecko")
+                except MigrationError:
+                    t_ep = None
+            else:
+                try:
+                    s_ep, t_ep = _resolve_cli_pair(args.arc, args.zen)
+                except MigrationError:
+                    s_ep = resolve_any_endpoint(args.arc, for_source=True)
+                    t_ep = None
+            ext_cat = scan_any_extension_catalog(s_ep, target_ep=t_ep, target_profile_selector=args.zen_profile, bundle_data=b_in)
+            if args.only_with_config:
+                ext_cat = [e for e in ext_cat if e.has_config]
+            if args.missing_in_target:
+                ext_cat = [e for e in ext_cat if not e.target_installed]
+            if args.search:
+                kw = args.search.strip().lower()
+                ext_cat = [e for e in ext_cat if kw in e.name.lower() or kw in e.source_id.lower() or (e.target_id and kw in e.target_id.lower())]
+            if args.json:
+                print(json.dumps([dataclasses.asdict(e) for e in ext_cat], indent=2, ensure_ascii=False))
+            else:
+                print_extensions_table(
+                    ext_cat,
+                    source_name=(s_ep.display_name if s_ep else "会话包"),
+                    target_name=(t_ep.display_name if t_ep else "目标"),
+                )
+            return 0
+
         if args.command == "import":
             cmap = parse_container_map_arg(args.container_map)
             domains: List[str] = []
@@ -12181,6 +15440,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if confirm not in ("y", "yes"):
                     print("已取消。")
                     return 0
+
+            ext_filters: List[str] = [x.strip() for item in args.extension for x in item.split(",") if x.strip()]
+            inc_exts_cli = bool(args.include_extensions or args.only_extensions or ext_filters)
+            inc_ck_cli = False if args.only_extensions else (not args.no_cookies)
+            inc_ls_cli = False if args.only_extensions else (not args.no_local_storage)
 
             b_in = deserialize_session_bundle_bytes(Path(args.from_bundle).expanduser().read_bytes(), passphrase=args.bundle_passphrase) if args.from_bundle else None
             rep = run_cookie_migration(
@@ -12197,9 +15461,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 single_container=args.single_container,
                 auto_create_containers=not args.no_auto_containers,
                 conflict_policy=args.conflict,
-                include_cookies=not args.no_cookies,
+                include_cookies=inc_ck_cli,
                 include_session=args.include_session,
-                include_local_storage=not args.no_local_storage,
+                include_local_storage=inc_ls_cli,
+                include_extensions=inc_exts_cli,
+                selected_extension_ids=(ext_filters if ext_filters else None),
+                install_missing_extensions=not args.no_extension_install,
                 strip_waf_cookies=not args.keep_waf_cookies,
                 auto_link_sso=not args.no_sso_link,
                 session_ttl_hours=args.session_ttl_hours,
@@ -12224,6 +15491,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             "target_relaunched": rep.target_relaunched,
                             "totals": rep.summary_totals(),
                             "profile_stats": [dataclasses.asdict(s) for s in rep.profile_stats],
+                            "extension_results": rep.extension_results,
                         },
                         indent=2,
                         ensure_ascii=False,
@@ -12236,6 +15504,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "export":
             domains_e = [x.strip() for item in args.domain for x in item.split(",") if x.strip()]
             excl_e = [x.strip() for item in args.exclude_domain for x in item.split(",") if x.strip()]
+            ext_e = [x.strip() for item in args.extension for x in item.split(",") if x.strip()]
+            inc_ext_e = bool(args.include_extensions or args.only_extensions or ext_e)
             b_dict = export_sessions_to_bundle_dict(
                 source_selector=args.arc,
                 source_profile_filters=args.arc_profile,
@@ -12243,9 +15513,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 exclude_domain_filters=excl_e,
                 only_auth_sites=args.only_auth_sites,
                 skip_tracker_domains=args.skip_trackers,
-                include_cookies=not args.no_cookies,
+                include_cookies=False if args.only_extensions else (not args.no_cookies),
                 include_session=not args.no_session,
-                include_local_storage=not args.no_local_storage,
+                include_local_storage=False if args.only_extensions else (not args.no_local_storage),
+                include_extensions=inc_ext_e,
+                selected_extension_ids=(ext_e if ext_e else None),
                 strip_waf_cookies=not args.keep_waf_cookies,
                 auto_link_sso=not args.no_sso_link,
             )
@@ -12253,7 +15525,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             p_cnt = len(b_dict.get("profiles") or [])
             ck_cnt = sum(len(p.get("cookies") or []) for p in (b_dict.get("profiles") or []))
             ls_cnt = sum(len(p.get("local_storage") or {}) for p in (b_dict.get("profiles") or []))
-            print(f"已导出会话包 ({p_cnt} 个配置, {ck_cnt} 条记录, {ls_cnt} 个 LS 源): {saved_p}")
+            ext_cnt = len(b_dict.get("extensions") or [])
+            ext_tag = f", {ext_cnt} 个拓展+配置" if ext_cnt else ""
+            print(f"已导出会话包 ({p_cnt} 个配置, {ck_cnt} 条记录, {ls_cnt} 个 LS 源{ext_tag}): {saved_p}")
             return 0
 
         if args.command == "rollback":
