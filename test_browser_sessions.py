@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.3")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.3")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.4")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.4")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.3", html)
+            self.assertIn("v0.2.4", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.3")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.3")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.4")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.4")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -2031,8 +2031,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         ldb_dir = disc_def / "Local Storage" / "leveldb"
         ldb_dir.mkdir(parents=True, exist_ok=True)
 
-        uid = "1086556679329558568"
-        real_tok = "MTA4NjU1NjY3OTMyOTU1ODU2OA.Gabcde.valid_secret_signature_token_12345"
+        uid = "1000000000000000001"
+        real_tok = "mock_discord_auth_fixture_value_for_unit_test_01"
         multi_logged_in = json.dumps({"_state": {"users": [{"id": uid, "tokenStatus": 2}]}, "_version": 2})
 
         def _ls_key(k: str) -> bytes:
@@ -2099,7 +2099,9 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             conflict_policy="overwrite",
             now_us=now_us + 10,
         )
-        self.assertFalse((disc_odir / "ls" / "usage").exists())
+        self.assertTrue((disc_odir / "ls" / "usage").is_file())
+        self.assertEqual((disc_odir / "ls" / "usage").read_bytes()[:4], b"\x42\x0a\x42\x0a")
+        self.assertEqual(len((disc_odir / "ls" / "usage").read_bytes()), 12)
         self.assertFalse((disc_odir / "cache").exists())
         zen_ls_after, _ = mod.read_gecko_profile_local_storage(self.zen_prof_dir, use_cache=False)
         self.assertEqual(json.loads(zen_ls_after[0]["https://discord.com"]["token"]), real_tok)
@@ -2273,6 +2275,196 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             finally:
                 c_chk.close()
         self.assertEqual(mod.read_gecko_extension_config(self.zen_prof_dir, "legacy@migrated.local")["storage_local"], {"savedRule": {"ok": 42}})
+
+    def test_discord_splash_hang_fixes_cache2_quota_partitioned_waf_and_macos_launch(self) -> None:
+        # 1. Seed storage.sqlite with cache.valid = 1 and existing https://discord.com row (with stale C196608)
+        st_db = self.zen_prof_dir / "storage.sqlite"
+        sc = sqlite3.connect(str(st_db))
+        sc.executescript(
+            """
+            DROP TABLE IF EXISTS origin;
+            DROP TABLE IF EXISTS repository;
+            DROP TABLE IF EXISTS cache;
+            DROP TABLE IF EXISTS database;
+            CREATE TABLE database (cache_version INTEGER NOT NULL DEFAULT 4);
+            INSERT INTO database VALUES (4);
+            CREATE TABLE cache (valid INTEGER NOT NULL DEFAULT 0, build_id TEXT NOT NULL DEFAULT '');
+            INSERT INTO cache VALUES (1, '20261219014157');
+            CREATE TABLE repository (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+            INSERT INTO repository VALUES (0, 'persistent'), (1, 'temporary'), (2, 'default'), (3, 'private');
+            CREATE TABLE origin (
+                repository_id INTEGER NOT NULL,
+                suffix TEXT,
+                group_ TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                client_usages TEXT NOT NULL,
+                usage INTEGER NOT NULL,
+                last_access_time INTEGER NOT NULL,
+                last_maintenance_date INTEGER NOT NULL,
+                metadata_flags INTEGER NOT NULL,
+                PRIMARY KEY (repository_id, origin)
+            );
+            INSERT INTO origin VALUES (2, '', 'discord.com', 'https://discord.com', 'C196608 L1024', 197632, 100, 20805, 3);
+            """
+        )
+        sc.commit()
+        sc.close()
+
+        disc_origin_dir = self.zen_prof_dir / "storage" / "default" / "https+++discord.com"
+        (disc_origin_dir / "cache").mkdir(parents=True, exist_ok=True)
+        (disc_origin_dir / "cache" / "caches.sqlite").write_bytes(b"stale_libdiscore_cache")
+        (disc_origin_dir / "idb").mkdir(parents=True, exist_ok=True)
+        (disc_origin_dir / "idb" / "stale.sqlite").write_bytes(b"stale_discord_idb")
+
+        # 2. Seed partitioned CHIPS cf_clearance & __cf_bm in Zen cookies.sqlite
+        ck_conn = sqlite3.connect(str(self.zen_prof_dir / "cookies.sqlite"))
+        mod._ensure_moz_cookies_initialized(ck_conn)
+        now_ms = int((time.time() + 3600) * 1000)
+        ck_conn.execute(
+            "INSERT OR REPLACE INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, sameSite, schemeMap, updateTime) "
+            "VALUES ('^partitionKey=%28https%2Cdiscord.com%29', 'cf_clearance', 'stale_part_cf', '.discord.com', '/', ?, 80, 8001, 1, 1, 0, 2, 80)",
+            (now_ms,),
+        )
+        ck_conn.execute(
+            "INSERT OR REPLACE INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, sameSite, schemeMap, updateTime) "
+            "VALUES ('^partitionKey=%28https%2Cdiscord.com%29', '__cf_bm', 'stale_part_bm', '.discordapp.com', '/', ?, 81, 8002, 1, 1, 0, 2, 81)",
+            (now_ms,),
+        )
+        ck_conn.execute(
+            "INSERT OR REPLACE INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, sameSite, schemeMap, updateTime) "
+            "VALUES ('', '__dcfduid', 'keep_discord_cookie', 'discord.com', '/', ?, 82, 8003, 1, 1, 1, 2, 82)",
+            (now_ms,),
+        )
+        ck_conn.commit()
+        ck_conn.close()
+
+        # 3. Seed LocalCache/cache2/entries with stale Discord HTML + partitioned discordapp + unrelated github entry
+        local_c2 = self.zen_prof_dir.parent / "Caches" / self.zen_prof_dir.name / "cache2" / "entries"
+        local_c2.mkdir(parents=True, exist_ok=True)
+
+        def _write_fake_cache2_entry(fname: str, body: bytes, key_bytes: bytes) -> Path:
+            p = local_c2 / fname
+            meta = b"\x00" * 36 + key_bytes + b"\x00response-head\x00HTTP/2 200 \r\ncache-control: private\r\n\x00"
+            p.write_bytes(body + meta + struct.pack(">I", len(body)))
+            return p
+
+        e_disc = _write_fake_cache2_entry("BD8BF9D2323A0000000000000000000000000001", b"<html>injected</html>", b":https://discord.com/channels/@me")
+        e_cdn = _write_fake_cache2_entry("BD8BF9D2323A0000000000000000000000000002", b"asset_bytes", b"O^partitionKey=%28https%2Cdiscord.com%29:https://cdn.discordapp.com/assets/a.js")
+        e_gh = _write_fake_cache2_entry("BD8BF9D2323A0000000000000000000000000003", b"github_ok", b":https://github.com/dashboard")
+
+        alt_svc = self.zen_prof_dir / "AlternateServices.txt"
+        alt_svc.write_text("0\tdiscord.com:443\th3:443\n0\tgithub.com:443\th3:443\n", encoding="utf-8")
+
+        # 4. Build Chromium source with Discord auth + Chromium-bound keys that must be stripped
+        disc_src = self.root / "ArcDiscordV24"
+        disc_def = disc_src / "User Data" / "Default"
+        (disc_def / "Network").mkdir(parents=True, exist_ok=True)
+        (disc_src / "User Data" / "Local State").write_text(json.dumps({"profile": {"info_cache": {"Default": {"name": "Default"}}}}), encoding="utf-8")
+        c_arc = sqlite3.connect(str(disc_def / "Network" / "Cookies"))
+        mod._ensure_chromium_cookies_initialized(c_arc)
+        c_arc.close()
+
+        uid = "1000000000000000002"
+        tok_val = "mock_discord_auth_fixture_value_for_unit_test_02"
+        ls_dir = disc_def / "Local Storage" / "leveldb"
+        ls_dir.mkdir(parents=True, exist_ok=True)
+        b_disc, s_disc = mod.build_leveldb_write_batches(
+            [
+                (b"VERSION", b"1"),
+                (b"_https://discord.com\x00\x01token", mod.encode_chromium_domstorage_string(json.dumps(tok_val))),
+                (b"_https://discord.com\x00\x01tokens", mod.encode_chromium_domstorage_string(json.dumps({uid: tok_val}))),
+                (b"_https://discord.com\x00\x01user_id_cache", mod.encode_chromium_domstorage_string(json.dumps(uid))),
+                (
+                    b"_https://discord.com\x00\x01MultiAccountStore",
+                    mod.encode_chromium_domstorage_string(json.dumps({"_state": {"users": [{"id": uid, "tokenStatus": 2}]}}, separators=(",", ":"))),
+                ),
+                (b"_https://discord.com\x00\x01deviceProperties", mod.encode_chromium_domstorage_string(json.dumps({"os": "Mac OS X", "browser": "Chrome"}))),
+                (b"_https://discord.com\x00\x01devicePropertiesVersion", mod.encode_chromium_domstorage_string("1")),
+                (b"_https://discord.com\x00\x01gateway_encoding_override", mod.encode_chromium_domstorage_string('"etf"')),
+                (b"_https://discord.com\x00\x01ApexExperimentStore", mod.encode_chromium_domstorage_string('{"chromium":1}')),
+                (b"_https://discord.com\x00\x01DerivedQosDataStore", mod.encode_chromium_domstorage_string('{"qos":1}')),
+                (b"_https://discord.com\x00\x01UserSettingsProtoStore-Cache", mod.encode_chromium_domstorage_string('{"proto":1}')),
+                (b"_https://discord.com\x00\x01UIStore", mod.encode_chromium_domstorage_string('{"sidebar":true}')),
+            ],
+            start_seq=10,
+        )
+        (ls_dir / "000003.log").write_bytes(b_disc)
+        (ls_dir / "MANIFEST-000001").write_bytes(
+            mod.build_leveldb_manifest_bytes("leveldb.BytewiseComparator", log_num=3, next_file_num=4, last_seq=s_disc)
+        )
+        (ls_dir / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+
+        # Run with --no-cookies (include_cookies=False) to verify WAF + cache2 + LS + QuotaManager all execute cleanly!
+        mod.run_universal_session_migration(
+            source_selector=str(disc_src),
+            target_selector=str(self.zen_root),
+            domain_filters=["discord.com"],
+            include_cookies=False,
+            include_local_storage=True,
+            include_extensions=False,
+            strip_waf_cookies=True,
+            dry_run=False,
+        )
+
+        # Verify cache2 surgical eviction & AlternateServices cleanup
+        self.assertFalse(e_disc.exists())
+        self.assertFalse(e_cdn.exists())
+        self.assertTrue(e_gh.exists())
+        self.assertEqual(alt_svc.read_text(encoding="utf-8").strip(), "0\tgithub.com:443\th3:443")
+
+        # Verify stale Discord CacheStorage & IDB removed and QuotaManager cache.valid stayed 1!
+        self.assertFalse((disc_origin_dir / "cache").exists())
+        self.assertFalse((disc_origin_dir / "idb").exists())
+        sc_after = sqlite3.connect(str(st_db))
+        try:
+            self.assertEqual(sc_after.execute("SELECT valid FROM cache").fetchone()[0], 1)
+            cu_val, u_val = sc_after.execute("SELECT client_usages, usage FROM origin WHERE origin='https://discord.com'").fetchone()
+            self.assertNotIn("C", cu_val)
+            self.assertIn("L", cu_val)
+            self.assertGreater(u_val, 0)
+        finally:
+            sc_after.close()
+
+        # Verify partitioned cf_clearance & __cf_bm purged while __dcfduid kept
+        ck_after = sqlite3.connect(str(self.zen_prof_dir / "cookies.sqlite"))
+        try:
+            rem_names = [r[0] for r in ck_after.execute("SELECT name FROM moz_cookies WHERE host LIKE '%discord%'").fetchall()]
+            self.assertEqual(rem_names, ["__dcfduid"])
+        finally:
+            ck_after.close()
+
+        # Verify Discord LS cross-engine sanitization kept auth & UIStore while stripping Chrome-bound keys
+        ls_after = sqlite3.connect(str(disc_origin_dir / "ls" / "data.sqlite"))
+        try:
+            keys_after = {r[0] for r in ls_after.execute("SELECT key FROM data").fetchall()}
+            self.assertIn("token", keys_after)
+            self.assertIn("tokens", keys_after)
+            self.assertIn("user_id_cache", keys_after)
+            self.assertIn("MultiAccountStore", keys_after)
+            self.assertIn("UIStore", keys_after)
+            for forbidden in ("deviceProperties", "devicePropertiesVersion", "gateway_encoding_override", "ApexExperimentStore", "DerivedQosDataStore", "UserSettingsProtoStore-Cache"):
+                self.assertNotIn(forbidden, keys_after)
+        finally:
+            ls_after.close()
+
+        # Verify brand-new origin not in storage.sqlite DOES invalidate cache.valid -> 0
+        new_spec = mod.build_gecko_origin_spec("https://brandnew-site.example", 0)
+        assert new_spec is not None
+        zp = mod.discover_zen_profiles(self.zen_root)[0]
+        mod.apply_local_storage_to_zen(zp, [([(new_spec, {"k": "v"}, 100)], mod.ProfileImportStats("Default", "Default", 0, "Personal"))], now_us=200, dry_run=False)
+        sc_new = sqlite3.connect(str(st_db))
+        try:
+            self.assertEqual(sc_new.execute("SELECT valid FROM cache").fetchone()[0], 0)
+        finally:
+            sc_new.close()
+
+        # Verify macOS inner Mach-O executable resolves to .app bundle for /usr/bin/open -a
+        fake_bundle = self.root / "ZenTest.app" / "Contents" / "MacOS"
+        fake_bundle.mkdir(parents=True, exist_ok=True)
+        fake_bin = fake_bundle / "zen"
+        fake_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+        extracted = mod._extract_outermost_macos_app_bundle(str(fake_bin))
+        self.assertEqual(extracted, self.root / "ZenTest.app")
 
 
 if __name__ == "__main__":

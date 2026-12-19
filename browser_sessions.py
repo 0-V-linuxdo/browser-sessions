@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.2.3"
+TOOL_VERSION = "0.2.4"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -309,6 +309,7 @@ SSO_TIER1_COHORT_GROUPS: Tuple[Tuple[str, ...], ...] = (
     ("wikipedia.org", "wikimedia.org", "wikidata.org"),
     ("facebook.com", "messenger.com"),
     ("instagram.com", "threads.net", "threads.com"),
+    ("discord.com", "discordapp.com", "discord.gg"),
 )
 
 SSO_TIER2_COHORT_GROUPS: Tuple[Tuple[str, ...], ...] = (
@@ -1195,6 +1196,39 @@ _DISCORD_LDB_PREFIXES: Tuple[bytes, ...] = (
     b"_https://ptb.discord.com\x00",
     b"_https://canary.discord.com\x00",
 )
+_DISCORD_ENGINE_BOUND_LS_KEYS: Set[str] = {
+    "deviceProperties",
+    "devicePropertiesVersion",
+    "gateway_encoding_override",
+    "GatewayEncodingStore",
+    "DerivedQosDataStore",
+    "ApexExperimentStore",
+    "UserSettingsProtoStore-Cache",
+    "stylebot-cache",
+    "ljs-hide",
+}
+
+
+def _sanitize_discord_cross_engine_ls(kv: Dict[str, str], target_engine: str) -> Dict[str, str]:
+    """Strip engine-bound Discord super-properties, gateway encoding overrides, and libdiscore
+    experiment/QoS caches when migrating across browser engines (e.g. Chromium -> Gecko or
+    Gecko -> Chromium) while preserving authentication (`token`, `tokens`, `user_id_cache`,
+    `MultiAccountStore`, `email_cache`) and user UI preferences."""
+    if not kv:
+        return kv
+    raw_dp = kv.get("deviceProperties") or ""
+    is_cross_engine = True
+    if raw_dp:
+        low_dp = raw_dp.lower()
+        if target_engine == "gecko" and '"firefox"' in low_dp:
+            is_cross_engine = False
+        elif target_engine == "chromium" and ('"chrome"' in low_dp or '"chromium"' in low_dp):
+            is_cross_engine = False
+    always_strip = {"gateway_encoding_override", "stylebot-cache", "ljs-hide"}
+    keys_to_drop = _DISCORD_ENGINE_BOUND_LS_KEYS if is_cross_engine else always_strip
+    if not any(k in kv for k in keys_to_drop):
+        return kv
+    return {k: v for k, v in kv.items() if k not in keys_to_drop}
 
 
 def _extract_active_discord_user_id(kv: Dict[str, str]) -> Optional[str]:
@@ -1532,6 +1566,7 @@ def apply_local_storage_to_zen(
     dry_run: bool = False,
 ) -> None:
     wrote_any_origin = False
+    written_dir_names: List[str] = []
     default_storage_root = zen_profile.path / "storage" / "default"
 
     for origin_entries, stats in ls_batches:
@@ -1592,10 +1627,12 @@ def apply_local_storage_to_zen(
                     if ex_tok and (ex_uid in (None, inc_uid)):
                         kv_items = dict(kv_items)
                         kv_items["token"] = json.dumps(ex_tok)
-                        if "tokens" in existing_discord_auth and "tokens" not in kv_items:
+                        if "tokens" in existing_discord_auth and kv_items.get("tokens") in (None, "", "{}"):
                             kv_items["tokens"] = existing_discord_auth["tokens"]
 
             atomic_replace = conflict_policy in ("overwrite", "newer")
+            if orig_host in _DISCORD_WEB_HOSTS and atomic_replace:
+                kv_items = _sanitize_discord_cross_engine_ls(kv_items, "gecko")
             added = 0
             updated = 0
             skipped = 0
@@ -1682,8 +1719,13 @@ def apply_local_storage_to_zen(
 
             for stale_sidecar in ("-wal", "-shm", "-journal"):
                 Path(str(ls_db) + stale_sidecar).unlink(missing_ok=True)
-            for stale_usage in ("usage", "usage-journal"):
-                (ls_dir / stale_usage).unlink(missing_ok=True)
+            (ls_dir / "usage-journal").unlink(missing_ok=True)
+            usage_file = ls_dir / "usage"
+            tmp_usage = ls_dir / f".usage.tmp-{os.getpid()}"
+            tmp_usage.write_bytes(b"\x42\x0a\x42\x0a" + struct.pack(">q", max(0, int(total_usage))))
+            if os.name != "nt":
+                tmp_usage.chmod(0o600)
+            os.replace(tmp_usage, usage_file)
             if os.name != "nt" and ls_db.is_file():
                 ls_db.chmod(0o600)
 
@@ -1691,6 +1733,9 @@ def apply_local_storage_to_zen(
                 disc_cache_dir = origin_dir / "cache"
                 if disc_cache_dir.is_dir():
                     shutil.rmtree(disc_cache_dir, ignore_errors=True)
+                disc_idb_dir = origin_dir / "idb"
+                if disc_idb_dir.is_dir():
+                    shutil.rmtree(disc_idb_dir, ignore_errors=True)
 
             if atomic_replace and orig_host == "web.telegram.org":
                 tg_idb_dir = origin_dir / "idb"
@@ -1709,23 +1754,10 @@ def apply_local_storage_to_zen(
                         stats.telegram_idb_cleaned += 1
 
             wrote_any_origin = True
+            written_dir_names.append(spec.dir_name)
 
     if wrote_any_origin and not dry_run:
-        storage_db = zen_profile.path / "storage.sqlite"
-        if storage_db.is_file():
-            sconn = sqlite3.connect(str(storage_db), timeout=10.0)
-            try:
-                scur = sconn.cursor()
-                scur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='cache'")
-                if scur.fetchone() is not None:
-                    scur.execute("UPDATE cache SET valid = 0 WHERE valid != 0")
-                    sconn.commit()
-                try:
-                    sconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                except sqlite3.Error:
-                    pass
-            finally:
-                sconn.close()
+        _sync_zen_storage_sqlite_origins(zen_profile, written_dir_names, now_us=now_us)
 
 
 # ---------------------------------------------------------------------------
@@ -2515,22 +2547,207 @@ def _ensure_gecko_origin_metadata_v2(origin_dir: Path, spec: GeckoOriginSpec, no
         os.replace(tmp, mv2_path)
 
 
-def _invalidate_zen_storage_sqlite_cache(zen_profile: ZenProfileInfo) -> None:
-    storage_db = zen_profile.path / "storage.sqlite"
-    if storage_db.is_file():
-        sconn = sqlite3.connect(str(storage_db), timeout=10.0)
+def _extract_full_origin_from_gecko_origin_dir(origin_dir: Path) -> str:
+    mv2 = origin_dir / ".metadata-v2"
+    if mv2.is_file():
         try:
-            scur = sconn.cursor()
-            scur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='cache'")
-            if scur.fetchone() is not None:
-                scur.execute("UPDATE cache SET valid = 0 WHERE valid != 0")
-                sconn.commit()
+            raw = mv2.read_bytes()
+            # Layout: [8B ts][1B persisted][4B r1][4B r2][4B sfx_len][sfx][4B grp_len][grp][4B orig_len][orig]
+            pos = 17
+            for idx in range(3):
+                if pos + 4 > len(raw):
+                    break
+                slen = struct.unpack_from(">I", raw, pos)[0]
+                pos += 4
+                if pos + slen > len(raw):
+                    break
+                seg = raw[pos : pos + slen]
+                pos += slen
+                if idx == 2:
+                    dec = seg.decode("utf-8", errors="ignore").strip()
+                    if dec:
+                        return dec
+        except Exception:
+            pass
+    dname = origin_dir.name
+    if "+++" in dname:
+        scheme, _, rest = dname.partition("+++")
+        host_part, sep, attr_part = rest.partition("^")
+        if host_part.startswith("[") and "]" in host_part:
+            rb = host_part.index("]")
+            h_clean = host_part[: rb + 1].replace("+", ":")
+            p_rest = host_part[rb + 1 :]
+            if p_rest.startswith("+") and p_rest[1:].isdigit():
+                host_fmt = f"{h_clean}:{p_rest[1:]}"
+            else:
+                host_fmt = h_clean
+        else:
+            hp = host_part.split("+", 1)
+            host_fmt = f"{hp[0]}:{hp[1]}" if len(hp) == 2 and hp[1].isdigit() else hp[0]
+        return f"{scheme}://{host_fmt}{sep}{attr_part}" if sep else f"{scheme}://{host_fmt}"
+    return dname
+
+
+def _sync_zen_storage_sqlite_origins(
+    zen_profile: ZenProfileInfo,
+    touched_dir_names: Sequence[str],
+    *,
+    now_us: Optional[int] = None,
+) -> bool:
+    """Update existing origin usage rows inside `storage.sqlite` in-place while keeping `cache.valid = 1`
+    (avoiding Bugzilla 1567863's ~30s `QuotaManager::InitializeRepository` cold-boot lock across 500+
+    origin directories that stalls Discord `fastConnect` `localStorage` & `libdiscore` `CacheStorage`).
+    Falls back to `UPDATE cache SET valid = 0` ONLY when a brand-new origin directory not yet tracked
+    in `storage.sqlite`'s `origin` table was created."""
+    storage_db = zen_profile.path / "storage.sqlite"
+    if not storage_db.is_file():
+        return False
+    default_root = zen_profile.path / "storage" / "default"
+    sconn = sqlite3.connect(str(storage_db), timeout=10.0)
+    try:
+        scur = sconn.cursor()
+        tables = {str(r[0]) for r in scur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "cache" not in tables:
+            return False
+        if "origin" not in tables or "repository" not in tables or not touched_dir_names:
+            scur.execute("UPDATE cache SET valid = 0 WHERE valid != 0")
+            sconn.commit()
             try:
                 sconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.Error:
                 pass
-        finally:
-            sconn.close()
+            return False
+
+        repo_row = scur.execute("SELECT id FROM repository WHERE name = 'default' LIMIT 1").fetchone()
+        if repo_row is None:
+            scur.execute("UPDATE cache SET valid = 0 WHERE valid != 0")
+            sconn.commit()
+            try:
+                sconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            return False
+
+        def_repo_id = int(repo_row[0])
+        orig_cols = {str(r[1]) for r in scur.execute("PRAGMA table_info(origin)").fetchall()}
+        if not {"repository_id", "origin", "client_usages", "usage"}.issubset(orig_cols):
+            scur.execute("UPDATE cache SET valid = 0 WHERE valid != 0")
+            sconn.commit()
+            try:
+                sconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            return False
+
+        existing_origins: Dict[str, str] = {
+            str(r[0]): str(r[1] or "")
+            for r in scur.execute(
+                "SELECT origin, client_usages FROM origin WHERE repository_id = ?",
+                (def_repo_id,),
+            ).fetchall()
+        }
+
+        needs_full_rescan = False
+        eff_now_us = int(now_us if now_us is not None else time.time() * 1_000_000)
+        for dname in dict.fromkeys(touched_dir_names):
+            if not dname:
+                continue
+            odir = default_root / dname
+            if not odir.is_dir():
+                continue
+            full_origin = _extract_full_origin_from_gecko_origin_dir(odir)
+            if full_origin not in existing_origins:
+                needs_full_rescan = True
+                continue
+
+            old_cu = existing_origins[full_origin]
+            cu_order: List[str] = []
+            cu_map: Dict[str, int] = {}
+            for tok in old_cu.split():
+                if len(tok) >= 2 and tok[0].isalpha() and tok[1:].isdigit():
+                    if tok[0] not in cu_map:
+                        cu_order.append(tok[0])
+                    cu_map[tok[0]] = int(tok[1:])
+
+            if not (odir / "cache").is_dir():
+                cu_map.pop("C", None)
+
+            ls_db = odir / "ls" / "data.sqlite"
+            if ls_db.is_file():
+                ls_usage = 0
+                try:
+                    lconn = sqlite3.connect(str(ls_db), timeout=5.0)
+                    try:
+                        urow = lconn.execute("SELECT usage FROM database LIMIT 1").fetchone()
+                        if urow is not None and urow[0] is not None:
+                            ls_usage = max(0, int(urow[0]))
+                    finally:
+                        lconn.close()
+                except Exception:
+                    ls_usage = 0
+                if ls_usage <= 0:
+                    try:
+                        ls_usage = max(0, int(ls_db.stat().st_size))
+                    except OSError:
+                        ls_usage = 0
+                if "L" not in cu_order:
+                    cu_order.append("L")
+                cu_map["L"] = ls_usage
+            else:
+                cu_map.pop("L", None)
+
+            idb_dir = odir / "idb"
+            if idb_dir.is_dir():
+                idb_sz = 0
+                for sub_p in idb_dir.rglob("*"):
+                    if sub_p.is_file() and not sub_p.name.endswith(("-wal", "-shm", "-journal")):
+                        try:
+                            idb_sz += int(sub_p.stat().st_size)
+                        except OSError:
+                            pass
+                if idb_sz > 0:
+                    if "I" not in cu_order:
+                        cu_order.insert(0, "I")
+                    cu_map["I"] = idb_sz
+                else:
+                    cu_map.pop("I", None)
+            else:
+                cu_map.pop("I", None)
+
+            std_order = [k for k in ("I", "C", "F", "L") if k in cu_map and cu_map[k] > 0]
+            extra_order = [k for k in cu_order if k not in ("I", "C", "F", "L") and k in cu_map and cu_map[k] > 0]
+            new_cu = " ".join(f"{k}{cu_map[k]}" for k in (*std_order, *extra_order))
+            new_total = sum(v for v in cu_map.values() if v > 0)
+            if "last_access_time" in orig_cols:
+                scur.execute(
+                    "UPDATE origin SET client_usages = ?, usage = ?, last_access_time = ? WHERE repository_id = ? AND origin = ?",
+                    (new_cu, new_total, eff_now_us, def_repo_id, full_origin),
+                )
+            else:
+                scur.execute(
+                    "UPDATE origin SET client_usages = ?, usage = ? WHERE repository_id = ? AND origin = ?",
+                    (new_cu, new_total, def_repo_id, full_origin),
+                )
+
+        if needs_full_rescan:
+            scur.execute("UPDATE cache SET valid = 0 WHERE valid != 0")
+        sconn.commit()
+        try:
+            sconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+        return not needs_full_rescan
+    finally:
+        sconn.close()
+
+
+def _invalidate_zen_storage_sqlite_cache(
+    zen_profile: ZenProfileInfo,
+    touched_dir_names: Sequence[str] = (),
+    *,
+    now_us: Optional[int] = None,
+) -> None:
+    _sync_zen_storage_sqlite_origins(zen_profile, touched_dir_names, now_us=now_us)
 
 
 def apply_firebase_idb_to_zen(
@@ -2546,6 +2763,7 @@ def apply_firebase_idb_to_zen(
     sq_name = gecko_idb_sqlite_filename("firebaseLocalStorageDb")
     files_dir_name = Path(sq_name).stem + ".files"
     wrote_any = False
+    fb_written_dirs: List[str] = []
 
     for entries, stats in fb_batches:
         for spec, records, arc_ts_us in entries:
@@ -2697,9 +2915,10 @@ def apply_firebase_idb_to_zen(
             if os.name != "nt" and sq_path.is_file():
                 sq_path.chmod(0o600)
             wrote_any = True
+            fb_written_dirs.append(spec.dir_name)
 
     if wrote_any and not dry_run:
-        _invalidate_zen_storage_sqlite_cache(zen_profile)
+        _sync_zen_storage_sqlite_origins(zen_profile, fb_written_dirs, now_us=now_us)
 
 
 def normalize_telegram_web_local_storage(
@@ -2772,6 +2991,36 @@ def normalize_telegram_web_local_storage(
     return out
 
 
+def _expand_waf_cohorts_with_sso(target_cohorts: Optional[Set[Tuple[int, str]]]) -> Optional[Set[Tuple[int, str]]]:
+    if target_cohorts is None:
+        return None
+    expanded: Set[Tuple[int, str]] = set()
+    for cid, bd in target_cohorts:
+        if not bd:
+            continue
+        expanded.add((cid, bd))
+        expanded.add((0, bd))
+        t1, _ = get_sso_companion_domains(bd)
+        for peer in t1:
+            expanded.add((cid, peer))
+            expanded.add((0, peer))
+    return expanded
+
+
+def _moz_cookie_matches_waf_cohorts(host: str, oa: str, expanded_cohorts: Set[Tuple[int, str]]) -> bool:
+    cid = _extract_user_context_id_from_oa(oa)
+    bd = compute_base_domain(host)
+    if bd and ((cid, bd) in expanded_cohorts or (0, bd) in expanded_cohorts):
+        return True
+    top_site = _decode_gecko_partition_key_to_top_site(oa)
+    if top_site:
+        top_host = (urllib.parse.urlsplit(top_site).hostname or "").lower()
+        top_bd = compute_base_domain(top_host)
+        if top_bd and ((cid, top_bd) in expanded_cohorts or (0, top_bd) in expanded_cohorts):
+            return True
+    return False
+
+
 def purge_zen_waf_cookies(
     zen_profile: ZenProfileInfo,
     *,
@@ -2780,6 +3029,7 @@ def purge_zen_waf_cookies(
 ) -> int:
     if not zen_profile.cookies_db_path.is_file():
         return 0
+    expanded_cohorts = _expand_waf_cohorts_with_sso(target_cohorts)
     if dry_run:
         with SQLiteSnapshot(zen_profile.cookies_db_path) as snap_db:
             conn = SQLiteSnapshot.connect_readonly(snap_db)
@@ -2791,11 +3041,8 @@ def purge_zen_waf_cookies(
         for _, nm, host, oa in rows:
             if not is_transient_waf_cookie(str(nm or "")):
                 continue
-            if target_cohorts is not None:
-                bd = compute_base_domain(str(host or ""))
-                cid = _extract_user_context_id_from_oa(str(oa or ""))
-                if (cid, bd) not in target_cohorts:
-                    continue
+            if expanded_cohorts is not None and not _moz_cookie_matches_waf_cohorts(str(host or ""), str(oa or ""), expanded_cohorts):
+                continue
             cnt += 1
         return cnt
 
@@ -2806,11 +3053,8 @@ def purge_zen_waf_cookies(
         for row_id, nm, host, oa in rows:
             if not is_transient_waf_cookie(str(nm or "")):
                 continue
-            if target_cohorts is not None:
-                bd = compute_base_domain(str(host or ""))
-                cid = _extract_user_context_id_from_oa(str(oa or ""))
-                if (cid, bd) not in target_cohorts:
-                    continue
+            if expanded_cohorts is not None and not _moz_cookie_matches_waf_cohorts(str(host or ""), str(oa or ""), expanded_cohorts):
+                continue
             del_ids.append((int(row_id),))
         if del_ids:
             conn.executemany("DELETE FROM moz_cookies WHERE id = ?", del_ids)
@@ -4803,6 +5047,139 @@ def _invalidate_gecko_webext_startup_caches(zen_profile_dir: Path) -> None:
                     pass
 
 
+GECKO_CACHE2_OVERLIMIT_EVICTION_THRESHOLD = 18000
+
+
+def purge_gecko_http_cache2(
+    zen_profile_dir: Path,
+    target_base_domains: Optional[Set[str]] = None,
+    *,
+    dry_run: bool = False,
+) -> int:
+    """Purge stale Gecko `cache2` HTTP disk cache entries in OS Local Cache (`ProfLD/cache2`) and
+    Roaming profile (`ProfD/cache2`).
+
+    Why this is essential for offline session migration:
+    1. SPAs like Discord return `Cache-Control: private` with `Last-Modified` and no `no-cache`/`max-age`,
+       causing Gecko RFC 9111 10% heuristic freshness to serve stale pre-migration / logged-out / MITM-injected
+       HTML & SpiderMonkey `alt-data` bytecode for hours even after external filters are disabled.
+    2. When `cache2/entries` reaches ~1 GiB (>= 18k files), Gecko 143-150's `FrecencyStorage` eviction loop
+       (Bugzilla 2031577) spins on `Cache2 I/O` and blocks SPA startup assets. When over threshold, encrypted,
+       or migrating all sites (`target_base_domains=None`), clearing `cache2` contents (`entries/*`, `doomed/*`,
+       `index*`) while keeping `cache2/entries/` directories avoids both stale HTML and eviction deadlocks.
+    """
+    expanded_domains: Optional[Set[str]] = None
+    needles: List[bytes] = []
+    if target_base_domains is not None:
+        expanded_domains = set()
+        for raw_bd in target_base_domains:
+            bd = strip_brackets_and_dots(raw_bd).lower()
+            if not bd:
+                continue
+            expanded_domains.add(bd)
+            t1, _ = get_sso_companion_domains(bd)
+            for peer in t1:
+                expanded_domains.add(peer.lower())
+        if not expanded_domains:
+            return 0
+        needles = [d.encode("utf-8") for d in sorted(expanded_domains)]
+        needles.append(b"injections.adguard.org")
+
+    removed = 0
+    for cdir in _gecko_local_cache_profile_dirs(zen_profile_dir):
+        c2 = cdir / "cache2"
+        if not c2.is_dir():
+            continue
+        entries_dir = c2 / "entries"
+        doomed_dir = c2 / "doomed"
+        entry_files: List[Path] = []
+        if entries_dir.is_dir():
+            try:
+                entry_files = [p for p in entries_dir.iterdir() if p.is_file()]
+            except OSError:
+                entry_files = []
+
+        is_encrypted = False
+        idx_file = c2 / "index"
+        if idx_file.is_file():
+            try:
+                hdr_b = idx_file.read_bytes()[:20]
+                if len(hdr_b) == 20 and struct.unpack(">5I", hdr_b)[4] != 0:
+                    is_encrypted = True
+            except OSError:
+                pass
+
+        full_wipe = (
+            expanded_domains is None
+            or is_encrypted
+            or len(entry_files) >= GECKO_CACHE2_OVERLIMIT_EVICTION_THRESHOLD
+        )
+        if full_wipe:
+            removed += len(entry_files)
+            if not dry_run:
+                for ef in entry_files:
+                    try:
+                        ef.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if doomed_dir.is_dir():
+                    for df in doomed_dir.iterdir():
+                        try:
+                            if df.is_file():
+                                df.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                for idx_nm in ("index", "index.log", "index.tmp"):
+                    try:
+                        (c2 / idx_nm).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            continue
+
+        for ef in entry_files:
+            try:
+                sz = ef.stat().st_size
+                if sz < 4:
+                    continue
+                with ef.open("rb") as fp:
+                    fp.seek(sz - 4)
+                    meta_off = struct.unpack(">I", fp.read(4))[0]
+                    if 0 <= meta_off < sz and (sz - meta_off) <= 262144:
+                        fp.seek(meta_off)
+                        tail = fp.read(sz - meta_off)
+                    else:
+                        read_len = min(sz, 32768)
+                        fp.seek(sz - read_len)
+                        tail = fp.read(read_len)
+                tail_low = tail.lower()
+                if any(nd in tail_low for nd in needles):
+                    removed += 1
+                    if not dry_run:
+                        ef.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+    alt_svc_file = zen_profile_dir / "AlternateServices.txt"
+    if not dry_run and alt_svc_file.is_file():
+        try:
+            lines = alt_svc_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if expanded_domains is None:
+                kept_alt: List[str] = []
+            else:
+                kept_alt = [
+                    ln for ln in lines
+                    if not any(d in ln.lower() for d in expanded_domains)
+                ]
+            if len(kept_alt) != len(lines):
+                tmp_alt = zen_profile_dir / f".AlternateServices.txt.tmp-{os.getpid()}"
+                tmp_alt.write_text(("\n".join(kept_alt) + "\n") if kept_alt else "", encoding="utf-8")
+                os.replace(tmp_alt, alt_svc_file)
+        except OSError:
+            pass
+
+    return removed
+
+
 def list_zen_backups(zen_profile: ZenProfileInfo) -> List[Path]:
     found: List[Path] = []
     for folder_name in ("c2f-session-backups", "arc2zen-cookie-backups"):
@@ -5679,11 +6056,17 @@ def _run_chromium_to_gecko_migration(
         else:
             schema_ver, verified_total = zen_prof.schema_version, None
 
-        if strip_waf_cookies and include_cookies and batches:
+        if strip_waf_cookies and (include_cookies or include_local_storage) and (batches or ls_batches or fb_batches):
+            if domain_filters and not waf_target_cohorts:
+                for raw_df in expand_domain_filters_with_sso(domain_filters):
+                    bd_df = compute_base_domain(raw_df.lstrip("*."))
+                    if bd_df:
+                        waf_target_cohorts.add((0, bd_df))
             cohorts_filter = waf_target_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
             purged_waf_cnt = purge_zen_waf_cookies(zen_prof, target_cohorts=cohorts_filter, dry_run=dry_run)
             if purged_waf_cnt > 0:
-                batches[0][1].purged_waf += purged_waf_cnt
+                if batches:
+                    batches[0][1].purged_waf += purged_waf_cnt
                 if not dry_run and zen_prof.cookies_db_path.is_file():
                     c_chk = sqlite3.connect(str(zen_prof.cookies_db_path), timeout=10.0)
                     try:
@@ -5707,6 +6090,13 @@ def _run_chromium_to_gecko_migration(
                 now_us=now_us,
                 dry_run=dry_run,
             )
+        if not dry_run and (include_cookies or include_local_storage):
+            cache_bds: Optional[Set[str]] = (
+                {bd for _, bd in waf_target_cohorts if bd}
+                if (allowed_bds is not None or domain_filters or exclude_domain_filters)
+                else None
+            )
+            purge_gecko_http_cache2(zen_prof.path, target_base_domains=cache_bds, dry_run=False)
         if include_extensions and batches:
             ext_results = apply_extensions_to_gecko(
                 src_ep_for_ext,
@@ -6821,8 +7211,15 @@ def launch_browser_target(
     if launch_path is None:
         return False
     try:
-        if sys.platform == "darwin" and launch_path.is_dir() and launch_path.name.lower().endswith(".app"):
-            cmd = ["/usr/bin/open", "-a", str(launch_path)]
+        macos_bundle = _extract_outermost_macos_app_bundle(str(launch_path)) if sys.platform == "darwin" else None
+        if sys.platform == "darwin" and macos_bundle is not None:
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("WEBCODEX_", "DYLD_", "MOZ_LOG", "MOZ_HEADLESS", "MARIONETTE"))
+                and k not in ("SDKROOT", "CPATH", "LIBRARY_PATH")
+            }
+            cmd = ["/usr/bin/open", "-a", str(macos_bundle)]
             if reopen_url:
                 cmd.append(reopen_url)
             res = subprocess.run(
@@ -6830,6 +7227,7 @@ def launch_browser_target(
                 capture_output=True,
                 text=True,
                 timeout=8,
+                env=clean_env,
             )
             if res.returncode != 0:
                 return False
@@ -7598,6 +7996,8 @@ def apply_local_storage_to_chromium(
 
             orig_prefix = b"_" + orig_url.encode("utf-8") + b"\x00"
             if conflict_policy in ("overwrite", "newer"):
+                if (urllib.parse.urlsplit(orig_url).hostname or "").lower() in _DISCORD_WEB_HOSTS:
+                    kv = _sanitize_discord_cross_engine_ls(kv, "chromium")
                 for old_uk in [uk for uk in merged_raw if uk.startswith(orig_prefix)]:
                     del merged_raw[old_uk]
                 size_acc = 0
@@ -12089,7 +12489,12 @@ def apply_extensions_to_gecko(
         if did_touch_xpis_or_state or did_touch_ext_prefs:
             _invalidate_gecko_webext_startup_caches(zen_prof.path)
         if did_touch_storage:
-            _invalidate_zen_storage_sqlite_cache(zen_prof)
+            ext_touched_dirs = [
+                f"moz-extension+++{u}"
+                for u in uuids_map.values()
+                if u and (zen_prof.path / "storage" / "default" / f"moz-extension+++{u}").is_dir()
+            ]
+            _sync_zen_storage_sqlite_origins(zen_prof, ext_touched_dirs, now_us=now_us)
         if dyn_created_files or dyn_created_dirs:
             _record_dynamic_gecko_backup_creations(backup_dir, dyn_created_files, dyn_created_dirs)
 
@@ -13348,6 +13753,9 @@ def run_universal_session_migration(
             if spec:
                 p_ls.append((spec, kv, int(ls_t.get(ou, 0))))
                 touched_ls.append(spec.dir_name)
+                ls_bd = compute_base_domain((urllib.parse.urlsplit(ou).hostname or "").lower())
+                if ls_bd:
+                    waf_cohorts.add((cid, ls_bd))
         g_ls_batches.append((p_ls, st))
 
         p_fb: List[Tuple[GeckoOriginSpec, Dict[str, Dict[str, Any]], int]] = []
@@ -13356,7 +13764,13 @@ def run_universal_session_migration(
             if spec:
                 p_fb.append((spec, recs, int(fb_t.get(ou, 0))))
                 touched_ls.append(spec.dir_name)
+                fb_bd = compute_base_domain((urllib.parse.urlsplit(ou).hostname or "").lower())
+                if fb_bd:
+                    waf_cohorts.add((cid, fb_bd))
         g_fb_batches.append((p_fb, st))
+        if allowed_bds is not None:
+            for bd_item in allowed_bds:
+                waf_cohorts.add((cid, bd_item))
 
     g_ext_dirs: List[str] = []
     g_ext_xpis: List[str] = []
@@ -13385,11 +13799,17 @@ def run_universal_session_migration(
             else None
         )
         schema_ver, verified_tot = apply_cookies_to_zen(tgt_zp, g_batches, conflict_policy=conflict_policy, dry_run=dry_run) if include_cookies else (tgt_zp.schema_version, None)
-        if strip_waf_cookies and include_cookies and g_batches:
+        if strip_waf_cookies and (include_cookies or include_local_storage) and (g_batches or g_ls_batches or g_fb_batches):
+            if domain_filters and not waf_cohorts:
+                for raw_df in expand_domain_filters_with_sso(domain_filters):
+                    bd_df = compute_base_domain(raw_df.lstrip("*."))
+                    if bd_df:
+                        waf_cohorts.add((0, bd_df))
             cf = waf_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
             pw = purge_zen_waf_cookies(tgt_zp, target_cohorts=cf, dry_run=dry_run)
             if pw > 0:
-                g_batches[0][1].purged_waf += pw
+                if g_batches:
+                    g_batches[0][1].purged_waf += pw
                 if not dry_run and tgt_zp.cookies_db_path.is_file():
                     chk = sqlite3.connect(str(tgt_zp.cookies_db_path), timeout=10.0)
                     try:
@@ -13399,6 +13819,13 @@ def run_universal_session_migration(
         if include_local_storage:
             apply_local_storage_to_zen(tgt_zp, g_ls_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
             apply_firebase_idb_to_zen(tgt_zp, g_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
+        if not dry_run and (include_cookies or include_local_storage):
+            u_cache_bds: Optional[Set[str]] = (
+                {bd for _, bd in waf_cohorts if bd}
+                if (allowed_bds is not None or domain_filters or exclude_domain_filters)
+                else None
+            )
+            purge_gecko_http_cache2(tgt_zp.path, target_base_domains=u_cache_bds, dry_run=False)
         if include_extensions and g_batches:
             g_ext_results = apply_extensions_to_gecko(
                 src_ep,
