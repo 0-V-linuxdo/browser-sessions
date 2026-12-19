@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-browser_sessions.py — Universal Chromium & Firefox/Gecko Session Migrator & Archive Tool (v0.2.1)
+browser_sessions.py — Universal Chromium & Firefox/Gecko Session Migrator & Archive Tool (v0.2.2)
 Supports Google Chrome, Arc, Brave, Microsoft Edge, Helium, Dia, Vivaldi & Chromium
   -> Mozilla Firefox, Zen Browser, Floorp, LibreWolf & Waterfox.
 Modeled after Ardia Browser's open-source Rust migration pipeline (ardia-browser/ardia).
@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.2.1"
+TOOL_VERSION = "0.2.2"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -4538,6 +4538,7 @@ def create_zen_backup(
         core_files.extend([
             "prefs.js",
             "extensions.json",
+            "extension-preferences.json",
             "addonStartup.json.lz4",
             "storage-sync-v2.sqlite",
             "storage-sync-v2.sqlite-wal",
@@ -6779,6 +6780,8 @@ def create_chromium_backup(
 
     rel_cookie = str(target_profile.cookies_db_path.relative_to(target_profile.profile_dir))
     core_files = [rel_cookie, rel_cookie + "-wal", rel_cookie + "-shm", rel_cookie + "-journal"]
+    if touched_ext_ids:
+        core_files.extend(["Preferences", "Secure Preferences"])
     backed_up_files: List[Dict[str, Any]] = []
     for rel in core_files:
         src = target_profile.profile_dir / rel
@@ -8912,15 +8915,35 @@ _GECKO_BUILTIN_SUFFIXES: Tuple[str, ...] = (
 )
 
 
+_GENERIC_EXT_NAME_STEMS: Set[str] = {
+    "aisidebar", "newtab", "translator", "translate", "adblock", "adblocker",
+    "chatgpt", "claude", "gemini", "darkmode", "vpn", "proxy", "sidebar",
+    "bookmarks", "notes", "reader", "downloader", "videodownloader",
+    "youtube", "bilibili", "github", "extension", "assistant", "copilot",
+}
+
+
+def _normalize_ext_full_name(raw_name: str) -> str:
+    s = (raw_name or "").strip().lower()
+    for ch in ("™", "®", "©"):
+        s = s.replace(ch, "")
+    s = re.sub(r"\s*[-–—|｜:：]\s*(mv[23]|for\s+(chrome|firefox|edge|chromium|arc|zen))\s*$", "", s, flags=re.IGNORECASE)
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", s)
+
+
 def _normalize_ext_match_name(raw_name: str) -> str:
+    full_norm = _normalize_ext_full_name(raw_name)
     s = (raw_name or "").strip().lower()
     for ch in ("™", "®", "©"):
         s = s.replace(ch, "")
     s = re.sub(r"\s*[-–—|｜:：]\s*(mv[23]|for\s+(chrome|firefox|youtube).*|ai\s+.*|skip\s+.*|block\s+.*)$", "", s, flags=re.IGNORECASE)
-    head = re.split(r"\s*[—–|｜:：]\s*", s)[0].strip()
+    head = re.split(r"\s+-\s+|\s*[—–|｜:：]\s*", s)[0].strip()
     if len(head) >= 3:
-        s = head
-    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", s)
+        stem = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", head)
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", stem))
+        if stem and stem not in _GENERIC_EXT_NAME_STEMS and (len(stem) >= 5 or (has_cjk and len(stem) >= 3)):
+            return stem
+    return "" if full_norm in _GENERIC_EXT_NAME_STEMS else full_norm
 
 
 def _normalize_ext_homepage(raw_url: str) -> str:
@@ -8984,6 +9007,8 @@ class ExtensionCatalogEntry:
     sample_keys: List[str]
     has_config: bool
     can_migrate: bool
+    allow_incognito: bool = False
+    pinned: bool = False
 
 
 def decompress_snappy_framed(buf: bytes) -> bytes:
@@ -9300,18 +9325,83 @@ def _summarize_chromium_ext_idb(profile_dir: Path, crx_id: str) -> Tuple[List[st
         return [], 0
 
 
+_VALID_WEBEXT_ORIGIN_RE = re.compile(r"^(?:<all_urls>|(?:https?|\*|ws|wss|file|ftp)://[^\s]+)$", re.IGNORECASE)
+
+
+def _gecko_make_widget_id(addon_id: str) -> str:
+    return re.sub(r"[^a-z0-9_-]", "_", (addon_id or "").strip().lower())
+
+
+def _extract_manifest_origin_patterns(mf: Dict[str, Any]) -> List[str]:
+    origins: Set[str] = set()
+    for key in ("host_permissions", "permissions"):
+        vals = mf.get(key)
+        if isinstance(vals, list):
+            for v in vals:
+                if isinstance(v, str) and _VALID_WEBEXT_ORIGIN_RE.match(v.strip()):
+                    origins.add(v.strip())
+    cs_list = mf.get("content_scripts")
+    if isinstance(cs_list, list):
+        for cs in cs_list:
+            if isinstance(cs, dict) and isinstance(cs.get("matches"), list):
+                for m in cs["matches"]:
+                    if isinstance(m, str) and _VALID_WEBEXT_ORIGIN_RE.match(m.strip()):
+                        origins.add(m.strip())
+    return sorted(origins)
+
+
+def _read_gecko_extension_preferences(profile_dir: Path) -> Dict[str, Dict[str, Any]]:
+    ep_p = profile_dir / "extension-preferences.json"
+    if not ep_p.is_file():
+        return {}
+    try:
+        d = json.loads(ep_p.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(d, dict):
+            return {str(k): dict(v) for k, v in d.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def _read_gecko_pinned_widget_ids(profile_dir: Path) -> Set[str]:
+    prefs_p = profile_dir / "prefs.js"
+    if not prefs_p.is_file():
+        return set()
+    try:
+        for line in prefs_p.read_text(encoding="utf-8", errors="replace").splitlines():
+            if 'user_pref("browser.uiCustomization.state",' in line:
+                s = line.find('", "')
+                e = line.rfind('");')
+                if s != -1 and e != -1 and e > s + 3:
+                    inner = json.loads(line[s + 3 : e + 1])
+                    parsed = json.loads(inner)
+                    nav = ((parsed.get("placements") or {}).get("nav-bar") or [])
+                    if isinstance(nav, list):
+                        return {str(x) for x in nav if isinstance(x, str)}
+    except Exception:
+        pass
+    return set()
+
+
 def discover_chromium_profile_extensions(profile_dir: Path, profile_label: str) -> List[Dict[str, Any]]:
     pref_settings: Dict[str, Any] = {}
+    pinned_ids: Set[str] = set()
     for pfn in ("Secure Preferences", "Preferences"):
         fp = profile_dir / pfn
         if fp.is_file():
             try:
                 d = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-                es = ((d.get("extensions") or {}).get("settings") or {})
+                ext_root_obj = d.get("extensions") or {}
+                es = ext_root_obj.get("settings") or {}
                 if isinstance(es, dict):
                     for k, v in es.items():
                         if isinstance(v, dict) and k not in pref_settings:
                             pref_settings[k] = v
+                pe = ext_root_obj.get("pinned_extensions")
+                if isinstance(pe, list):
+                    for pid_x in pe:
+                        if isinstance(pid_x, str) and pid_x.strip():
+                            pinned_ids.add(pid_x.strip().lower())
             except Exception:
                 pass
 
@@ -9374,6 +9464,19 @@ def discover_chromium_profile_extensions(profile_dir: Path, profile_label: str) 
         state_val = pinfo.get("state")
         dis_reasons = pinfo.get("disable_reasons")
         enabled = (state_val != 0) and not bool(dis_reasons)
+        allow_incognito = bool(pinfo.get("incognito") is True)
+        pinned = eid in pinned_ids
+
+        granted_origins_set: Set[str] = set(_extract_manifest_origin_patterns(mf))
+        for perm_k in ("granted_permissions", "active_permissions", "runtime_granted_permissions"):
+            pset = pinfo.get(perm_k)
+            if isinstance(pset, dict):
+                for h_k in ("explicit_host", "scriptable_host"):
+                    h_list = pset.get(h_k)
+                    if isinstance(h_list, list):
+                        for h_pat in h_list:
+                            if isinstance(h_pat, str) and _VALID_WEBEXT_ORIGIN_RE.match(h_pat.strip()):
+                                granted_origins_set.add(h_pat.strip())
 
         les_cnt, les_samples = _summarize_chromium_leveldb_json_dir(profile_dir / "Local Extension Settings" / eid)
         ses_cnt, ses_samples = _summarize_chromium_leveldb_json_dir(profile_dir / "Sync Extension Settings" / eid)
@@ -9389,6 +9492,9 @@ def discover_chromium_profile_extensions(profile_dir: Path, profile_label: str) 
             "homepage_url": hp,
             "manifest_gecko_id": manifest_gecko_id,
             "enabled": enabled,
+            "allow_incognito": allow_incognito,
+            "pinned": pinned,
+            "granted_origins": sorted(granted_origins_set),
             "is_unpacked": is_unpacked,
             "ext_dir": ver_dir,
             "profile_dir": profile_dir,
@@ -9452,6 +9558,8 @@ def discover_gecko_profile_extensions(profile_dir: Path, profile_label: str) -> 
     ext_json_p = profile_dir / "extensions.json"
     uuids_map = _parse_gecko_uuids_from_prefs(profile_dir)
     sync_map = _read_gecko_sync_map(profile_dir)
+    ext_prefs_map = _read_gecko_extension_preferences(profile_dir)
+    pinned_widgets = _read_gecko_pinned_widget_ids(profile_dir)
     addons_raw: List[Dict[str, Any]] = []
     if ext_json_p.is_file():
         try:
@@ -9575,6 +9683,21 @@ def discover_gecko_profile_extensions(profile_dir: Path, profile_label: str) -> 
         if s_dict:
             samples.extend(f"sync:{k}" for k in list(s_dict.keys())[:6])
 
+        ep_entry = ext_prefs_map.get(aid) or {}
+        ep_perms = ep_entry.get("permissions") if isinstance(ep_entry.get("permissions"), list) else []
+        ep_origins = [
+            str(o).strip()
+            for o in (ep_entry.get("origins") or [])
+            if isinstance(o, str) and _VALID_WEBEXT_ORIGIN_RE.match(str(o).strip())
+        ]
+        user_perms_origins = [
+            str(o).strip()
+            for o in ((a.get("userPermissions") or {}).get("origins") or [])
+            if isinstance(o, str) and _VALID_WEBEXT_ORIGIN_RE.match(str(o).strip())
+        ]
+        allow_incognito = "internal:privateBrowsingAllowed" in ep_perms
+        pinned = f"{_gecko_make_widget_id(aid)}-browser-action" in pinned_widgets
+
         results.append({
             "source_engine": "gecko",
             "source_id": aid,
@@ -9584,6 +9707,9 @@ def discover_gecko_profile_extensions(profile_dir: Path, profile_label: str) -> 
             "description": desc,
             "homepage_url": hp,
             "enabled": enabled,
+            "allow_incognito": allow_incognito,
+            "pinned": pinned,
+            "granted_origins": sorted(set(ep_origins) | set(user_perms_origins)),
             "is_unpacked": xpi_p.is_dir(),
             "xpi_path": xpi_p if xpi_p.is_file() else None,
             "profile_dir": profile_dir,
@@ -9621,7 +9747,7 @@ def _get_local_peer_extension_index() -> Dict[str, Any]:
                     continue
                 data = json.loads(ext_j.read_text(encoding="utf-8", errors="replace"))
                 for a in (data.get("addons") or []):
-                    if not isinstance(a, dict) or a.get("location") in ("app-system-defaults", "app-builtin", "app-system-addons"):
+                    if not isinstance(a, dict) or a.get("location") in ("app-system-defaults", "app-builtin", "app-system-addons", "app-builtin-addons"):
                         continue
                     aid = str(a.get("id") or "").strip()
                     if not aid or any(aid.lower().endswith(s) for s in _GECKO_BUILTIN_SUFFIXES):
@@ -9777,6 +9903,9 @@ def _collect_source_extensions_raw(
                 "description": str(b_ext.get("description") or ""),
                 "homepage_url": str(b_ext.get("homepage_url") or ""),
                 "enabled": bool(b_ext.get("enabled", True)),
+                "allow_incognito": bool(b_ext.get("allow_incognito", False)),
+                "pinned": bool(b_ext.get("pinned", False)),
+                "granted_origins": [str(x) for x in (b_ext.get("granted_origins") or []) if isinstance(x, str)],
                 "is_unpacked": False,
                 "source_profiles": e_profs,
                 "storage_local_count": len(s_loc),
@@ -9792,6 +9921,26 @@ def _collect_source_extensions_raw(
     if src_ep is None:
         return []
 
+    def _merge_ext_profile_item(prev: Dict[str, Any], item: Dict[str, Any], prof_name: str) -> Dict[str, Any]:
+        if prof_name not in prev["source_profiles"]:
+            prev["source_profiles"].append(prof_name)
+        comb_en = bool(prev.get("enabled", False) or item.get("enabled", False))
+        comb_inc = bool(prev.get("allow_incognito", False) or item.get("allow_incognito", False))
+        comb_pin = bool(prev.get("pinned", False) or item.get("pinned", False))
+        comb_orig = sorted(set(prev.get("granted_origins") or ()) | set(item.get("granted_origins") or ()))
+        if (item["storage_local_count"] + item["storage_sync_count"] + item["idb_item_count"]) > (
+            prev["storage_local_count"] + prev["storage_sync_count"] + prev["idb_item_count"]
+        ):
+            item["source_profiles"] = prev["source_profiles"]
+            winner = item
+        else:
+            winner = prev
+        winner["enabled"] = comb_en
+        winner["allow_incognito"] = comb_inc
+        winner["pinned"] = comb_pin
+        winner["granted_origins"] = comb_orig
+        return winner
+
     if src_ep.engine == "chromium":
         c_profs = src_ep.chromium_profiles
         if low_pf:
@@ -9804,14 +9953,7 @@ def _collect_source_extensions_raw(
                     item["source_profiles"] = [cp.display_name]
                     merged[sid] = item
                 else:
-                    if cp.display_name not in prev["source_profiles"]:
-                        prev["source_profiles"].append(cp.display_name)
-                    if (item["storage_local_count"] + item["storage_sync_count"] + item["idb_item_count"]) > (
-                        prev["storage_local_count"] + prev["storage_sync_count"] + prev["idb_item_count"]
-                    ):
-                        profs_acc = prev["source_profiles"]
-                        item["source_profiles"] = profs_acc
-                        merged[sid] = item
+                    merged[sid] = _merge_ext_profile_item(prev, item, cp.display_name)
     else:
         g_profs = src_ep.gecko_profiles
         if low_pf:
@@ -9824,14 +9966,7 @@ def _collect_source_extensions_raw(
                     item["source_profiles"] = [gp.name]
                     merged[sid] = item
                 else:
-                    if gp.name not in prev["source_profiles"]:
-                        prev["source_profiles"].append(gp.name)
-                    if (item["storage_local_count"] + item["storage_sync_count"] + item["idb_item_count"]) > (
-                        prev["storage_local_count"] + prev["storage_sync_count"] + prev["idb_item_count"]
-                    ):
-                        profs_acc = prev["source_profiles"]
-                        item["source_profiles"] = profs_acc
-                        merged[sid] = item
+                    merged[sid] = _merge_ext_profile_item(prev, item, gp.name)
 
     return list(merged.values())
 
@@ -9875,45 +10010,53 @@ def scan_any_extension_catalog(
         tgt_id, amo_slug, match_src, local_xpi = _match_extension_to_target(item, tgt_engine, peer_idx)
         t_inst = bool(tgt_id and tgt_id.lower() in target_installed_map)
         t_en = bool(tgt_id and target_installed_map.get(tgt_id.lower(), False))
+        src_en = bool(item.get("enabled", True))
         has_cfg = (item["storage_local_count"] + item["storage_sync_count"] + item["idb_item_count"] + item["ext_ls_count"]) > 0
+        dis_sfx = "" if src_en else "(保持禁用)"
 
         if tgt_engine == "gecko":
             if t_inst:
                 inst_mode = "already_installed"
-                inst_label = "目标已安装 · 同步配置" if t_en else "目标已安装(禁用) · 启用并同步配置"
+                if src_en:
+                    inst_label = "目标已安装 · 同步配置" if t_en else "目标已安装(禁用) · 启用并同步配置"
+                else:
+                    inst_label = "目标已安装(启用) · 设为禁用并同步配置" if t_en else "目标已安装(禁用) · 保持禁用并同步配置"
                 can_mig = True
             elif local_xpi is not None and local_xpi.is_file():
                 inst_mode = "local_xpi"
-                inst_label = "本地签名 .xpi 零联网直装 + 配置"
+                inst_label = f"本地签名 .xpi 零联网直装{dis_sfx} + 配置"
                 can_mig = True
             elif tgt_id or amo_slug:
                 inst_mode = "amo_download"
-                inst_label = "AMO 官方签名 .xpi 直装 + 配置"
+                inst_label = f"AMO 官方签名 .xpi 直装{dis_sfx} + 配置"
                 can_mig = True
             elif item.get("is_unpacked") and gecko_allows_unsigned:
                 inst_mode = "unpacked_repack"
-                inst_label = "未打包拓展转码 MV3 .xpi 直装 + 配置"
+                inst_label = f"未打包拓展转码 MV3 .xpi 直装{dis_sfx} + 配置"
                 can_mig = True
-            elif gecko_allows_unsigned and _can_repack_chromium_ext_for_gecko(item.get("ext_dir")):
+            elif gecko_allows_unsigned and _can_repack_chromium_ext_for_gecko(item.get("ext_dir"), is_unpacked=bool(item.get("is_unpacked"))):
                 inst_mode = "amo_auto"
-                inst_label = "导入时 AMO 检索（无则本地 MV3 转码 .xpi 直装）"
+                inst_label = f"导入时 AMO 检索（无则 MV3 转码直装{dis_sfx}）"
                 can_mig = True
             else:
                 inst_mode = "amo_auto"
-                inst_label = "导入时 AMO 自动检索直装 + 配置"
+                inst_label = f"导入时 AMO 自动检索直装{dis_sfx} + 配置"
                 can_mig = True
         else:
             if t_inst:
                 inst_mode = "already_installed"
-                inst_label = "目标已安装 · 直接同步配置"
+                if src_en:
+                    inst_label = "目标已安装 · 直接同步配置" if t_en else "目标已安装(禁用) · 同步配置"
+                else:
+                    inst_label = "目标已安装 · 同步禁用态与配置" if t_en else "目标已安装(禁用) · 保持禁用并同步配置"
                 can_mig = True
             elif item.get("is_unpacked") and item.get("ext_dir") and tgt_id:
                 inst_mode = "unpacked_copy"
-                inst_label = "复制未打包目录 + 预写入配置"
+                inst_label = f"复制未打包目录{dis_sfx} + 预写入配置"
                 can_mig = True
             elif tgt_id:
                 inst_mode = "external_json"
-                inst_label = "预写入配置 + External Extensions 挂载"
+                inst_label = "预写入配置 + External Extensions 挂载" if src_en else "仅预写入配置(保持未激活 · 按需安装)"
                 can_mig = True
             else:
                 inst_mode = "unmatched"
@@ -9928,7 +10071,7 @@ def scan_any_extension_catalog(
                 source_engine=str(item["source_engine"]),
                 source_id=str(item["source_id"]),
                 source_profiles=list(item.get("source_profiles") or []),
-                enabled=bool(item.get("enabled", True)),
+                enabled=src_en,
                 is_unpacked=bool(item.get("is_unpacked", False)),
                 homepage_url=str(item.get("homepage_url") or ""),
                 description=str(item.get("description") or ""),
@@ -9948,6 +10091,8 @@ def scan_any_extension_catalog(
                 sample_keys=list(item["sample_keys"]),
                 has_config=has_cfg,
                 can_migrate=can_mig,
+                allow_incognito=bool(item.get("allow_incognito", False)),
+                pinned=bool(item.get("pinned", False)),
             )
         )
 
@@ -10322,18 +10467,23 @@ def _lookup_amo_addon(
     if result is None and search_name:
         q = urllib.parse.quote(search_name.strip())
         s_url = f"https://addons.mozilla.org/api/v5/addons/search/?q={q}&app=firefox&type=extension&page_size=6"
+        norm_full_nm = _normalize_ext_full_name(search_name)
         norm_target_nm = _normalize_ext_match_name(search_name)
         norm_target_hp = _normalize_ext_homepage(homepage_url)
         s_data, net_err = _fetch_amo_json(s_url, headers, timeout=8.0, retries=2)
         had_transient_err = had_transient_err or net_err
         if isinstance(s_data, dict):
+            parsed_cands: List[Tuple[Dict[str, Any], Dict[str, Any], List[str], List[str]]] = []
             for cand in (s_data.get("results") or []):
                 if not isinstance(cand, dict):
+                    continue
+                f_obj = ((cand.get("current_version") or {}).get("file") or {})
+                if not (cand.get("guid") and f_obj.get("url")):
                     continue
                 nm_obj = cand.get("name")
                 cand_names = list(nm_obj.values()) if isinstance(nm_obj, dict) else [str(nm_obj or "")]
                 hp_obj = cand.get("homepage")
-                cand_hps = []
+                cand_hps: List[str] = []
                 if isinstance(hp_obj, dict):
                     for v in hp_obj.values():
                         if isinstance(v, dict):
@@ -10342,18 +10492,29 @@ def _lookup_amo_addon(
                             cand_hps.append(v)
                 elif isinstance(hp_obj, str):
                     cand_hps.append(hp_obj)
-                nm_match = bool(norm_target_nm and any(_normalize_ext_match_name(cn) == norm_target_nm for cn in cand_names))
+                parsed_cands.append((cand, f_obj, cand_names, cand_hps))
+
+            matched_pair: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None
+            for cand, f_obj, cand_names, cand_hps in parsed_cands:
+                full_match = bool(norm_full_nm and any(_normalize_ext_full_name(cn) == norm_full_nm for cn in cand_names))
                 hp_match = bool(norm_target_hp and any(_normalize_ext_homepage(ch) == norm_target_hp for ch in cand_hps))
-                f_obj = ((cand.get("current_version") or {}).get("file") or {})
-                if (nm_match or hp_match) and cand.get("guid") and f_obj.get("url"):
-                    result = {
-                        "guid": str(cand["guid"]),
-                        "slug": str(cand.get("slug") or ""),
-                        "version": str((cand.get("current_version") or {}).get("version") or ""),
-                        "url": str(f_obj["url"]),
-                        "hash": str(f_obj.get("hash") or ""),
-                    }
+                if full_match or hp_match:
+                    matched_pair = (cand, f_obj)
                     break
+            if matched_pair is None and norm_target_nm:
+                for cand, f_obj, cand_names, _ in parsed_cands:
+                    if any(_normalize_ext_match_name(cn) == norm_target_nm for cn in cand_names):
+                        matched_pair = (cand, f_obj)
+                        break
+            if matched_pair is not None:
+                cand, f_obj = matched_pair
+                result = {
+                    "guid": str(cand["guid"]),
+                    "slug": str(cand.get("slug") or ""),
+                    "version": str((cand.get("current_version") or {}).get("version") or ""),
+                    "url": str(f_obj["url"]),
+                    "hash": str(f_obj.get("hash") or ""),
+                }
 
     if result is not None or not had_transient_err:
         with _CACHE_LOCK:
@@ -10447,7 +10608,7 @@ def _norm_zip_rel_path(val: Any) -> Any:
     return s or val
 
 
-def _can_repack_chromium_ext_for_gecko(src_dir: Any) -> bool:
+def _can_repack_chromium_ext_for_gecko(src_dir: Any, *, is_unpacked: bool = False) -> bool:
     if not src_dir:
         return False
     p = Path(src_dir)
@@ -10458,14 +10619,32 @@ def _can_repack_chromium_ext_for_gecko(src_dir: Any) -> bool:
         mf = json.loads(mf_p.read_text(encoding="utf-8", errors="replace"))
         if not isinstance(mf, dict):
             return False
-        if mf.get("nacl_modules") or mf.get("tts_engine") or (mf.get("devtools_page") and not (
+        if mf.get("nacl_modules") or mf.get("tts_engine") or mf.get("sandbox") or (mf.get("devtools_page") and not (
             mf.get("action") or mf.get("browser_action") or mf.get("content_scripts") or mf.get("background")
         )):
             return False
+        if not is_unpacked and mf.get("oauth2"):
+            return False
         perms = {str(x) for x in (mf.get("permissions") or []) if isinstance(x, str)}
-        if ("debugger" in perms or "offscreen" in perms or "tabCapture" in perms or "desktopCapture" in perms) and not (
-            (p / "background.js").is_file() and "globalThis.browser" in (p / "background.js").read_text(encoding="utf-8", errors="ignore")[:2048]
-        ):
+        bg = mf.get("background") if isinstance(mf.get("background"), dict) else {}
+        bg_candidates: List[Path] = [p / "background.js"]
+        sw_s = bg.get("service_worker")
+        if isinstance(sw_s, str) and sw_s.strip():
+            bg_candidates.append(p / str(_norm_zip_rel_path(sw_s)))
+        for sc_s in (bg.get("scripts") or []):
+            if isinstance(sc_s, str) and sc_s.strip():
+                bg_candidates.append(p / str(_norm_zip_rel_path(sc_s)))
+        has_browser_shim = False
+        for bp_f in bg_candidates:
+            if bp_f.is_file():
+                head_txt = bp_f.read_text(encoding="utf-8", errors="ignore")[:8192]
+                if "globalThis.browser" in head_txt or "browser.runtime" in head_txt:
+                    has_browser_shim = True
+                    break
+        hard_chrome_perms = {"debugger", "offscreen", "tabCapture", "desktopCapture"}
+        if not is_unpacked:
+            hard_chrome_perms = hard_chrome_perms | {"declarativeContent", "ttsEngine", "vpnProvider", "proxy"}
+        if (perms & hard_chrome_perms) and not has_browser_shim:
             return False
         return True
     except Exception:
@@ -10581,6 +10760,22 @@ def _transcode_chromium_manifest_for_gecko(
                 new_war.append(ec)
         mf["web_accessible_resources"] = new_war
 
+    dnr = mf.get("declarative_net_request")
+    if isinstance(dnr, dict) and isinstance(dnr.get("rule_resources"), list):
+        dnr_c = dict(dnr)
+        new_rr = []
+        for rr in dnr["rule_resources"]:
+            if isinstance(rr, dict):
+                rrc = dict(rr)
+                if isinstance(rrc.get("path"), str):
+                    rrc["path"] = _norm_zip_rel_path(rrc["path"])
+                new_rr.append(rrc)
+        dnr_c["rule_resources"] = new_rr
+        mf["declarative_net_request"] = dnr_c
+
+    had_user_scripts_perm = isinstance(mf.get("permissions"), list) and any(
+        p == "userScripts" for p in mf["permissions"]
+    )
     for perm_field in ("permissions", "optional_permissions"):
         plist = mf.get(perm_field)
         if isinstance(plist, list):
@@ -10589,8 +10784,27 @@ def _transcode_chromium_manifest_for_gecko(
                 if isinstance(p, str)
                 and p not in _CHROMIUM_ONLY_PERMISSIONS
                 and not p.startswith("enterprise.")
+                and not (perm_field == "permissions" and p == "userScripts")
             ]
             mf[perm_field] = cleaned_p
+    if had_user_scripts_perm:
+        opt_p = list(mf.get("optional_permissions") or [])
+        if "userScripts" not in opt_p:
+            opt_p.append("userScripts")
+        mf["optional_permissions"] = opt_p
+
+    if src_dir is not None:
+        loc_root = src_dir / "_locales"
+        valid_locs = sorted([
+            d.name for d in loc_root.iterdir()
+            if d.is_dir() and not d.name.startswith(".") and (d / "messages.json").is_file()
+        ]) if loc_root.is_dir() else []
+        if not valid_locs:
+            mf.pop("default_locale", None)
+        else:
+            cur_dl = str(mf.get("default_locale") or "").strip()
+            if not cur_dl or cur_dl not in valid_locs:
+                mf["default_locale"] = "en" if "en" in valid_locs else ("zh_CN" if "zh_CN" in valid_locs else valid_locs[0])
 
     bss = dict(mf.get("browser_specific_settings") or {})
     g_sub = dict(bss.get("gecko") or {})
@@ -10614,12 +10828,18 @@ def _package_unpacked_dir_as_xpi(src_dir: Path, gecko_id: str, dest_xpi: Path) -
         return False
     raw_mf = json.loads(mf_path.read_text(encoding="utf-8", errors="replace"))
     mf = _transcode_chromium_manifest_for_gecko(raw_mf, gecko_id, src_dir=src_dir)
+    skip_locales = not bool(mf.get("default_locale"))
     dest_xpi.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = dest_xpi.parent / f".{dest_xpi.name}.tmp-{os.getpid()}"
     with zipfile.ZipFile(tmp_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("manifest.json", json.dumps(mf, indent=2, ensure_ascii=False).encode("utf-8"))
         for rp, dnames, fnames in os.walk(src_dir):
-            dnames[:] = [d for d in dnames if d not in ("_metadata", "META-INF") and not d.startswith(".")]
+            dnames[:] = [
+                d for d in dnames
+                if d not in ("_metadata", "META-INF")
+                and not (skip_locales and d == "_locales")
+                and not d.startswith(".")
+            ]
             for fn in sorted(fnames):
                 fp = Path(rp) / fn
                 rel = fp.relative_to(src_dir).as_posix()
@@ -10668,7 +10888,7 @@ def plan_gecko_extension_backup_targets(
     touched_xpis: List[str] = []
     for item in raw_items:
         gid, _, _, _ = _match_extension_to_target(item, "gecko", peer_idx)
-        if not gid and (item.get("is_unpacked") or _can_repack_chromium_ext_for_gecko(item.get("ext_dir"))):
+        if not gid and (item.get("is_unpacked") or _can_repack_chromium_ext_for_gecko(item.get("ext_dir"), is_unpacked=bool(item.get("is_unpacked")))):
             gid = _synthesize_local_gecko_id(item)
         if gid:
             touched_xpis.append(f"{gid}.xpi")
@@ -10721,12 +10941,27 @@ def _write_gecko_webext_storage_local_sqlite(
     now_us: int,
     idb_user_ver: int,
 ) -> int:
-    if not kv_dict:
-        return 0
     origin_suffix = "^userContextId=4294967295"
     full_origin = f"moz-extension://{uuid_str}{origin_suffix}"
     group_str = f"{uuid_str}{origin_suffix}"
     mdir = zen_prof.path / "storage" / "default" / f"moz-extension+++{uuid_str}{origin_suffix}"
+    sq_path = mdir / "idb" / "3647222921wleabcEoxlt-eengsairo.sqlite"
+    if not kv_dict:
+        if conflict_policy == "overwrite" and sq_path.is_file():
+            conn_clr = sqlite3.connect(str(sq_path), timeout=10.0)
+            conn_clr.create_function("update_refcount", 2, lambda a, b: None)
+            try:
+                conn_clr.execute("DELETE FROM object_data WHERE object_store_id = 1")
+                conn_clr.execute("DELETE FROM file")
+                conn_clr.commit()
+            finally:
+                conn_clr.close()
+            fdir_old = sq_path.with_suffix(".files")
+            if fdir_old.is_dir():
+                shutil.rmtree(fdir_old, ignore_errors=True)
+            for side in ("-wal", "-shm"):
+                Path(str(sq_path) + side).unlink(missing_ok=True)
+        return 0
     (mdir / "idb").mkdir(parents=True, exist_ok=True)
     mv2_p = mdir / ".metadata-v2"
     if mv2_p.is_file():
@@ -10741,7 +10976,6 @@ def _write_gecko_webext_storage_local_sqlite(
             )
         )
 
-    sq_path = mdir / "idb" / "3647222921wleabcEoxlt-eengsairo.sqlite"
     is_new = not sq_path.is_file()
     conn = sqlite3.connect(str(sq_path), timeout=10.0)
     conn.create_function("update_refcount", 2, lambda a, b: None)
@@ -10823,6 +11057,9 @@ def _upsert_gecko_storage_sync(zen_prof: ZenProfileInfo, sync_entries: Dict[str,
         )
         for aid, incoming_dict in sorted(sync_entries.items()):
             if not incoming_dict:
+                if conflict_policy == "overwrite":
+                    conn.execute("DELETE FROM storage_sync_data WHERE ext_id = ?", (aid,))
+                    conn.execute("DELETE FROM storage_sync_mirror WHERE ext_id = ?", (aid,))
                 continue
             row = conn.execute("SELECT data, sync_change_counter FROM storage_sync_data WHERE ext_id = ?", (aid,)).fetchone()
             existing_dict: Dict[str, Any] = {}
@@ -10892,6 +11129,133 @@ def _record_dynamic_gecko_backup_creations(
         pass
 
 
+def _read_xpi_manifest_dict(xpi_path: Path) -> Dict[str, Any]:
+    if not xpi_path.is_file():
+        return {}
+    try:
+        with zipfile.ZipFile(xpi_path, "r") as zf:
+            if "manifest.json" in zf.namelist():
+                d = json.loads(zf.read("manifest.json").decode("utf-8", errors="replace"))
+                return d if isinstance(d, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _build_gecko_disabled_addon_stub(
+    gid: str,
+    xpi_dst: Path,
+    item: Dict[str, Any],
+    xpi_mf: Dict[str, Any],
+    now_ms_int: int,
+) -> Dict[str, Any]:
+    return {
+        "id": gid,
+        "syncGUID": f"{{{uuid.uuid4()}}}",
+        "version": str(xpi_mf.get("version") or item.get("version") or "1.0"),
+        "type": "extension",
+        "loader": None,
+        "updateURL": None,
+        "installOrigins": None,
+        "manifestVersion": int(xpi_mf.get("manifest_version") or 2),
+        "optionsURL": None,
+        "optionsType": None,
+        "optionsBrowserStyle": True,
+        "aboutURL": None,
+        "defaultLocale": {
+            "name": str(item.get("name") or gid),
+            "description": str(item.get("description") or ""),
+            "creator": None,
+            "developers": None,
+            "translators": None,
+            "contributors": None,
+        },
+        "visible": True,
+        "active": False,
+        "userDisabled": True,
+        "appDisabled": False,
+        "embedderDisabled": False,
+        "installDate": now_ms_int,
+        "updateDate": now_ms_int,
+        "applyBackgroundUpdates": 1,
+        "path": str(xpi_dst),
+        "skinnable": False,
+        "sourceURI": None,
+        "releaseNotesURI": None,
+        "softDisabled": False,
+        "foreignInstall": True,
+        "strictCompatibility": True,
+        "locales": [],
+        "targetApplications": [{"id": "toolkit@mozilla.org", "minVersion": None, "maxVersion": None}],
+        "targetPlatforms": [],
+        "signedState": 0,
+        "signedTypes": [],
+        "seen": True,
+        "dependencies": [],
+        "incognito": str(xpi_mf.get("incognito") or "spanning"),
+        "userPermissions": {"permissions": [], "origins": []},
+        "optionalPermissions": {"permissions": [], "origins": []},
+        "requestedPermissions": {"permissions": [], "origins": []},
+        "icons": {},
+        "iconURL": None,
+        "blocklistState": 0,
+        "blocklistURL": None,
+        "startupData": None,
+        "hidden": False,
+        "installTelemetryInfo": None,
+        "recommendationState": None,
+        "rootURI": f"jar:file://{xpi_dst}!/",
+        "location": "app-profile",
+    }
+
+
+def _update_gecko_ui_customization_prefs_lines(
+    lines: List[str],
+    pin_widget_ids: Sequence[str],
+    unpin_widget_ids: Sequence[str],
+) -> List[str]:
+    if not pin_widget_ids and not unpin_widget_ids:
+        return lines
+    out_lines: List[str] = []
+    for ln in lines:
+        if 'user_pref("browser.uiCustomization.state",' in ln:
+            s = ln.find('", "')
+            e = ln.rfind('");')
+            if s != -1 and e != -1 and e > s + 3:
+                try:
+                    inner = json.loads(ln[s + 3 : e + 1])
+                    state_obj = json.loads(inner)
+                    if isinstance(state_obj, dict):
+                        placements = state_obj.setdefault("placements", {})
+                        nav_bar = list(placements.get("nav-bar") or [])
+                        uea = list(placements.get("unified-extensions-area") or [])
+                        seen = list(state_obj.get("seen") or [])
+                        for wid in pin_widget_ids:
+                            if wid in uea:
+                                uea = [x for x in uea if x != wid]
+                            if wid not in nav_bar:
+                                if "unified-extensions-button" in nav_bar:
+                                    ins_idx = nav_bar.index("unified-extensions-button")
+                                    nav_bar.insert(ins_idx, wid)
+                                else:
+                                    nav_bar.append(wid)
+                            if wid not in seen:
+                                seen.append(wid)
+                        for wid in unpin_widget_ids:
+                            if wid in nav_bar:
+                                nav_bar = [x for x in nav_bar if x != wid]
+                                if wid not in uea:
+                                    uea.append(wid)
+                        placements["nav-bar"] = nav_bar
+                        placements["unified-extensions-area"] = uea
+                        state_obj["seen"] = seen
+                        ln = f'user_pref("browser.uiCustomization.state", {json.dumps(json.dumps(state_obj, separators=(",", ":"), ensure_ascii=False))});'
+                except Exception:
+                    pass
+        out_lines.append(ln)
+    return out_lines
+
+
 def apply_extensions_to_gecko(
     src_ep: Optional[ResolvedEndpoint],
     zen_prof: ZenProfileInfo,
@@ -10920,8 +11284,9 @@ def apply_extensions_to_gecko(
 
     existing_addons_by_id: Dict[str, Dict[str, Any]] = {}
     ext_json_p = zen_prof.path / "extensions.json"
+    ext_json_existed = ext_json_p.is_file()
     ext_json_obj: Optional[Dict[str, Any]] = None
-    if ext_json_p.is_file():
+    if ext_json_existed:
         try:
             ext_json_obj = json.loads(ext_json_p.read_text(encoding="utf-8", errors="replace"))
             for a in (ext_json_obj.get("addons") or []):
@@ -10930,17 +11295,25 @@ def apply_extensions_to_gecko(
         except Exception:
             ext_json_obj = None
 
+    ext_prefs_p = zen_prof.path / "extension-preferences.json"
+    ext_prefs_existed = ext_prefs_p.is_file()
+    ext_prefs_obj = _read_gecko_extension_preferences(zen_prof.path)
+    did_touch_ext_prefs = False
+
     prefs_p = zen_prof.path / "prefs.js"
     prefs_raw = prefs_p.read_text(encoding="utf-8", errors="replace") if prefs_p.is_file() else ""
     allows_unsigned = 'user_pref("xpinstall.signatures.required", false)' in prefs_raw
 
     sync_batch: Dict[str, Dict[str, Any]] = {}
     migrated_Ids: List[str] = []
+    pin_widget_ids: List[str] = []
+    unpin_widget_ids: List[str] = []
     dyn_created_files: List[str] = []
     dyn_created_dirs: List[str] = []
     did_touch_xpis_or_state = False
     did_touch_storage = False
     results: List[Dict[str, Any]] = []
+    now_ms_int = now_us // 1000
 
     for item in raw_items:
         gid, amo_slug, match_src, local_xpi = _match_extension_to_target(item, "gecko", peer_idx)
@@ -10961,7 +11334,7 @@ def apply_extensions_to_gecko(
         can_local_repack = bool(
             allows_unsigned
             and item.get("ext_dir")
-            and (item.get("is_unpacked") or _can_repack_chromium_ext_for_gecko(item.get("ext_dir")))
+            and (item.get("is_unpacked") or _can_repack_chromium_ext_for_gecko(item.get("ext_dir"), is_unpacked=bool(item.get("is_unpacked"))))
         )
         if not gid and can_local_repack:
             gid = _synthesize_local_gecko_id(item)
@@ -10975,6 +11348,9 @@ def apply_extensions_to_gecko(
         already_rec = existing_addons_by_id.get(gid.lower())
         xpi_dst = zen_prof.path / "extensions" / f"{gid}.xpi"
         already_installed = already_rec is not None or xpi_dst.is_file()
+        src_enabled = bool(item.get("enabled", True))
+        src_incognito = bool(item.get("allow_incognito", False))
+        src_pinned = bool(item.get("pinned", False))
 
         uid = uuids_map.get(gid) or str(uuid.uuid4())
         is_new_uid = uid not in preexisting_uuids
@@ -11009,21 +11385,82 @@ def apply_extensions_to_gecko(
                     continue
                 dyn_created_files.append(f"extensions/{gid}.xpi")
                 did_touch_xpis_or_state = True
+                if not src_enabled:
+                    xpi_mf_new = _read_xpi_manifest_dict(xpi_dst)
+                    if ext_json_obj is None:
+                        ext_json_obj = {"schemaVersion": 37, "addons": []}
+                        if not ext_json_existed:
+                            dyn_created_files.append("extensions.json")
+                    stub = _build_gecko_disabled_addon_stub(gid, xpi_dst, item, xpi_mf_new, now_ms_int)
+                    ext_json_obj.setdefault("addons", []).append(stub)
+                    existing_addons_by_id[gid.lower()] = stub
             stats.extensions_installed += 1
         else:
-            if (
-                not dry_run
-                and conflict_policy != "skip"
-                and already_rec is not None
-                and item.get("enabled", True)
-                and already_rec.get("userDisabled")
-                and not already_rec.get("appDisabled")
-            ):
-                already_rec["userDisabled"] = False
-                already_rec["active"] = True
-                already_rec["seen"] = True
-                did_touch_xpis_or_state = True
+            if not dry_run and conflict_policy != "skip":
+                if already_rec is not None:
+                    if src_enabled and already_rec.get("userDisabled") and not already_rec.get("appDisabled"):
+                        already_rec["userDisabled"] = False
+                        already_rec["active"] = True
+                        already_rec["seen"] = True
+                        did_touch_xpis_or_state = True
+                    elif (not src_enabled) and (not already_rec.get("userDisabled") or already_rec.get("active")):
+                        already_rec["userDisabled"] = True
+                        already_rec["active"] = False
+                        already_rec["seen"] = True
+                        did_touch_xpis_or_state = True
+                elif not src_enabled:
+                    xpi_mf_stg = _read_xpi_manifest_dict(xpi_dst)
+                    if ext_json_obj is None:
+                        ext_json_obj = {"schemaVersion": 37, "addons": []}
+                        if not ext_json_existed:
+                            dyn_created_files.append("extensions.json")
+                    stub = _build_gecko_disabled_addon_stub(gid, xpi_dst, item, xpi_mf_stg, now_ms_int)
+                    ext_json_obj.setdefault("addons", []).append(stub)
+                    existing_addons_by_id[gid.lower()] = stub
+                    did_touch_xpis_or_state = True
             stats.extensions_updated += 1
+
+        if not dry_run:
+            xpi_mf = _read_xpi_manifest_dict(xpi_dst)
+            ep_rec = dict(ext_prefs_obj.get(gid) or {})
+            ep_perms = [str(x) for x in (ep_rec.get("permissions") or []) if isinstance(x, str)]
+            ep_origins = [str(x) for x in (ep_rec.get("origins") or []) if isinstance(x, str)]
+            ep_dc = [str(x) for x in (ep_rec.get("data_collection") or []) if isinstance(x, str)]
+            new_perms = list(ep_perms)
+            if src_incognito and xpi_mf.get("incognito") != "not_allowed":
+                if "internal:privateBrowsingAllowed" not in new_perms:
+                    new_perms.append("internal:privateBrowsingAllowed")
+            elif (not src_incognito) and conflict_policy == "overwrite" and "internal:privateBrowsingAllowed" in new_perms:
+                new_perms = [p for p in new_perms if p != "internal:privateBrowsingAllowed"]
+
+            src_granted = [
+                str(o).strip()
+                for o in (item.get("granted_origins") or [])
+                if isinstance(o, str) and _VALID_WEBEXT_ORIGIN_RE.match(str(o).strip())
+            ]
+            mf_origins = _extract_manifest_origin_patterns(xpi_mf) if int(xpi_mf.get("manifest_version") or 2) >= 3 else []
+            if mf_origins or src_granted:
+                base_orig = set() if (conflict_policy == "overwrite" and not already_installed) else set(ep_origins)
+                new_origins = sorted(base_orig | set(mf_origins) | set(src_granted))
+            else:
+                new_origins = list(ep_origins)
+
+            if new_perms != ep_perms or new_origins != ep_origins:
+                ext_prefs_obj[gid] = {
+                    "permissions": new_perms,
+                    "origins": new_origins,
+                    "data_collection": ep_dc,
+                }
+                did_touch_ext_prefs = True
+
+            wid = f"{_gecko_make_widget_id(gid)}-browser-action"
+            has_action = (not xpi_mf) or bool(xpi_mf.get("action") or xpi_mf.get("browser_action"))
+            if src_pinned and src_enabled and has_action:
+                if wid not in pin_widget_ids:
+                    pin_widget_ids.append(wid)
+            elif (not src_pinned) and conflict_policy == "overwrite" and already_installed:
+                if wid not in unpin_widget_ids:
+                    unpin_widget_ids.append(wid)
 
         # Migrate extension configuration
         src_eng = str(item.get("source_engine") or "")
@@ -11035,9 +11472,12 @@ def apply_extensions_to_gecko(
             src_uid = str(item["gecko_uuid"])
             for sfx in ("", "^userContextId=4294967295"):
                 s_mdir = src_pdir / "storage" / "default" / f"moz-extension+++{src_uid}{sfx}"
-                if not s_mdir.is_dir():
-                    continue
                 d_mdir = zen_prof.path / "storage" / "default" / f"moz-extension+++{uid}{sfx}"
+                if not s_mdir.is_dir():
+                    if conflict_policy == "overwrite" and not dry_run and d_mdir.exists():
+                        shutil.rmtree(d_mdir)
+                        did_touch_storage = True
+                    continue
                 if dry_run:
                     keys_written_this += int(item.get("storage_local_count") or 0) if sfx else 0
                     idb_written_this += int(item.get("idb_item_count") or 0) if not sfx else 0
@@ -11067,6 +11507,8 @@ def apply_extensions_to_gecko(
             s_sync = _read_gecko_sync_map(src_pdir).get(str(item["source_id"])) or {}
             if s_sync:
                 sync_batch[gid] = _rewrite_ext_origin_refs(s_sync, f"moz-extension://{src_uid}/", f"moz-extension://{uid}/")
+            elif conflict_policy == "overwrite" and already_installed and (zen_prof.path / "storage-sync-v2.sqlite").is_file():
+                sync_batch[gid] = {}
             migrated_Ids.append(gid)
         else:
             if "bundle_payload" in item:
@@ -11097,17 +11539,20 @@ def apply_extensions_to_gecko(
                 keys_written_this += len(s_loc) + len(s_syn)
                 idb_written_this += bridged_sty
             else:
-                if s_loc:
+                if s_loc or (conflict_policy == "overwrite" and already_installed):
                     w_cnt = _write_gecko_webext_storage_local_sqlite(
                         zen_prof, uid, s_loc, conflict_policy=conflict_policy, now_us=now_us, idb_user_ver=idb_ver
                     )
                     keys_written_this += w_cnt
                     idb_written_this += bridged_sty
-                    did_touch_storage = True
-                    if is_new_uid:
-                        dyn_created_dirs.append(f"moz-extension+++{uid}^userContextId=4294967295")
+                    if s_loc:
+                        did_touch_storage = True
+                        if is_new_uid:
+                            dyn_created_dirs.append(f"moz-extension+++{uid}^userContextId=4294967295")
                 if s_syn:
                     sync_batch[gid] = s_syn
+                elif conflict_policy == "overwrite" and already_installed and (zen_prof.path / "storage-sync-v2.sqlite").is_file():
+                    sync_batch[gid] = {}
                 migrated_Ids.append(gid)
 
         if not dry_run and is_new_uid:
@@ -11120,6 +11565,7 @@ def apply_extensions_to_gecko(
             "name": item["name"],
             "target_id": gid,
             "status": action_status,
+            "enabled": src_enabled,
             "keys_written": keys_written_this,
             "idb_written": idb_written_this,
         })
@@ -11132,9 +11578,21 @@ def apply_extensions_to_gecko(
             tmp_ej = zen_prof.path / f".extensions.json.tmp-{os.getpid()}"
             tmp_ej.write_text(json.dumps(ext_json_obj, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp_ej, ext_json_p)
+        if did_touch_ext_prefs:
+            tmp_ep = zen_prof.path / f".extension-preferences.json.tmp-{os.getpid()}"
+            tmp_ep.write_text(json.dumps(ext_prefs_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            if os.name != "nt":
+                tmp_ep.chmod(0o600)
+            os.replace(tmp_ep, ext_prefs_p)
+            if not ext_prefs_existed:
+                dyn_created_files.append("extension-preferences.json")
 
         # Update prefs.js atomically
-        existing_lines = prefs_raw.splitlines()
+        existing_lines = _update_gecko_ui_customization_prefs_lines(
+            prefs_raw.splitlines(),
+            pin_widget_ids=pin_widget_ids,
+            unpin_widget_ids=unpin_widget_ids,
+        )
         mig_pref_keys = {f'extensions.webextensions.ExtensionStorageIDB.migrated.{gid}' for gid in migrated_Ids}
         kept_lines: List[str] = []
         for ln in existing_lines:
@@ -11171,6 +11629,8 @@ def apply_extensions_to_gecko(
 
 def _write_chromium_json_leveldb_dir(target_dir: Path, kv_dict: Dict[str, Any], *, conflict_policy: str) -> int:
     if not kv_dict:
+        if conflict_policy == "overwrite" and target_dir.is_dir():
+            shutil.rmtree(target_dir)
         return 0
     existing_raw = _read_all_leveldb_live_entries(target_dir) if target_dir.is_dir() else {}
     merged: Dict[bytes, bytes] = {}
@@ -11226,34 +11686,51 @@ def _copy_leveldb_or_blob_tree_without_lock(src_dir: Path, dst_dir: Path) -> Non
 
 def _build_pending_chromium_extensions_guide_html(
     target_browser_name: str,
-    pending_items: Sequence[Dict[str, str]],
+    pending_items: Sequence[Dict[str, Any]],
 ) -> str:
-    rows_html = []
+    active_rows = []
+    disabled_rows = []
     for it in pending_items:
-        cid = html_escape_attr(it["crx_id"])
-        nm = html_escape_attr(it["name"])
-        ver = html_escape_attr(it.get("version") or "")
-        cfg = html_escape_attr(it.get("config_summary") or "已预写入本地配置")
+        cid = html_escape_attr(str(it["crx_id"]))
+        nm = html_escape_attr(str(it["name"]))
+        ver = html_escape_attr(str(it.get("version") or ""))
+        cfg = html_escape_attr(str(it.get("config_summary") or "已预写入本地配置"))
+        is_en = bool(it.get("enabled", True))
         cws_url = f"https://chromewebstore.google.com/detail/{cid}"
-        rows_html.append(
+        btn_lbl = "一键打开商店安装" if is_en else "按需前往商店安装"
+        row_h = (
             f'<div class="item"><div><strong>{nm}</strong> <span class="ver">v{ver}</span>'
             f'<div class="sub">{cfg} · ID: <code>{cid}</code></div></div>'
-            f'<a class="btn" href="{cws_url}" target="_blank" rel="noopener">一键打开商店安装</a></div>'
+            f'<a class="btn{" btn-muted" if not is_en else ""}" href="{cws_url}" target="_blank" rel="noopener">{btn_lbl}</a></div>'
         )
-    joined = "\n".join(rows_html)
+        if is_en:
+            active_rows.append(row_h)
+        else:
+            disabled_rows.append(row_h)
+    sections_html = []
+    if active_rows:
+        sections_html.append(f'<div class="card">{chr(10).join(active_rows)}</div>')
+    if disabled_rows:
+        sections_html.append(
+            '<h2>来源未开启拓展（已预写入配置 · 保持未激活）</h2>'
+            '<p>以下拓展在来源浏览器处于未开启状态，已为你预写入全部本地配置且未触发自动挂载，需要时再点击安装即可自动加载原配置：</p>'
+            f'<div class="card">{chr(10).join(disabled_rows)}</div>'
+        )
+    joined = "\n".join(sections_html)
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>待确认拓展安装引导 — {html_escape_attr(target_browser_name)}</title>
 <style>
 body{{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#141413;color:#ECEAE4;max-width:780px;margin:36px auto;padding:0 20px;line-height:1.5}}
-h1{{font-size:18px;margin:0 0 6px}}p{{font-size:13px;color:#9C988E;margin:0 0 18px}}
+h1{{font-size:18px;margin:0 0 6px}}h2{{font-size:15px;margin:24px 0 6px}}p{{font-size:13px;color:#9C988E;margin:0 0 18px}}
 .card{{background:#1D1D1B;border:1px solid #2E2E2B;border-radius:8px;overflow:hidden}}
 .item{{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 16px;border-bottom:1px solid #262624}}
 .item:last-child{{border-bottom:none}}.ver,.sub{{font-size:12px;color:#9C988E}}code{{font-family:ui-monospace,monospace}}
 .btn{{background:#EDEDEA;color:#141413;text-decoration:none;font-size:12px;font-weight:600;padding:6px 12px;border-radius:5px;white-space:nowrap}}
+.btn-muted{{background:#2C2C29;color:#D6D3CB;border:1px solid #3D3D39}}
 </style></head><body>
 <h1>{html_escape_attr(target_browser_name)} — 拓展本体一键启用 / 商店安装引导</h1>
-<p>以下拓展的全部本地配置、脚本与规则已预先写入到位。若浏览器已在右上角弹出「已添加新扩展程序」可直接点击启用；若目标浏览器（如 Helium）禁用了后台静默拉取，点击右侧按钮安装后配置将自动生效：</p>
-<div class="card">{joined}</div></body></html>"""
+<p>以下已启用拓展的全部本地配置、脚本与规则已预先写入到位。若浏览器已在右上角弹出「已添加新扩展程序」可直接点击启用；若目标浏览器（如 Helium）禁用了后台静默拉取，点击右侧按钮安装后配置将自动生效：</p>
+{joined}</body></html>"""
 
 
 def html_escape_attr(s: str) -> str:
@@ -11301,8 +11778,28 @@ def apply_extensions_to_chromium(
     )
 
     ext_ls_batches: List[Tuple[str, Dict[str, str], int]] = []
-    pending_store_items: List[Dict[str, str]] = []
+    pending_store_items: List[Dict[str, Any]] = []
+    pin_cids: List[str] = []
+    unpin_cids: List[str] = []
+    pref_state_updates: Dict[str, Tuple[bool, bool]] = {}
     results: List[Dict[str, Any]] = []
+
+    sec_prefs_p = target_profile.profile_dir / "Secure Preferences"
+    plain_prefs_p = target_profile.profile_dir / "Preferences"
+    sec_has_ext_mac = False
+    sec_has_settings_dict = False
+    if sec_prefs_p.is_file():
+        try:
+            sd_obj = json.loads(sec_prefs_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(sd_obj, dict):
+                sec_has_settings_dict = isinstance((sd_obj.get("extensions") or {}).get("settings"), dict)
+                prot = sd_obj.get("protection") or {}
+                macs = prot.get("macs") or {}
+                ext_macs = (macs.get("extensions") or {}).get("settings")
+                if ext_macs or prot.get("super_mac") or sd_obj.get("super_encrypted_hash"):
+                    sec_has_ext_mac = True
+        except Exception:
+            sec_has_ext_mac = True
 
     for item in raw_items:
         cid, _, _, _ = _match_extension_to_target(item, "chromium", peer_idx)
@@ -11317,6 +11814,18 @@ def apply_extensions_to_chromium(
             results.append({"name": item["name"], "target_id": cid, "status": "skipped", "reason": "目标未安装（已关闭自动挂载）"})
             continue
 
+        src_enabled = bool(item.get("enabled", True))
+        src_incognito = bool(item.get("allow_incognito", False))
+        src_pinned = bool(item.get("pinned", False))
+        if src_pinned and src_enabled:
+            if cid not in pin_cids:
+                pin_cids.append(cid)
+        elif (not src_pinned) and conflict_policy == "overwrite" and already_installed:
+            if cid not in unpin_cids:
+                unpin_cids.append(cid)
+        if already_installed and conflict_policy != "skip":
+            pref_state_updates[cid] = (src_enabled, src_incognito)
+
         src_eng = str(item.get("source_engine") or "")
         keys_w = 0
         idb_w = 0
@@ -11328,17 +11837,26 @@ def apply_extensions_to_chromium(
                 idb_w += int(item.get("idb_item_count") or 0)
             else:
                 s_les = src_pdir / "Local Extension Settings" / cid
+                d_les = target_profile.profile_dir / "Local Extension Settings" / cid
                 if s_les.is_dir():
-                    _copy_leveldb_or_blob_tree_without_lock(s_les, target_profile.profile_dir / "Local Extension Settings" / cid)
+                    _copy_leveldb_or_blob_tree_without_lock(s_les, d_les)
                     keys_w += int(item.get("storage_local_count") or 0)
+                elif conflict_policy == "overwrite" and d_les.is_dir():
+                    shutil.rmtree(d_les)
                 s_ses = src_pdir / "Sync Extension Settings" / cid
+                d_ses = target_profile.profile_dir / "Sync Extension Settings" / cid
                 if s_ses.is_dir():
-                    _copy_leveldb_or_blob_tree_without_lock(s_ses, target_profile.profile_dir / "Sync Extension Settings" / cid)
+                    _copy_leveldb_or_blob_tree_without_lock(s_ses, d_ses)
                     keys_w += int(item.get("storage_sync_count") or 0)
+                elif conflict_policy == "overwrite" and d_ses.is_dir():
+                    shutil.rmtree(d_ses)
                 for idb_sfx in (".indexeddb.leveldb", ".indexeddb.blob"):
                     s_idb = src_pdir / "IndexedDB" / f"chrome-extension_{cid}_0{idb_sfx}"
+                    d_idb = target_profile.profile_dir / "IndexedDB" / f"chrome-extension_{cid}_0{idb_sfx}"
                     if s_idb.is_dir():
-                        _copy_leveldb_or_blob_tree_without_lock(s_idb, target_profile.profile_dir / "IndexedDB" / f"chrome-extension_{cid}_0{idb_sfx}")
+                        _copy_leveldb_or_blob_tree_without_lock(s_idb, d_idb)
+                    elif conflict_policy == "overwrite" and d_idb.is_dir():
+                        shutil.rmtree(d_idb)
                 idb_w += int(item.get("idb_item_count") or 0)
         else:
             if "bundle_payload" in item:
@@ -11370,14 +11888,14 @@ def apply_extensions_to_chromium(
                 keys_w += len(s_loc) + len(s_syn)
                 idb_w += bridged
             else:
-                if s_loc:
+                if s_loc or (conflict_policy == "overwrite" and already_installed):
                     keys_w += _write_chromium_json_leveldb_dir(
                         target_profile.profile_dir / "Local Extension Settings" / cid,
                         s_loc,
                         conflict_policy=conflict_policy,
                     )
                     idb_w += bridged
-                if s_syn:
+                if s_syn or (conflict_policy == "overwrite" and already_installed):
                     keys_w += _write_chromium_json_leveldb_dir(
                         target_profile.profile_dir / "Sync Extension Settings" / cid,
                         s_syn,
@@ -11398,21 +11916,23 @@ def apply_extensions_to_chromium(
                     up_dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copytree(Path(item["ext_dir"]), up_dst)
                 else:
-                    desc_json = json.dumps({"external_update_url": update_url}, indent=2)
-                    for ext_root_d in ({ud / "External Extensions", target_root / "External Extensions"}):
-                        ext_root_d.mkdir(parents=True, exist_ok=True)
-                        jf = ext_root_d / f"{cid}.json"
-                        jf.write_text(desc_json, encoding="utf-8")
-                        if os.name != "nt":
-                            jf.chmod(0o644)
+                    if src_enabled:
+                        desc_json = json.dumps({"external_update_url": update_url}, indent=2)
+                        for ext_root_d in ({ud / "External Extensions", target_root / "External Extensions"}):
+                            ext_root_d.mkdir(parents=True, exist_ok=True)
+                            jf = ext_root_d / f"{cid}.json"
+                            jf.write_text(desc_json, encoding="utf-8")
+                            if os.name != "nt":
+                                jf.chmod(0o644)
                     pending_store_items.append({
                         "crx_id": cid,
                         "name": str(item["name"]),
                         "version": str(item["version"]),
+                        "enabled": src_enabled,
                         "config_summary": f"已预写入 {keys_w} 项配置键" + (f" / {idb_w} 项样式" if idb_w else ""),
                     })
             stats.extensions_installed += 1
-            status_str = "installed"
+            status_str = "installed" if src_enabled else "staged_disabled"
 
         stats.ext_storage_keys_written += keys_w
         stats.ext_idb_items_written += idb_w
@@ -11420,9 +11940,91 @@ def apply_extensions_to_chromium(
             "name": item["name"],
             "target_id": cid,
             "status": status_str,
+            "enabled": src_enabled,
             "keys_written": keys_w,
             "idb_written": idb_w,
         })
+
+    if not dry_run and (pin_cids or unpin_cids or (pref_state_updates and not sec_has_ext_mac)):
+        if pin_cids or unpin_cids or (pref_state_updates and not sec_has_settings_dict and not sec_has_ext_mac):
+            p_obj: Dict[str, Any] = {}
+            if plain_prefs_p.is_file():
+                try:
+                    loaded_p = json.loads(plain_prefs_p.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(loaded_p, dict):
+                        p_obj = loaded_p
+                except Exception:
+                    p_obj = {}
+            ext_p_obj = dict(p_obj.get("extensions") or {})
+            did_change_plain = False
+            if pin_cids or unpin_cids:
+                cur_pins = [str(x).lower() for x in (ext_p_obj.get("pinned_extensions") or []) if isinstance(x, str)]
+                new_pins = [x for x in cur_pins if x not in unpin_cids]
+                for pc in pin_cids:
+                    if pc not in new_pins:
+                        new_pins.append(pc)
+                if new_pins != cur_pins:
+                    ext_p_obj["pinned_extensions"] = new_pins
+                    did_change_plain = True
+            if pref_state_updates and not sec_has_ext_mac and not sec_has_settings_dict:
+                st_map = dict(ext_p_obj.get("settings") or {})
+                for cid_u, (en_u, inc_u) in pref_state_updates.items():
+                    if isinstance(st_map.get(cid_u), dict):
+                        rec_u = dict(st_map[cid_u])
+                        if en_u:
+                            rec_u["state"] = 1
+                            rec_u.pop("disable_reasons", None)
+                        else:
+                            rec_u["state"] = 0
+                            rec_u["disable_reasons"] = [1]
+                        if inc_u:
+                            rec_u["incognito"] = True
+                        elif conflict_policy == "overwrite" and "incognito" in rec_u:
+                            rec_u["incognito"] = False
+                        st_map[cid_u] = rec_u
+                        did_change_plain = True
+                ext_p_obj["settings"] = st_map
+            if did_change_plain:
+                p_obj["extensions"] = ext_p_obj
+                plain_prefs_p.parent.mkdir(parents=True, exist_ok=True)
+                tmp_pp = plain_prefs_p.parent / f".Preferences.tmp-{os.getpid()}"
+                tmp_pp.write_text(json.dumps(p_obj, ensure_ascii=False), encoding="utf-8")
+                if os.name != "nt":
+                    tmp_pp.chmod(0o600)
+                os.replace(tmp_pp, plain_prefs_p)
+
+        if pref_state_updates and not sec_has_ext_mac and sec_has_settings_dict and sec_prefs_p.is_file():
+            try:
+                s_obj = json.loads(sec_prefs_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(s_obj, dict):
+                    ext_s_obj = dict(s_obj.get("extensions") or {})
+                    st_map = dict(ext_s_obj.get("settings") or {})
+                    did_change_sec = False
+                    for cid_u, (en_u, inc_u) in pref_state_updates.items():
+                        if isinstance(st_map.get(cid_u), dict):
+                            rec_u = dict(st_map[cid_u])
+                            if en_u:
+                                rec_u["state"] = 1
+                                rec_u.pop("disable_reasons", None)
+                            else:
+                                rec_u["state"] = 0
+                                rec_u["disable_reasons"] = [1]
+                            if inc_u:
+                                rec_u["incognito"] = True
+                            elif conflict_policy == "overwrite" and "incognito" in rec_u:
+                                rec_u["incognito"] = False
+                            st_map[cid_u] = rec_u
+                            did_change_sec = True
+                    if did_change_sec:
+                        ext_s_obj["settings"] = st_map
+                        s_obj["extensions"] = ext_s_obj
+                        tmp_sp = sec_prefs_p.parent / f".SecurePreferences.tmp-{os.getpid()}"
+                        tmp_sp.write_text(json.dumps(s_obj, ensure_ascii=False), encoding="utf-8")
+                        if os.name != "nt":
+                            tmp_sp.chmod(0o600)
+                        os.replace(tmp_sp, sec_prefs_p)
+            except Exception:
+                pass
 
     if not dry_run and ext_ls_batches:
         dummy_st = ProfileImportStats(target_profile.dir_name, target_profile.display_name, 0, target_profile.display_name)
@@ -11480,6 +12082,9 @@ def export_extensions_for_bundle(
             "description": item["description"],
             "homepage_url": item["homepage_url"],
             "enabled": item["enabled"],
+            "allow_incognito": bool(item.get("allow_incognito", False)),
+            "pinned": bool(item.get("pinned", False)),
+            "granted_origins": list(item.get("granted_origins") or []),
             "source_profiles": item.get("source_profiles") or [],
             "storage_local": cfg["storage_local"],
             "storage_sync": cfg["storage_sync"],
@@ -11965,8 +12570,16 @@ def run_universal_session_migration(
                         continue
                     top_s = str(ck.get("top_site") or "")
                     enc_pk = format_gecko_partition_key(top_s) if (top_s and partitioned_mode == "convert") else None
+                    is_sec_i = int(ck.get("is_secure") or 0)
                     ss_in = int(ck.get("same_site") if ck.get("same_site") is not None else -1)
-                    ss_mod = GECKO_SAMESITE_UNSET if ss_in < 0 else ss_in
+                    if ss_in < 0 or (ss_in == 0 and not is_sec_i):
+                        ss_mod = GECKO_SAMESITE_UNSET
+                        ss_leg = 1
+                        ss_raw = 0
+                    else:
+                        ss_mod = ss_in
+                        ss_leg = ss_in
+                        ss_raw = ss_in
                     cks.append(ConvertedCookie(
                         origin_attributes=build_origin_attributes(int(ck.get("user_context_id") or 0), enc_pk),
                         name=name_s, value=val_s, host=host_s, base_domain=bd, path=path_s,
@@ -11974,9 +12587,9 @@ def run_universal_session_migration(
                         last_accessed_us=int(ck.get("last_accessed_us") or now_us),
                         creation_time_us=int(ck.get("creation_us") or now_us),
                         update_time_us=int(ck.get("update_us") or now_us),
-                        is_secure=int(ck.get("is_secure") or 0), is_httponly=int(ck.get("is_httponly") or 0),
-                        same_site_modern=ss_mod, same_site_legacy=(1 if ss_in < 0 else ss_in),
-                        raw_same_site=(0 if ss_in < 0 else ss_in), scheme_map=int(ck.get("scheme_map") or 2),
+                        is_secure=is_sec_i, is_httponly=int(ck.get("is_httponly") or 0),
+                        same_site_modern=ss_mod, same_site_legacy=ss_leg,
+                        raw_same_site=ss_raw, scheme_map=int(ck.get("scheme_map") or 2),
                         is_partitioned=(1 if enc_pk else 0), source_profile=pid,
                     ))
             ls_m: Dict[str, Dict[str, str]] = {}
@@ -13106,9 +13719,10 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
           </div>
           <div class="segmented" id="extFilterTabs" role="tablist" hidden>
             <button type="button" class="seg-btn is-active" data-ext-tab="all"><span>全部</span><span class="seg-count mono" id="ecnt-all">0</span></button>
+            <button type="button" class="seg-btn" data-ext-tab="enabled"><span>已启用</span><span class="seg-count mono" id="ecnt-enabled">0</span></button>
+            <button type="button" class="seg-btn" data-ext-tab="disabled"><span>未开启</span><span class="seg-count mono" id="ecnt-disabled">0</span></button>
             <button type="button" class="seg-btn" data-ext-tab="cfg"><span>含配置</span><span class="seg-count mono" id="ecnt-cfg">0</span></button>
             <button type="button" class="seg-btn" data-ext-tab="missing"><span id="extMissingTabLabel">目标未安装</span><span class="seg-count mono" id="ecnt-missing">0</span></button>
-            <button type="button" class="seg-btn" data-ext-tab="enabled"><span>来源已启用</span><span class="seg-count mono" id="ecnt-enabled">0</span></button>
             <button type="button" class="seg-btn" data-ext-tab="selected"><span>已选</span><span class="seg-count mono" id="ecnt-selected">0</span></button>
           </div>
         </div>
@@ -13201,11 +13815,15 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 
           <div class="toolbar-right">
             <div class="quick-actions">
-              <button type="button" class="quick-btn" data-ext-preset="cfg">仅选含配置</button>
-              <span class="quick-sep">·</span>
-              <button type="button" class="quick-btn" data-ext-preset="missing">仅选目标未装</button>
+              <button type="button" class="quick-btn" data-ext-preset="all_mig" title="勾选全部可迁移拓展（未开启拓展迁移后自动保持未开启状态）">全选可迁移</button>
               <span class="quick-sep">·</span>
               <button type="button" class="quick-btn" data-ext-preset="enabled">仅选已启用</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" data-ext-preset="disabled">仅选未开启</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" data-ext-preset="cfg">仅选含配置</button>
+              <span class="quick-sep">·</span>
+              <button type="button" class="quick-btn" data-ext-preset="missing">仅选未装</button>
               <span class="quick-sep">·</span>
               <button type="button" class="quick-btn" id="btnExtSelectVis">全选当前</button>
               <span class="quick-sep">·</span>
@@ -13903,12 +14521,14 @@ function renderExtensionsTable() {
   document.getElementById("ecnt-cfg").textContent = String(allExtensions.filter(function(e) { return e.has_config; }).length);
   document.getElementById("ecnt-missing").textContent = String(allExtensions.filter(function(e) { return !e.target_installed; }).length);
   document.getElementById("ecnt-enabled").textContent = String(allExtensions.filter(function(e) { return e.enabled; }).length);
+  document.getElementById("ecnt-disabled").textContent = String(allExtensions.filter(function(e) { return !e.enabled; }).length);
   document.getElementById("ecnt-selected").textContent = String(allExtensions.filter(function(e) { return selectedExtIds.has(e.ext_key); }).length);
 
   const filtered = allExtensions.filter(function(e) {
     if (activeExtTab === "cfg" && !e.has_config) return false;
     if (activeExtTab === "missing" && e.target_installed) return false;
     if (activeExtTab === "enabled" && !e.enabled) return false;
+    if (activeExtTab === "disabled" && e.enabled) return false;
     if (activeExtTab === "selected" && !selectedExtIds.has(e.ext_key)) return false;
     if (q) {
       const hitName = (e.name || "").toLowerCase().includes(q);
@@ -13964,10 +14584,11 @@ function renderExtensionsTable() {
     if (!e.can_migrate) {
       planTag = '<span class="micro-tag is-muted">' + esc(e.install_label || "暂不支持自动映射") + '</span>';
     } else if (e.install_mode === "already_installed") {
-      const dotCls = e.target_enabled ? "is-ok" : "is-warn";
+      const dotCls = (e.enabled && e.target_enabled) ? "is-ok" : "is-warn";
       planTag = '<span class="micro-tag is-auth"><span class="status-dot ' + dotCls + '"></span>' + esc(e.install_label) + '</span>';
     } else {
-      planTag = '<span class="micro-tag is-auth"><span class="status-dot is-ok"></span>' + esc(e.install_label) + '</span>';
+      const dotCls = e.enabled ? "is-ok" : "is-warn";
+      planTag = '<span class="micro-tag is-auth"><span class="status-dot ' + dotCls + '"></span>' + esc(e.install_label) + '</span>';
     }
     const samplePreview = (e.sample_keys || []).slice(0, 3).join(", ");
     const subHint = samplePreview || (e.target_id ? ("目标 ID: " + e.target_id) : (e.amo_slug ? ("AMO: " + e.amo_slug) : ""));
@@ -14001,8 +14622,10 @@ function renderExtensionsTable() {
 
     const extraBadges = [];
     extraBadges.push('<span class="micro-tag is-muted mono sso-tag"><span class="sso-tag-txt">v' + esc(e.version || "1.0") + '</span></span>');
-    if (!e.enabled) extraBadges.push('<span class="micro-tag is-muted sso-tag"><span class="sso-tag-txt">来源已禁用</span></span>');
+    if (!e.enabled) extraBadges.push('<span class="micro-tag sso-tag" title="来源未开启：迁移后自动保留禁用状态"><span class="status-dot is-warn"></span><span class="sso-tag-txt">未开启</span></span>');
     else if (e.is_unpacked) extraBadges.push('<span class="micro-tag sso-tag"><span class="sso-tag-txt">开发版</span></span>');
+    if (e.pinned) extraBadges.push('<span class="micro-tag is-muted sso-tag" title="已固定到工具栏"><span class="sso-tag-txt">已固定</span></span>');
+    if (e.allow_incognito) extraBadges.push('<span class="micro-tag is-muted sso-tag" title="允许在隐私/无痕窗口中运行"><span class="sso-tag-txt">隐私窗口</span></span>');
 
     const rowCls = "site-row" + (isSel && incExtGlobal ? " is-selected" : "") + (!e.can_migrate ? " is-disabled-row" : "");
     htmlParts.push(
@@ -14030,6 +14653,9 @@ function renderExtensionsTable() {
       ].join("");
 
       const layerChips = [];
+      layerChips.push('<span class="key-chip mono' + (e.enabled ? ' is-auth' : '') + '">状态: ' + (e.enabled ? '已启用' : '未开启(保留禁用)') + '</span>');
+      if (e.allow_incognito) layerChips.push('<span class="key-chip mono is-auth">隐私窗口: 允许</span>');
+      if (e.pinned) layerChips.push('<span class="key-chip mono is-auth">工具栏: 已固定</span>');
       layerChips.push('<span class="key-chip mono' + (locCnt > 0 ? ' is-auth' : '') + '">storage.local: ' + locCnt + ' 键</span>');
       layerChips.push('<span class="key-chip mono' + (synCnt > 0 ? ' is-auth' : '') + '">storage.sync: ' + synCnt + ' 键</span>');
       if (elsCnt > 0) layerChips.push('<span class="key-chip mono is-auth">extension LS: ' + elsCnt + ' 键</span>');
@@ -14547,9 +15173,11 @@ document.querySelectorAll("[data-ext-preset]").forEach(function(btn) {
       document.getElementById("includeExtensions").checked = true;
     }
     if (mode === "none") selectedExtIds.clear();
+    else if (mode === "all_mig") selectedExtIds = new Set(allExtensions.filter(function(e) { return e.can_migrate; }).map(function(e) { return e.ext_key; }));
     else if (mode === "cfg") selectedExtIds = new Set(allExtensions.filter(function(e) { return e.can_migrate && e.has_config; }).map(function(e) { return e.ext_key; }));
     else if (mode === "missing") selectedExtIds = new Set(allExtensions.filter(function(e) { return e.can_migrate && !e.target_installed; }).map(function(e) { return e.ext_key; }));
     else if (mode === "enabled") selectedExtIds = new Set(allExtensions.filter(function(e) { return e.can_migrate && e.enabled; }).map(function(e) { return e.ext_key; }));
+    else if (mode === "disabled") selectedExtIds = new Set(allExtensions.filter(function(e) { return e.can_migrate && !e.enabled; }).map(function(e) { return e.ext_key; }));
     renderExtensionsTable();
   });
 });

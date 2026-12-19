@@ -1,4 +1,4 @@
-# browser-sessions — 跨浏览器全向登录会话 · 拓展与配置一键互导工作台 (v0.2.1)
+# browser-sessions — 跨浏览器全向登录会话 · 拓展与配置一键互导工作台 (v0.2.2)
 
 > 原 `arc2zen-cookies` / `chromium2firefox-sessions` 统一升级为 **`browser-sessions`**（采用 `0.x.x` 版本规范，保留 `chromium2firefox_sessions.py` 与 `arc2zen_cookies.py` 兼容入口）。
 
@@ -15,11 +15,12 @@
 - **便携会话包（Portable Session Bundle）**：
   支持将勾选站点的三层会话导出为无损代理安全 `.json` 或 `PBKDF2-HMAC-SHA256`（210,000 轮 Encrypt-then-MAC）加密 `.psb` 会话文件，并随时导回任意 Chromium 或 Firefox 浏览器。
 
-## 核心能力 (v0.2.1)
+## 核心能力 (v0.2.2)
 
-1. **拓展 + 对应配置四向一键互导（`storage.local` + `storage.sync` + `IndexedDB` 脚本/样式 + MV3 未打包转码）**
-   - **跨内核智能匹配、官方 `browser-mappings` 与 MV3 转码直装**：内置 70+ 款主流拓展跨平台 ID 注册表（Violentmonkey、Tampermonkey、Stylus、uBlock Origin、Dark Reader、Bitwarden、1Password、小电视空降助手、Voyager、pakku、Read Frog、Immersive Translate、Vimium、Saladict、ZeroOmega、React/Vue DevTools 等）与 Mozilla AMO REST API v5（含 `browser-mappings/?browser=chrome` 映射表及瞬态超时重试保护）；目标为 Firefox / Zen Browser 时优先复用本机签名 `.xpi` 或下载校验 AMO `SHA-256` 签名包，对本地未打包 MV3 开发拓展及目标已开启 `xpinstall.signatures.required=false` 时的仅 Chrome WebExtension 自动执行 Chromium MV3 → Gecko MV3 清单转码（`background.service_worker` → `background.scripts`、剥离 `incognito: "split"` 与 Chrome 专有字段/权限、规范化根路径 `/` 资源引用）并预分配 `extensions.webextensions.uuids` 实现零点击激活；目标为 Chromium 家族时预写入配置目录并生成 `External Extensions/<id>.json` 与一键商店安装引导页（`/extensions-guide`）。
-   - **配置全分层无损转码**：支持 Chromium LevelDB（`Local Extension Settings` / `Sync Extension Settings` / Blink `IndexedDB` 含 `>64 KiB` 外置 `.indexeddb.blob` Snappy 解包）与 Gecko WebExtensions（`3647222921wleabcEoxlt-eengsairo.sqlite` SpiderMonkey `JSStructuredClone` + `.files/` Snappy Framed 大文件 + `storage-sync-v2.sqlite`）双向直写，支持 Stylus `stylish` IndexedDB 与 `dbInChromeStorage` 跨内核样式桥接以及 `chrome-extension://` ↔ `moz-extension://` 源前缀自动重写。
+1. **拓展 + 对应配置 + 启停/权限/固定状态四向无损互导（`storage.local` + `storage.sync` + `IndexedDB` + 未开启态/隐私窗口/MV3 站点权限/工具栏固定）**
+   - **跨内核智能匹配、通用词防撞库、官方 `browser-mappings` 与 MV3 安全转码直装**：内置 70+ 款主流拓展跨平台 ID 注册表（Violentmonkey、Tampermonkey、Stylus、uBlock Origin、Dark Reader、Bitwarden、1Password、小电视空降助手、Voyager、pakku、Read Frog、Immersive Translate、Vimium、Saladict、ZeroOmega、React/Vue DevTools 等）与 Mozilla AMO REST API v5（含 `browser-mappings/?browser=chrome` 映射表、精确全名优先双阶段校验与通用短词防误匹配保护）；目标为 Firefox / Zen Browser 时优先复用本机签名 `.xpi` 或下载校验 AMO `SHA-256` 签名包，对本地未打包 MV3 开发拓展及目标已开启 `xpinstall.signatures.required=false` 时的兼容 Chrome WebExtension 自动执行 Chromium MV3 → Gecko MV3 清单转码（`background.service_worker` → `background.scripts`、`userScripts` 移入 `optional_permissions`、规范化 `declarative_net_request` 与根路径 `/` 资源引用、校验 `_locales` 与 `default_locale` 一致性，自动拦截 `oauth2`/`offscreen`/`debugger` 等 Chrome 专有二进制/运行时拓展）并预分配 `extensions.webextensions.uuids` 实现零点击激活。
+   - **启停状态、隐私窗口权限、MV3 站点授权与工具栏固定全量保留**：未开启（已禁用）拓展迁移至 Firefox / Zen Browser 时自动预置 `extensions.json` `app-profile` `userDisabled: true` 状态（或将目标已启用同名拓展同步为禁用），迁移至 Chromium 时在不触发 `Secure Preferences` MAC 校验重置的前提下智能隔离未开启拓展（仅预写配置而不自动触发挂载激活）；双向同步无痕/隐私窗口运行权限（`incognito` ↔ `extension-preferences.json` `internal:privateBrowsingAllowed`）、预授权侧载 MV3 拓展 `host_permissions` / `content_scripts` 站点匹配（避免 Firefox MV3 默认 `origins: []` 静默拦截）以及工具栏固定顺序（`pinned_extensions` ↔ `browser.uiCustomization.state` `nav-bar`）。
+   - **配置全分层无损转码与空配置覆盖清理**：支持 Chromium LevelDB（`Local Extension Settings` / `Sync Extension Settings` / Blink `IndexedDB` 含 `>64 KiB` 外置 `.indexeddb.blob` Snappy 解包）与 Gecko WebExtensions（`3647222921wleabcEoxlt-eengsairo.sqlite` SpiderMonkey `JSStructuredClone` + `.files/` Snappy Framed 大文件 + `storage-sync-v2.sqlite`）双向直写、空字典 `{}` 覆盖清理、Stylus `stylish` IndexedDB ↔ `dbInChromeStorage` 跨内核样式桥接以及 `chrome-extension://` ↔ `moz-extension://` 源前缀自动重写。
 2. **三层登录态全向无损转换：HTTP Cookies + DOM `Local Storage` + Firebase `IndexedDB`**
    - **HTTP Cookies（跨钥匙串重编码 + Schema 24 / Gecko Schema 16 双向对齐）**：在 `Helium → ego lite` 等同内核不同浏览器互导时，自动使用来源钥匙串读取并使用目标浏览器专属钥匙串（含 Chromium `meta.version >= 24` 的 32 字节 `SHA-256(host_key)` 域绑定前缀与空值 51 字节密文不变量）重编码写入；跨内核互导自动往返转换 CHIPS 分区（`top_frame_site_key` ↔ `^partitionKey`）与毫秒级过期时间。
    - **DOM `Local Storage`（LevelDB Castagnoli `CRC32C` ↔ Gecko LSNG）**：内置完整 C++ LevelDB 32KB `CRC32C` 块读写器与 Gecko LSNG（Snappy + UTF-16LE/UTF-8）双向引擎，无损保留 Discord 等站点的非配对 UTF-16 代理项（Lone Surrogates），并支持 Telegram Web `/k/` 与 `/a/` 双端密钥自动互补。

@@ -663,8 +663,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.1")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.1")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.2")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.2")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -714,9 +714,11 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.1", html)
+            self.assertIn("v0.2.2", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
+            self.assertIn('data-ext-tab="disabled"', html)
+            self.assertIn('data-ext-preset="all_mig"', html)
             self.assertIn('id="openTargetBtn"', html)
             self.assertIn("/api/decode_bundle", html)
             self.assertIn("[hidden] { display: none !important; }", html)
@@ -745,8 +747,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.1")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.1")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.2")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.2")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -1681,6 +1683,341 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         self.assertFalse(reg_xpi.exists())
         self.assertFalse(gf_xpi.exists())
         self.assertFalse(bili_xpi.exists())
+
+    def test_11_v022_disabled_state_incognito_mv3_origins_pinning_and_collision_guard(self) -> None:
+        import unittest.mock
+        import zipfile
+
+        # 1. Generic stem collision guard & AMO full-name priority
+        self.assertEqual(mod._normalize_ext_match_name("AI Sidebar"), "")
+        self.assertEqual(mod._normalize_ext_match_name("New Tab"), "")
+        self.assertEqual(mod._normalize_ext_full_name("AI Sidebar"), "aisidebar")
+        self.assertNotEqual(mod._normalize_ext_match_name("Violentmonkey"), "")
+
+        fake_amo_search = {
+            "results": [
+                {
+                    "guid": "wrong-popular@addon",
+                    "slug": "ai-sidebar-chatgpt-pro",
+                    "name": {"en-US": "AI Sidebar - ChatGPT Assistant"},
+                    "homepage": {"en-US": "https://wrong.example.com"},
+                    "current_version": {"version": "9.9", "file": {"url": "https://amo.test/wrong.xpi", "hash": ""}},
+                },
+                {
+                    "guid": "exact-ai-sidebar@addon",
+                    "slug": "ai-sidebar-exact",
+                    "name": {"en-US": "AI Sidebar"},
+                    "homepage": {"en-US": "https://exact.example.com"},
+                    "current_version": {"version": "1.2", "file": {"url": "https://amo.test/exact.xpi", "hash": ""}},
+                },
+            ]
+        }
+        mod.clear_runtime_caches()
+        with unittest.mock.patch.object(mod, "_fetch_amo_json", return_value=(fake_amo_search, False)):
+            hit_exact = mod._lookup_amo_addon(search_name="AI Sidebar")
+            self.assertIsNotNone(hit_exact)
+            self.assertEqual(hit_exact["guid"], "exact-ai-sidebar@addon")
+
+        fake_amo_only_partial = {"results": [fake_amo_search["results"][0]]}
+        mod.clear_runtime_caches()
+        with unittest.mock.patch.object(mod, "_fetch_amo_json", return_value=(fake_amo_only_partial, False)):
+            self.assertIsNone(mod._lookup_amo_addon(search_name="AI Sidebar"))
+
+        # 2. CWS MV3 repack safety guard + userScripts/DNR/_locales transcode checks
+        oauth_dir = self.root / "cws_oauth_ext"
+        oauth_dir.mkdir(parents=True, exist_ok=True)
+        (oauth_dir / "manifest.json").write_text(
+            json.dumps({"manifest_version": 3, "name": "OAuthOnly", "version": "1.0", "oauth2": {"client_id": "x", "scopes": []}}),
+            encoding="utf-8",
+        )
+        self.assertFalse(mod._can_repack_chromium_ext_for_gecko(oauth_dir, is_unpacked=False))
+
+        dnr_dir = self.root / "dnr_userscripts_ext"
+        (dnr_dir / "_locales").mkdir(parents=True, exist_ok=True)  # empty _locales without messages.json
+        (dnr_dir / "manifest.json").write_text(
+            json.dumps({
+                "manifest_version": 3,
+                "name": "DnrUserScripts",
+                "version": "1.0",
+                "default_locale": "en",
+                "permissions": ["storage", "userScripts", "declarativeNetRequest"],
+                "declarative_net_request": {"rule_resources": [{"id": "r1", "enabled": True, "path": "/rules/r1.json"}]},
+            }),
+            encoding="utf-8",
+        )
+        trans_mf = mod._transcode_chromium_manifest_for_gecko(
+            json.loads((dnr_dir / "manifest.json").read_text(encoding="utf-8")),
+            "dnr-userscripts@migrated.local",
+            src_dir=dnr_dir,
+        )
+        self.assertNotIn("userScripts", trans_mf["permissions"])
+        self.assertIn("userScripts", trans_mf["optional_permissions"])
+        self.assertEqual(trans_mf["declarative_net_request"]["rule_resources"][0]["path"], "rules/r1.json")
+        self.assertNotIn("default_locale", trans_mf)
+
+        # 3. Multi-profile Chromium source -> Gecko target:
+        #    - Extension A (`Violentmonkey`): enabled in Default (pinned), disabled in Profile 1 (with extra keys) -> OR-merged as enabled + pinned!
+        #    - Extension B (`StorageAce` CWS MV3): disabled (`disable_reasons: [1]`) + `incognito: true` + `host_permissions` -> newly sideloaded in Gecko as userDisabled=True, active=False, privateBrowsingAllowed, MV3 origins pre-granted!
+        #    - Extension C (`ClearURLs`): disabled in Chromium, ALREADY installed & active in Zen with stale storage.local -> synced to userDisabled=True, active=False and stale storage.local cleared on overwrite!
+        chr_p0 = self.arc_root / "User Data" / "Default"
+        chr_p1 = self.arc_root / "User Data" / "Profile 1"
+        chr_p1.mkdir(parents=True, exist_ok=True)
+        (chr_p1 / "Network").mkdir(parents=True, exist_ok=True)
+
+        vm_cid = "jinjaccalgkegednnccohejagnlnfdag"
+        vm_gid = "{aecec67f-0d10-4fa7-b7c7-609a2db280cf}"
+        sa_cid = "cpbgcbmddckpmhfbdckeolkkhkjjmplo"
+        sa_gid = "storageace@migrated.local"
+        cu_cid = "lckanjgmijmafbedllaakclkaicjfmnk"
+        cu_gid = "{74145f27-f039-47ce-a470-a662b129930a}"
+
+        for pdir in (chr_p0, chr_p1):
+            v_d = pdir / "Extensions" / vm_cid / "2.31.0_0"
+            v_d.mkdir(parents=True, exist_ok=True)
+            (v_d / "manifest.json").write_text(
+                json.dumps({"manifest_version": 3, "name": "Violentmonkey", "version": "2.31.0", "action": {"default_title": "VM"}, "host_permissions": ["<all_urls>"]}),
+                encoding="utf-8",
+            )
+
+        sa_d = chr_p0 / "Extensions" / sa_cid / "1.5.0_0"
+        sa_d.mkdir(parents=True, exist_ok=True)
+        (sa_d / "popup.html").write_text("<!doctype html>", encoding="utf-8")
+        (sa_d / "manifest.json").write_text(
+            json.dumps({
+                "manifest_version": 3,
+                "name": "StorageAce",
+                "version": "1.5.0",
+                "permissions": ["storage", "cookies"],
+                "host_permissions": ["https://*.github.com/*"],
+                "content_scripts": [{"matches": ["https://app.example.org/*"], "js": ["cs.js"]}],
+                "action": {"default_popup": "/popup.html"},
+            }),
+            encoding="utf-8",
+        )
+        (sa_d / "cs.js").write_text("console.log(1);", encoding="utf-8")
+
+        cu_d = chr_p0 / "Extensions" / cu_cid / "1.27.3_0"
+        cu_d.mkdir(parents=True, exist_ok=True)
+        (cu_d / "manifest.json").write_text(
+            json.dumps({"manifest_version": 2, "name": "ClearURLs", "version": "1.27.3", "permissions": ["storage"]}),
+            encoding="utf-8",
+        )
+
+        (chr_p0 / "Preferences").write_text(
+            json.dumps({"extensions": {"pinned_extensions": [vm_cid]}}),
+            encoding="utf-8",
+        )
+        (chr_p0 / "Secure Preferences").write_text(
+            json.dumps({
+                "extensions": {
+                    "settings": {
+                        vm_cid: {"state": 1, "location": 1, "incognito": False},
+                        sa_cid: {"location": 1, "disable_reasons": [1], "incognito": True},
+                        cu_cid: {"state": 0, "location": 1, "disable_reasons": [1]},
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+        # Profile 1 has Violentmonkey disabled, but more storage keys -> merged state must keep enabled=True & pinned=True!
+        (chr_p1 / "Secure Preferences").write_text(
+            json.dumps({"extensions": {"settings": {vm_cid: {"state": 0, "location": 1, "disable_reasons": [1]}}}}),
+            encoding="utf-8",
+        )
+        mod._write_chromium_json_leveldb_dir(
+            chr_p1 / "Local Extension Settings" / vm_cid,
+            {"k1": 1, "k2": 2},
+            conflict_policy="overwrite",
+        )
+
+        # Pre-populate Zen target with ClearURLs currently ACTIVE + stale storage.local + realistic uiCustomization state
+        cu_uid = "11111111-2222-4333-8444-555555555555"
+        cu_xpi = self.zen_prof_dir / "extensions" / f"{cu_gid}.xpi"
+        cu_xpi.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(cu_xpi, "w") as zf:
+            zf.writestr("manifest.json", json.dumps({"manifest_version": 2, "name": "ClearURLs", "version": "1.27.3", "browser_specific_settings": {"gecko": {"id": cu_gid}}}))
+        (self.zen_prof_dir / "extensions.json").write_text(
+            json.dumps({
+                "schemaVersion": 37,
+                "addons": [
+                    {
+                        "id": cu_gid,
+                        "location": "app-profile",
+                        "type": "extension",
+                        "version": "1.27.3",
+                        "active": True,
+                        "userDisabled": False,
+                        "appDisabled": False,
+                        "visible": True,
+                        "seen": True,
+                        "path": str(cu_xpi),
+                        "defaultLocale": {"name": "ClearURLs"},
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+        ui_state_init = {
+            "placements": {
+                "nav-bar": ["back-button", "forward-button", "urlbar-container", "unified-extensions-button"],
+                "unified-extensions-area": [f"{mod._gecko_make_widget_id(vm_gid)}-browser-action"],
+            },
+            "seen": [],
+            "currentVersion": 20,
+        }
+        (self.zen_prof_dir / "prefs.js").write_text(
+            'user_pref("xpinstall.signatures.required", false);\n'
+            f'user_pref("extensions.webextensions.uuids", {json.dumps(json.dumps({cu_gid: cu_uid}))});\n'
+            f'user_pref("browser.uiCustomization.state", {json.dumps(json.dumps(ui_state_init))});\n',
+            encoding="utf-8",
+        )
+        zp_init = mod.discover_zen_profiles(str(self.zen_root))[0]
+        mod._write_gecko_webext_storage_local_sqlite(
+            zp_init, cu_uid, {"stale_rule": "must_be_cleared"}, conflict_policy="overwrite", now_us=int(time.time() * 1_000_000), idb_user_ver=2621448
+        )
+        self.assertEqual(mod.read_gecko_extension_config(self.zen_prof_dir, cu_gid, cu_uid)["storage_local"], {"stale_rule": "must_be_cleared"})
+
+        def _fake_amo_lookup_v22(*, slug_or_guid=None, search_name=None, homepage_url="", crx_id=None):
+            if slug_or_guid in (vm_gid, "violentmonkey") or search_name == "Violentmonkey":
+                return {"guid": vm_gid, "slug": "violentmonkey", "version": "2.31.0", "url": "https://amo.test/vm.xpi", "hash": ""}
+            return None
+
+        def _fake_amo_dl_v22(amo_meta, dest_xpi: Path) -> bool:
+            dest_xpi.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(dest_xpi, "w") as zf:
+                zf.writestr(
+                    "manifest.json",
+                    json.dumps({
+                        "manifest_version": 3,
+                        "name": "Violentmonkey",
+                        "version": "2.31.0",
+                        "action": {"default_title": "VM"},
+                        "host_permissions": ["<all_urls>"],
+                        "browser_specific_settings": {"gecko": {"id": vm_gid}},
+                    }),
+                )
+            return True
+
+        empty_peer = {"gecko_by_id": {}, "gecko_by_name": {}, "gecko_by_hp": {}, "crx_by_id": {}, "crx_by_name": {}, "crx_by_hp": {}}
+        with unittest.mock.patch.object(mod, "_get_local_peer_extension_index", return_value=empty_peer), \
+             unittest.mock.patch.object(mod, "_lookup_amo_addon", side_effect=_fake_amo_lookup_v22), \
+             unittest.mock.patch.object(mod, "_download_verified_amo_xpi", side_effect=_fake_amo_dl_v22):
+            rep22 = mod.run_universal_session_migration(
+                source_selector=str(self.arc_root),
+                target_selector=str(self.zen_root),
+                selected_base_domains=[],
+                include_cookies=False,
+                include_local_storage=False,
+                include_extensions=True,
+                selected_extension_ids=[vm_cid, sa_cid, cu_cid],
+                install_missing_extensions=True,
+                conflict_policy="overwrite",
+                dry_run=False,
+            )
+            self.assertEqual(rep22.summary_totals()["extensions_installed"], 2)
+            self.assertEqual(rep22.summary_totals()["extensions_updated"], 1)
+
+        # Verify Gecko extensions.json disabled preservation for BOTH newly sideloaded StorageAce AND pre-existing ClearURLs
+        ej_after = json.loads((self.zen_prof_dir / "extensions.json").read_text(encoding="utf-8"))
+        by_id_after = {a["id"]: a for a in ej_after["addons"]}
+        self.assertIn(sa_gid, by_id_after)
+        self.assertEqual(by_id_after[sa_gid]["location"], "app-profile")
+        self.assertTrue(by_id_after[sa_gid]["userDisabled"])
+        self.assertFalse(by_id_after[sa_gid]["active"])
+        self.assertTrue(by_id_after[cu_gid]["userDisabled"])
+        self.assertFalse(by_id_after[cu_gid]["active"])
+
+        # Verify ClearURLs stale storage.local was wiped by empty source overwrite
+        self.assertEqual(mod.read_gecko_extension_config(self.zen_prof_dir, cu_gid, cu_uid)["storage_local"], {})
+        # Verify Violentmonkey multi-profile merged config + toolbar pinning in prefs.js
+        self.assertEqual(mod.read_gecko_extension_config(self.zen_prof_dir, vm_gid)["storage_local"], {"k1": 1, "k2": 2})
+        pinned_widgets_after = mod._read_gecko_pinned_widget_ids(self.zen_prof_dir)
+        self.assertIn(f"{mod._gecko_make_widget_id(vm_gid)}-browser-action", pinned_widgets_after)
+
+        # Verify extension-preferences.json: StorageAce has internal:privateBrowsingAllowed + MV3 origins; Violentmonkey has <all_urls>
+        ep_after = mod._read_gecko_extension_preferences(self.zen_prof_dir)
+        self.assertIn("internal:privateBrowsingAllowed", ep_after[sa_gid]["permissions"])
+        self.assertIn("https://*.github.com/*", ep_after[sa_gid]["origins"])
+        self.assertIn("https://app.example.org/*", ep_after[sa_gid]["origins"])
+        self.assertIn("<all_urls>", ep_after[vm_gid]["origins"])
+
+        # 4. Reverse direction (Gecko -> MAC-protected Chromium target) + bundle roundtrip
+        mac_chr = self.root / "MacProtectedChrome"
+        mac_def = mac_chr / "User Data" / "Default"
+        (mac_def / "Network").mkdir(parents=True, exist_ok=True)
+        (mac_def / "Preferences").write_text("{}", encoding="utf-8")
+        sec_before_str = json.dumps(
+            {"protection": {"macs": {"extensions": {"settings": {cu_cid: "HMAC_SIG"}}}}, "extensions": {"settings": {cu_cid: {"state": 1, "location": 1}}}},
+            sort_keys=True,
+        )
+        (mac_def / "Secure Preferences").write_text(sec_before_str, encoding="utf-8")
+        # Seed Violentmonkey in extensions.json as active so Gecko source scan sees VM (enabled, pinned) & ClearURLs (disabled)
+        ej_after["addons"].append({
+            "id": vm_gid,
+            "location": "app-profile",
+            "type": "extension",
+            "version": "2.31.0",
+            "active": True,
+            "userDisabled": False,
+            "appDisabled": False,
+            "path": str(self.zen_prof_dir / "extensions" / f"{vm_gid}.xpi"),
+            "defaultLocale": {"name": "Violentmonkey"},
+        })
+        (self.zen_prof_dir / "extensions.json").write_text(json.dumps(ej_after), encoding="utf-8")
+        # Also test uninstalled disabled addon (`Dark Reader` disabled in Zen) -> must NOT create External Extensions/<dr_cid>.json!
+        dr_gid = "addon@darkreader.org"
+        dr_cid = "eimadpbcbfnmbkopoojfekhnkhdbieeh"
+        ej_after["addons"].append({
+            "id": dr_gid,
+            "location": "app-profile",
+            "type": "extension",
+            "version": "4.9.96",
+            "active": False,
+            "userDisabled": True,
+            "appDisabled": False,
+            "defaultLocale": {"name": "Dark Reader"},
+        })
+        (self.zen_prof_dir / "extensions.json").write_text(json.dumps(ej_after), encoding="utf-8")
+
+        bundle_v22 = mod.export_sessions_to_bundle_dict(
+            source_selector=str(self.zen_root),
+            selected_base_domains=[],
+            include_cookies=False,
+            include_local_storage=False,
+            include_extensions=True,
+            selected_extension_ids=[vm_gid, dr_gid],
+        )
+        b_exts = {e["source_id"]: e for e in bundle_v22["extensions"]}
+        self.assertTrue(b_exts[vm_gid]["enabled"])
+        self.assertTrue(b_exts[vm_gid]["pinned"])
+        self.assertFalse(b_exts[dr_gid]["enabled"])
+
+        mod.run_universal_session_migration(
+            bundle_data=bundle_v22,
+            target_selector=str(mac_chr),
+            selected_base_domains=[],
+            include_cookies=False,
+            include_local_storage=False,
+            include_extensions=True,
+            install_missing_extensions=True,
+            dry_run=False,
+        )
+        # MAC-protected Secure Preferences MUST remain byte-for-byte untouched!
+        self.assertEqual((mac_def / "Secure Preferences").read_text(encoding="utf-8"), sec_before_str)
+        # Enabled Violentmonkey wrote External Extensions/<vm_cid>.json and pinned_extensions in plain Preferences
+        self.assertTrue((mac_chr / "User Data" / "External Extensions" / f"{vm_cid}.json").is_file())
+        # Disabled Dark Reader did NOT write External Extensions/<dr_cid>.json, and appears in kept-disabled guide section!
+        self.assertFalse((mac_chr / "User Data" / "External Extensions" / f"{dr_cid}.json").exists())
+        plain_p_after = json.loads((mac_def / "Preferences").read_text(encoding="utf-8"))
+        self.assertIn(vm_cid, plain_p_after["extensions"]["pinned_extensions"])
+        guide_txt = (mac_chr / "User Data" / "Migrated Extensions" / "install_pending_extensions.html").read_text(encoding="utf-8")
+        self.assertIn("来源未开启拓展", guide_txt)
+        self.assertIn("Dark Reader", guide_txt)
+
+        # 5. Rollback Zen backup removes newly created extension-preferences.json & sideloaded XPIs
+        mod.rollback_zen_backup(zp_init)
+        self.assertFalse((self.zen_prof_dir / "extension-preferences.json").exists())
+        self.assertFalse((self.zen_prof_dir / "extensions" / f"{sa_gid}.xpi").exists())
 
 
 if __name__ == "__main__":
