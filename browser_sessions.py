@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.2.6"
+TOOL_VERSION = "0.2.7"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -330,6 +330,36 @@ def is_transient_waf_cookie(name: str) -> bool:
     if low in WAF_TRANSIENT_LOWER_NAMES:
         return True
     return low.startswith(WAF_TRANSIENT_PREFIXES)
+
+
+def is_cross_engine_bound_cookie(host: str, name: str) -> bool:
+    """Return True for device/engine-bound cookies (such as Discord's `dbind`) that must be stripped on cross-engine migrations."""
+    if not name or name.strip().lower() != "dbind":
+        return False
+    clean_h = strip_brackets_and_dots(host).lower()
+    return compute_base_domain(clean_h) == "discord.com"
+
+
+def _filter_preserved_cookie_batches(
+    batches: Sequence[Tuple[List[Any], Any]],
+    preserved_bds: Set[str],
+) -> List[Tuple[List[Any], Any]]:
+    if not preserved_bds:
+        return list(batches)
+    skip_bds: Set[str] = set(preserved_bds)
+    for bd in list(preserved_bds):
+        t1, _ = get_sso_companion_domains(bd)
+        skip_bds.update(t1)
+    out: List[Tuple[List[Any], Any]] = []
+    for cks, st in batches:
+        kept = []
+        for c in cks:
+            if c.base_domain in skip_bds:
+                st.skipped_existing += 1
+            else:
+                kept.append(c)
+        out.append((kept, st))
+    return out
 
 
 def get_sso_companion_domains(base_domain: str) -> Tuple[List[str], List[str]]:
@@ -1264,6 +1294,7 @@ _DISCORD_LDB_PREFIXES: Tuple[bytes, ...] = (
 _DISCORD_ENGINE_BOUND_LS_KEYS: Set[str] = {
     "deviceProperties",
     "devicePropertiesVersion",
+    "installation_id_v3",
     "gateway_encoding_override",
     "GatewayEncodingStore",
     "DerivedQosDataStore",
@@ -1274,26 +1305,96 @@ _DISCORD_ENGINE_BOUND_LS_KEYS: Set[str] = {
 }
 
 
-def _sanitize_discord_cross_engine_ls(kv: Dict[str, str], target_engine: str) -> Dict[str, str]:
-    """Strip engine-bound Discord super-properties, gateway encoding overrides, and libdiscore
-    experiment/QoS caches when migrating across browser engines (e.g. Chromium -> Gecko or
-    Gecko -> Chromium) while preserving authentication (`token`, `tokens`, `user_id_cache`,
+def _sanitize_discord_cross_engine_ls(
+    kv: Dict[str, str],
+    target_engine: str,
+    *,
+    source_engine: Optional[str] = None,
+) -> Dict[str, str]:
+    """Strip engine-bound Discord super-properties, installation IDs, gateway encoding overrides,
+    and libdiscore experiment/QoS caches when migrating across browser engines (e.g. Chromium -> Gecko
+    or Gecko -> Chromium) while preserving authentication (`token`, `tokens`, `user_id_cache`,
     `MultiAccountStore`, `email_cache`) and user UI preferences."""
     if not kv:
         return kv
-    raw_dp = kv.get("deviceProperties") or ""
-    is_cross_engine = True
-    if raw_dp:
-        low_dp = raw_dp.lower()
-        if target_engine == "gecko" and '"firefox"' in low_dp:
-            is_cross_engine = False
-        elif target_engine == "chromium" and ('"chrome"' in low_dp or '"chromium"' in low_dp):
-            is_cross_engine = False
+    if source_engine in ("chromium", "gecko"):
+        is_cross_engine = source_engine != target_engine
+    else:
+        raw_dp = kv.get("deviceProperties") or ""
+        is_cross_engine = True
+        if raw_dp:
+            low_dp = raw_dp.lower()
+            if target_engine == "gecko" and '"firefox"' in low_dp:
+                is_cross_engine = False
+            elif target_engine == "chromium" and ('"chrome"' in low_dp or '"chromium"' in low_dp):
+                is_cross_engine = False
     always_strip = {"gateway_encoding_override", "stylebot-cache", "ljs-hide"}
     keys_to_drop = _DISCORD_ENGINE_BOUND_LS_KEYS if is_cross_engine else always_strip
     if not any(k in kv for k in keys_to_drop):
         return kv
     return {k: v for k, v in kv.items() if k not in keys_to_drop}
+
+
+_DISCORD_TOKEN_EPOCH_SEC = 1_293_840_000  # 2011-01-01T00:00:00Z
+
+
+def _parse_discord_token_meta(token_str: Optional[str]) -> Tuple[Optional[str], Optional[int]]:
+    """Decode non-secret `(user_id_snowflake, issued_unix_sec)` from a 3-part Discord user token."""
+    if not token_str or not isinstance(token_str, str):
+        return None, None
+    clean = token_str.strip().strip('"')
+    parts = clean.split(".")
+    if len(parts) != 3:
+        return None, None
+    uid_out: Optional[str] = None
+    issued_out: Optional[int] = None
+    try:
+        p0 = parts[0] + ("=" * ((4 - len(parts[0]) % 4) % 4))
+        dec_uid = base64.urlsafe_b64decode(p0.encode("ascii")).decode("ascii")
+        if dec_uid.isdigit() and 10 <= len(dec_uid) <= 24:
+            uid_out = dec_uid
+    except Exception:
+        uid_out = None
+    try:
+        p1 = parts[1] + ("=" * ((4 - len(parts[1]) % 4) % 4))
+        ts_bytes = base64.urlsafe_b64decode(p1.encode("ascii"))
+        if 3 <= len(ts_bytes) <= 8:
+            val = int.from_bytes(ts_bytes, "big")
+            if 0 < val < _DISCORD_TOKEN_EPOCH_SEC:
+                issued_out = val + _DISCORD_TOKEN_EPOCH_SEC
+            elif _DISCORD_TOKEN_EPOCH_SEC <= val <= MAX_UNIX_SECONDS:
+                issued_out = val
+    except Exception:
+        issued_out = None
+    return uid_out, issued_out
+
+
+def _extract_discord_activity_ts_ms(kv: Dict[str, str], fallback_origin_ts_us: int = 0) -> int:
+    best_ms = 0
+    raw_proto_ts = kv.get("UserSettingsProtoLastWriteTimes")
+    if raw_proto_ts:
+        try:
+            pt = json.loads(raw_proto_ts)
+            if isinstance(pt, dict):
+                for v in pt.values():
+                    if isinstance(v, (int, float)) and int(v) > best_ms:
+                        best_ms = int(v)
+        except Exception:
+            pass
+    raw_hb = kv.get("LAST_CLIENT_HEARTBEAT_SESSION")
+    if raw_hb:
+        try:
+            hb = json.loads(raw_hb)
+            if isinstance(hb, dict):
+                for k in ("lastUsedTimestamp", "createdAtTimestamp"):
+                    v = hb.get(k)
+                    if isinstance(v, (int, float)) and int(v) > best_ms:
+                        best_ms = int(v)
+        except Exception:
+            pass
+    if best_ms <= 0 and fallback_origin_ts_us > 0:
+        best_ms = int(fallback_origin_ts_us // 1000)
+    return best_ms
 
 
 def _extract_active_discord_user_id(kv: Dict[str, str]) -> Optional[str]:
@@ -1341,6 +1442,110 @@ def _extract_valid_discord_token_str(kv: Dict[str, str], active_uid: Optional[st
         except Exception:
             pass
     return None
+
+
+def _extract_discord_effective_auth(
+    kv: Dict[str, str],
+) -> Tuple[Optional[str], Optional[str], Optional[int], bool]:
+    """Return `(user_id, token_str, issued_sec, explicit_logged_out)` from a Discord LocalStorage snapshot."""
+    if not kv:
+        return None, None, None, False
+    raw_uid = kv.get("user_id_cache")
+    parsed_uid: Optional[str] = None
+    if raw_uid:
+        try:
+            u_obj = json.loads(raw_uid)
+        except Exception:
+            u_obj = raw_uid.strip().strip('"')
+        if isinstance(u_obj, str) and u_obj.strip() and u_obj.strip().lower() != "null":
+            parsed_uid = u_obj.strip()
+
+    explicit_logged_out = False
+    raw_mas = kv.get("MultiAccountStore")
+    if raw_mas:
+        try:
+            mas = json.loads(raw_mas)
+            users = ((mas.get("_state") or {}).get("users")) if isinstance(mas, dict) else None
+            if isinstance(users, list) and users:
+                target_u = None
+                if parsed_uid:
+                    matched = [u for u in users if isinstance(u, dict) and str(u.get("id") or "") == parsed_uid]
+                    if matched:
+                        target_u = matched[0]
+                elif len(users) == 1 and isinstance(users[0], dict):
+                    target_u = users[0]
+                if target_u is not None and int(target_u.get("tokenStatus", 2)) != 2:
+                    explicit_logged_out = True
+        except Exception:
+            pass
+
+    if explicit_logged_out:
+        return parsed_uid, None, None, True
+
+    tok = _extract_valid_discord_token_str(kv, parsed_uid)
+    if not tok and kv.get("tokens"):
+        try:
+            t_map = json.loads(kv["tokens"])
+            if isinstance(t_map, dict):
+                real_entries = [
+                    (str(k), str(v).strip())
+                    for k, v in t_map.items()
+                    if str(k) != "__analytics__" and isinstance(v, str) and len(v.strip()) >= 20
+                ]
+                if len(real_entries) == 1:
+                    if not parsed_uid:
+                        parsed_uid = real_entries[0][0]
+                    tok = real_entries[0][1]
+        except Exception:
+            pass
+
+    sf_uid, issued_sec = _parse_discord_token_meta(tok) if tok else (None, None)
+    return (sf_uid or parsed_uid), tok, issued_sec, False
+
+
+def _resolve_discord_local_storage_merge(
+    inc_kv: Dict[str, str],
+    dst_kv: Dict[str, str],
+    *,
+    src_ts_us: int = 0,
+    dst_ts_us: int = 0,
+) -> Tuple[Dict[str, str], bool]:
+    """Protect a newer valid Discord session in `dst_kv` from being overwritten by an older unpurged
+    or logged-out `inc_kv` even under `conflict_policy='overwrite'`.
+    Returns `(resolved_inc_kv, keep_target_entirely)`."""
+    if not dst_kv:
+        return inc_kv, False
+    dst_uid, dst_tok, dst_issued, dst_logged_out = _extract_discord_effective_auth(dst_kv)
+    if dst_logged_out or not dst_tok:
+        return inc_kv, False
+
+    inc_uid, inc_tok, inc_issued, inc_logged_out = _extract_discord_effective_auth(inc_kv)
+    if inc_logged_out:
+        return dst_kv, True
+    if not inc_tok:
+        if inc_uid and dst_uid and inc_uid == dst_uid:
+            merged = dict(inc_kv)
+            merged["token"] = json.dumps(dst_tok)
+            if "tokens" in dst_kv and merged.get("tokens") in (None, "", "{}"):
+                merged["tokens"] = dst_kv["tokens"]
+            if "MultiAccountStore" in dst_kv and "MultiAccountStore" not in merged:
+                merged["MultiAccountStore"] = dst_kv["MultiAccountStore"]
+            return merged, False
+        return dst_kv, True
+
+    if inc_tok == dst_tok:
+        return inc_kv, False
+
+    if inc_issued is not None and dst_issued is not None and inc_issued != dst_issued:
+        if dst_issued > inc_issued:
+            return dst_kv, True
+        return inc_kv, False
+
+    inc_act_ms = _extract_discord_activity_ts_ms(inc_kv, src_ts_us)
+    dst_act_ms = _extract_discord_activity_ts_ms(dst_kv, dst_ts_us)
+    if dst_act_ms > 0 and (inc_act_ms <= 0 or dst_act_ms > inc_act_ms):
+        return dst_kv, True
+    return inc_kv, False
 
 
 def read_arc_profile_local_storage(
@@ -1627,11 +1832,13 @@ def apply_local_storage_to_zen(
     ls_batches: Sequence[Tuple[List[Tuple[GeckoOriginSpec, Dict[str, str], int]], ProfileImportStats]],
     *,
     conflict_policy: str = "overwrite",
+    source_engine: Optional[str] = None,
     now_us: int,
     dry_run: bool = False,
-) -> None:
+) -> Set[str]:
     wrote_any_origin = False
     written_dir_names: List[str] = []
+    preserved_discord_bds: Set[str] = set()
     default_storage_root = zen_profile.path / "storage" / "default"
 
     for origin_entries, stats in ls_batches:
@@ -1665,7 +1872,7 @@ def apply_local_storage_to_zen(
                                 c_conv = "conversion_type" if "conversion_type" in cols_d else "1"
                                 c_comp = "compression_type" if "compression_type" in cols_d else "0"
                                 for dk, dconv, dcomp, dblob in ro_conn.execute(
-                                    f"SELECT key, {c_conv}, {c_comp}, value FROM data WHERE key IN ('token', 'tokens', 'user_id_cache', 'MultiAccountStore')"
+                                    f"SELECT key, {c_conv}, {c_comp}, value FROM data WHERE key IN ('token', 'tokens', 'user_id_cache', 'MultiAccountStore', 'email_cache', 'LAST_CLIENT_HEARTBEAT_SESSION', 'UserSettingsProtoLastWriteTimes')"
                                 ).fetchall():
                                     rb = bytes(dblob) if dblob is not None else b""
                                     if int(dcomp or 0) == 1 and rb:
@@ -1685,19 +1892,22 @@ def apply_local_storage_to_zen(
                 continue
 
             if orig_host in _DISCORD_WEB_HOSTS and existing_discord_auth:
-                inc_uid = _extract_active_discord_user_id(kv_items)
-                if inc_uid and not _extract_valid_discord_token_str(kv_items, inc_uid):
-                    ex_uid = _extract_active_discord_user_id(existing_discord_auth)
-                    ex_tok = _extract_valid_discord_token_str(existing_discord_auth, inc_uid)
-                    if ex_tok and (ex_uid in (None, inc_uid)):
-                        kv_items = dict(kv_items)
-                        kv_items["token"] = json.dumps(ex_tok)
-                        if "tokens" in existing_discord_auth and kv_items.get("tokens") in (None, "", "{}"):
-                            kv_items["tokens"] = existing_discord_auth["tokens"]
+                kv_items, keep_dst_discord = _resolve_discord_local_storage_merge(
+                    kv_items,
+                    existing_discord_auth,
+                    src_ts_us=arc_origin_ts_us,
+                    dst_ts_us=zen_origin_ts_us,
+                )
+                if keep_dst_discord:
+                    bd_keep = compute_base_domain(orig_host)
+                    if bd_keep:
+                        preserved_discord_bds.add(bd_keep)
+                    stats.ls_keys_skipped += len(kv_items)
+                    continue
 
             atomic_replace = conflict_policy in ("overwrite", "newer")
             if orig_host in _DISCORD_WEB_HOSTS and atomic_replace:
-                kv_items = _sanitize_discord_cross_engine_ls(kv_items, "gecko")
+                kv_items = _sanitize_discord_cross_engine_ls(kv_items, "gecko", source_engine=source_engine)
             added = 0
             updated = 0
             skipped = 0
@@ -1823,6 +2033,7 @@ def apply_local_storage_to_zen(
 
     if wrote_any_origin and not dry_run:
         _sync_zen_storage_sqlite_origins(zen_profile, written_dir_names, now_us=now_us)
+    return preserved_discord_bds
 
 
 # ---------------------------------------------------------------------------
@@ -3090,6 +3301,7 @@ def purge_zen_waf_cookies(
     zen_profile: ZenProfileInfo,
     *,
     target_cohorts: Optional[Set[Tuple[int, str]]] = None,
+    purge_cross_engine_dbind: bool = False,
     dry_run: bool = False,
 ) -> int:
     if not zen_profile.cookies_db_path.is_file():
@@ -3104,9 +3316,11 @@ def purge_zen_waf_cookies(
                 conn.close()
         cnt = 0
         for _, nm, host, oa in rows:
-            if not is_transient_waf_cookie(str(nm or "")):
+            nm_s = str(nm or "")
+            host_s = str(host or "")
+            if not (is_transient_waf_cookie(nm_s) or (purge_cross_engine_dbind and is_cross_engine_bound_cookie(host_s, nm_s))):
                 continue
-            if expanded_cohorts is not None and not _moz_cookie_matches_waf_cohorts(str(host or ""), str(oa or ""), expanded_cohorts):
+            if expanded_cohorts is not None and not _moz_cookie_matches_waf_cohorts(host_s, str(oa or ""), expanded_cohorts):
                 continue
             cnt += 1
         return cnt
@@ -3116,9 +3330,11 @@ def purge_zen_waf_cookies(
         rows = conn.execute("SELECT id, name, host, originAttributes FROM moz_cookies").fetchall()
         del_ids: List[Tuple[int]] = []
         for row_id, nm, host, oa in rows:
-            if not is_transient_waf_cookie(str(nm or "")):
+            nm_s = str(nm or "")
+            host_s = str(host or "")
+            if not (is_transient_waf_cookie(nm_s) or (purge_cross_engine_dbind and is_cross_engine_bound_cookie(host_s, nm_s))):
                 continue
-            if expanded_cohorts is not None and not _moz_cookie_matches_waf_cohorts(str(host or ""), str(oa or ""), expanded_cohorts):
+            if expanded_cohorts is not None and not _moz_cookie_matches_waf_cohorts(host_s, str(oa or ""), expanded_cohorts):
                 continue
             del_ids.append((int(row_id),))
         if del_ids:
@@ -3136,6 +3352,8 @@ def purge_zen_waf_cookies(
 def scan_site_catalog(
     arc_profiles: Sequence[ArcProfileInfo],
     zen_profile: Optional[ZenProfileInfo] = None,
+    *,
+    is_cross_engine: bool = True,
 ) -> List[SiteCatalogEntry]:
     now_us = int(time.time() * 1_000_000)
     now_ms = now_us // 1000
@@ -3331,7 +3549,10 @@ def scan_site_catalog(
                 entry["partitioned"] += 1
 
             name_str = name_raw.strip()
-            is_waf = bool(name_str and is_transient_waf_cookie(name_str))
+            if is_cross_engine and name_str and is_cross_engine_bound_cookie(host_str, name_str):
+                is_waf = True
+            else:
+                is_waf = bool(name_str and is_transient_waf_cookie(name_str))
             if name_str:
                 entry["names"].add(name_str)
                 if is_waf:
@@ -5360,6 +5581,7 @@ def ensure_gecko_proxy_websocket_prefs(zen_profile_dir: Path, *, dry_run: bool =
         "network.proxy.default_pac_script_socks_version": (5, "5"),
         "network.proxy.socks5_remote_dns": (True, "true"),
         "network.proxy.socks_remote_dns": (True, "true"),
+        "browser.tabs.unloadOnLowMemory": (False, "false"),
     }
     existing_ints: Dict[str, int] = {}
     existing_exact: Dict[str, Any] = {}
@@ -5413,6 +5635,105 @@ def ensure_gecko_proxy_websocket_prefs(zen_profile_dir: Path, *, dry_run: bool =
     return True
 
 
+def ensure_gecko_discord_persistent_permissions(zen_profile_dir: Path, *, dry_run: bool = False) -> bool:
+    """Grant `persistent-storage` and `cookie` ALLOW (`permission = 1`) for migrated Discord origins
+    in Gecko's `permissions.sqlite` (`moz_perms`) so background tab pressure or QuotaManager eviction
+    never drops Discord's session storage (`zen-browser/desktop#7212`)."""
+    default_root = zen_profile_dir / "storage" / "default"
+    if not default_root.is_dir():
+        return False
+    discord_origins: List[str] = []
+    seen_origs: Set[str] = set()
+    for d_host in _DISCORD_WEB_HOSTS:
+        cand_orig = f"https://{d_host}"
+        dir_prefix = f"https+++{d_host}"
+        try:
+            has_dir = any(
+                p.is_dir() and (p.name == dir_prefix or p.name.startswith(dir_prefix + "^"))
+                for p in default_root.iterdir()
+            )
+        except OSError:
+            has_dir = False
+        if has_dir and cand_orig not in seen_origs:
+            seen_origs.add(cand_orig)
+            discord_origins.append(cand_orig)
+    if not discord_origins:
+        return False
+
+    perm_db = zen_profile_dir / "permissions.sqlite"
+    desired_types = ("persistent-storage", "cookie")
+    if dry_run:
+        if not perm_db.is_file():
+            return True
+        try:
+            with SQLiteSnapshot(perm_db, prefix="c2f-perm-") as snap:
+                conn = SQLiteSnapshot.connect_readonly(snap)
+                try:
+                    for orig in discord_origins:
+                        for ptype in desired_types:
+                            row = conn.execute(
+                                "SELECT permission FROM moz_perms WHERE origin = ? AND type = ? LIMIT 1",
+                                (orig, ptype),
+                            ).fetchone()
+                            if not row or int(row[0] or 0) != 1:
+                                return True
+                finally:
+                    conn.close()
+        except Exception:
+            return True
+        return False
+
+    now_ms = int(time.time() * 1000)
+    changed = False
+    conn = sqlite3.connect(str(perm_db), timeout=15.0)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS moz_perms (
+                id INTEGER PRIMARY KEY,
+                origin TEXT,
+                type TEXT,
+                permission INTEGER,
+                expireType INTEGER,
+                expireTime INTEGER,
+                modificationTime INTEGER
+            )
+            """
+        )
+        ver_row = conn.execute("PRAGMA user_version").fetchone()
+        if not ver_row or int(ver_row[0] or 0) == 0:
+            conn.execute("PRAGMA user_version = 13")
+        for orig in discord_origins:
+            for ptype in desired_types:
+                row = conn.execute(
+                    "SELECT id, permission, expireType FROM moz_perms WHERE origin = ? AND type = ? LIMIT 1",
+                    (orig, ptype),
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO moz_perms (origin, type, permission, expireType, expireTime, modificationTime) VALUES (?, ?, 1, 0, 0, ?)",
+                        (orig, ptype, now_ms),
+                    )
+                    changed = True
+                elif int(row[1] or 0) != 1 or int(row[2] or 0) != 0:
+                    conn.execute(
+                        "UPDATE moz_perms SET permission = 1, expireType = 0, expireTime = 0, modificationTime = ? WHERE id = ?",
+                        (now_ms, int(row[0])),
+                    )
+                    changed = True
+        if changed:
+            conn.commit()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+    finally:
+        conn.close()
+    if changed and os.name != "nt" and perm_db.is_file():
+        perm_db.chmod(0o600)
+    return changed
+
+
 def _sanitize_gecko_session_entry_dict(entry: Dict[str, Any]) -> Dict[str, Any]:
     clean: Dict[str, Any] = {
         "url": entry.get("url", ""),
@@ -5431,33 +5752,38 @@ def sanitize_gecko_sessionstore_for_domains(
     zen_profile_dir: Path,
     target_base_domains: Optional[Set[str]] = None,
     *,
+    exclude_base_domains: Optional[Set[str]] = None,
     dry_run: bool = False,
 ) -> int:
     """Sanitize stale tab-level `sessionStorage` (`storage`), `cacheKey`, `csp`, `wireframe`, and
     `structuredCloneState` inside `zen-sessions.jsonlz4`, `sessionstore.jsonlz4`, and
     `sessionstore-backups/recovery*.jsonlz4` for migrated domains while preserving 100% of Zen
     workspace/pinned/sync metadata (`zenWorkspace`, `pinned`, `zenEssential`, `zenSyncId`, `groupId`)."""
+    excluded_bds: Set[str] = {strip_brackets_and_dots(x).lower() for x in (exclude_base_domains or ()) if x}
     expanded_domains: Optional[Set[str]] = None
     if target_base_domains is not None:
         expanded_domains = set()
         for raw_bd in target_base_domains:
             bd = strip_brackets_and_dots(raw_bd).lower()
-            if not bd:
+            if not bd or bd in excluded_bds:
                 continue
             expanded_domains.add(bd)
             t1, _ = get_sso_companion_domains(bd)
             for peer in t1:
-                expanded_domains.add(peer.lower())
+                if peer.lower() not in excluded_bds:
+                    expanded_domains.add(peer.lower())
         if not expanded_domains:
             return 0
 
     def _matches_url(u: Any) -> bool:
         if not isinstance(u, str) or not u.startswith(("http://", "https://")):
             return False
-        if expanded_domains is None:
-            return True
         host = (urllib.parse.urlsplit(u).hostname or "").lower()
         bd = compute_base_domain(host)
+        if bd and bd in excluded_bds:
+            return False
+        if expanded_domains is None:
+            return True
         return bool(bd and bd in expanded_domains)
 
     def _sanitize_tab(tab: Any) -> bool:
@@ -5706,6 +6032,7 @@ def read_and_convert_arc_profile_cookies(
     session_ttl_hours: float = 24.0,
     partitioned_mode: str = "convert",
     strip_waf_cookies: bool = True,
+    strip_cross_engine_bound: bool = True,
 ) -> Tuple[List[ConvertedCookie], ProfileImportStats]:
     stats = ProfileImportStats(
         arc_profile=arc_prof.dir_name,
@@ -5786,7 +6113,9 @@ def read_and_convert_arc_profile_cookies(
             stats.skipped_domain_filter += 1
             continue
 
-        if strip_waf_cookies and is_transient_waf_cookie(name_str):
+        if (strip_waf_cookies and is_transient_waf_cookie(name_str)) or (
+            strip_cross_engine_bound and is_cross_engine_bound_cookie(host_str, name_str)
+        ):
             stats.skipped_waf += 1
             continue
 
@@ -6439,34 +6768,13 @@ def _run_chromium_to_gecko_migration(
             if include_cookies or include_local_storage:
                 created_containers = ensure_zen_containers_written(zen_prof.containers_path, mappings)
 
-        if include_cookies:
-            schema_ver, verified_total = apply_cookies_to_zen(zen_prof, batches, conflict_policy=conflict_policy, dry_run=dry_run)
-        else:
-            schema_ver, verified_total = zen_prof.schema_version, None
-
-        if strip_waf_cookies and (include_cookies or include_local_storage) and (batches or ls_batches or fb_batches):
-            if domain_filters and not waf_target_cohorts:
-                for raw_df in expand_domain_filters_with_sso(domain_filters):
-                    bd_df = compute_base_domain(raw_df.lstrip("*."))
-                    if bd_df:
-                        waf_target_cohorts.add((0, bd_df))
-            cohorts_filter = waf_target_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
-            purged_waf_cnt = purge_zen_waf_cookies(zen_prof, target_cohorts=cohorts_filter, dry_run=dry_run)
-            if purged_waf_cnt > 0:
-                if batches:
-                    batches[0][1].purged_waf += purged_waf_cnt
-                if not dry_run and zen_prof.cookies_db_path.is_file():
-                    c_chk = sqlite3.connect(str(zen_prof.cookies_db_path), timeout=10.0)
-                    try:
-                        verified_total = int(c_chk.execute("SELECT COUNT(*) FROM moz_cookies").fetchone()[0])
-                    finally:
-                        c_chk.close()
-
+        preserved_disc_bds: Set[str] = set()
         if include_local_storage and ls_batches:
-            apply_local_storage_to_zen(
+            preserved_disc_bds = apply_local_storage_to_zen(
                 zen_prof,
                 ls_batches,
                 conflict_policy=conflict_policy,
+                source_engine="chromium",
                 now_us=now_us,
                 dry_run=dry_run,
             )
@@ -6478,6 +6786,51 @@ def _run_chromium_to_gecko_migration(
                 now_us=now_us,
                 dry_run=dry_run,
             )
+
+        if include_cookies:
+            eff_batches = _filter_preserved_cookie_batches(batches, preserved_disc_bds)
+            schema_ver, verified_total = apply_cookies_to_zen(zen_prof, eff_batches, conflict_policy=conflict_policy, dry_run=dry_run)
+        else:
+            schema_ver, verified_total = zen_prof.schema_version, None
+
+        if (strip_waf_cookies or ("discord.com" not in preserved_disc_bds)) and (include_cookies or include_local_storage) and (batches or ls_batches or fb_batches):
+            if domain_filters and not waf_target_cohorts:
+                for raw_df in expand_domain_filters_with_sso(domain_filters):
+                    bd_df = compute_base_domain(raw_df.lstrip("*."))
+                    if bd_df:
+                        waf_target_cohorts.add((0, bd_df))
+            cohorts_filter = waf_target_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
+            if strip_waf_cookies:
+                purged_waf_cnt = purge_zen_waf_cookies(
+                    zen_prof,
+                    target_cohorts=cohorts_filter,
+                    purge_cross_engine_dbind=("discord.com" not in preserved_disc_bds),
+                    dry_run=dry_run,
+                )
+            elif "discord.com" not in preserved_disc_bds:
+                disc_only_cohorts = {(cid, "discord.com") for cid, bd in (cohorts_filter or {(0, "discord.com")}) if bd == "discord.com"}
+                purged_waf_cnt = (
+                    purge_zen_waf_cookies(
+                        zen_prof,
+                        target_cohorts=disc_only_cohorts if cohorts_filter is not None else {(0, "discord.com")},
+                        purge_cross_engine_dbind=True,
+                        dry_run=dry_run,
+                    )
+                    if (cohorts_filter is None or disc_only_cohorts)
+                    else 0
+                )
+            else:
+                purged_waf_cnt = 0
+            if purged_waf_cnt > 0:
+                if batches:
+                    batches[0][1].purged_waf += purged_waf_cnt
+                if not dry_run and zen_prof.cookies_db_path.is_file():
+                    c_chk = sqlite3.connect(str(zen_prof.cookies_db_path), timeout=10.0)
+                    try:
+                        verified_total = int(c_chk.execute("SELECT COUNT(*) FROM moz_cookies").fetchone()[0])
+                    finally:
+                        c_chk.close()
+
         if not dry_run and (include_cookies or include_local_storage):
             cache_bds: Optional[Set[str]] = (
                 {bd for _, bd in waf_target_cohorts if bd}
@@ -6485,8 +6838,14 @@ def _run_chromium_to_gecko_migration(
                 else None
             )
             purge_gecko_http_cache2(zen_prof.path, target_base_domains=cache_bds, dry_run=False)
-            sanitize_gecko_sessionstore_for_domains(zen_prof.path, target_base_domains=cache_bds, dry_run=False)
+            sanitize_gecko_sessionstore_for_domains(
+                zen_prof.path,
+                target_base_domains=cache_bds,
+                exclude_base_domains=preserved_disc_bds,
+                dry_run=False,
+            )
             ensure_gecko_proxy_websocket_prefs(zen_prof.path, dry_run=False)
+            ensure_gecko_discord_persistent_permissions(zen_prof.path, dry_run=False)
         if include_extensions and batches:
             ext_results = apply_extensions_to_gecko(
                 src_ep_for_ext,
@@ -8304,6 +8663,8 @@ def _write_or_sim_chromium_cookies(
 def purge_chromium_waf_cookies(
     target_profile: ArcProfileInfo,
     target_domains: Optional[Set[str]] = None,
+    *,
+    purge_cross_engine_dbind: bool = False,
     dry_run: bool = False,
 ) -> int:
     db_path = target_profile.cookies_db_path
@@ -8318,9 +8679,11 @@ def purge_chromium_waf_cookies(
                 conn.close()
         cnt = 0
         for _, hk, nm in rows:
-            if not is_transient_waf_cookie(str(nm or "")):
+            hk_s = str(hk or "")
+            nm_s = str(nm or "")
+            if not (is_transient_waf_cookie(nm_s) or (purge_cross_engine_dbind and is_cross_engine_bound_cookie(hk_s, nm_s))):
                 continue
-            if target_domains is not None and compute_base_domain(str(hk or "")) not in target_domains:
+            if target_domains is not None and compute_base_domain(hk_s) not in target_domains:
                 continue
             cnt += 1
         return cnt
@@ -8331,7 +8694,7 @@ def purge_chromium_waf_cookies(
         del_ids = [
             int(rid)
             for rid, hk, nm in rows
-            if is_transient_waf_cookie(str(nm or ""))
+            if (is_transient_waf_cookie(str(nm or "")) or (purge_cross_engine_dbind and is_cross_engine_bound_cookie(str(hk or ""), str(nm or ""))))
             and (target_domains is None or compute_base_domain(str(hk or "")) in target_domains)
         ]
         if del_ids:
@@ -8351,9 +8714,10 @@ def apply_local_storage_to_chromium(
     ls_batches: Sequence[Tuple[List[Tuple[str, Dict[str, str], int]], ProfileImportStats]],
     *,
     conflict_policy: str = "overwrite",
+    source_engine: Optional[str] = None,
     now_us: int,
     dry_run: bool = False,
-) -> None:
+) -> Set[str]:
     """Merge/replace web origins inside Target Chromium's `Local Storage/leveldb` using CRC32C LevelDB blocks."""
     ls_dir = target_profile.profile_dir / "Local Storage" / "leveldb"
     existing_raw = _read_all_leveldb_live_entries(ls_dir)
@@ -8362,6 +8726,7 @@ def apply_local_storage_to_chromium(
     merged_raw: Dict[bytes, bytes] = dict(existing_raw)
     merged_raw[b"VERSION"] = b"1"
     changed_any = False
+    preserved_discord_bds: Set[str] = set()
 
     for entries, stats in ls_batches:
         for orig_url, kv, src_ts_us in entries:
@@ -8369,25 +8734,29 @@ def apply_local_storage_to_chromium(
                 continue
             ex_kv = existing_ls_map.get(orig_url)
             ex_ts = existing_ts_map.get(orig_url, 0)
+            orig_host_low = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
             if ex_kv is not None:
                 if conflict_policy == "newer" and src_ts_us > 0 and ex_ts >= src_ts_us:
                     stats.ls_keys_skipped += len(kv)
                     continue
-                if (urllib.parse.urlsplit(orig_url).hostname or "").lower() in _DISCORD_WEB_HOSTS:
-                    inc_uid = _extract_active_discord_user_id(kv)
-                    if inc_uid and not _extract_valid_discord_token_str(kv, inc_uid):
-                        ex_uid = _extract_active_discord_user_id(ex_kv)
-                        ex_tok = _extract_valid_discord_token_str(ex_kv, inc_uid)
-                        if ex_tok and (ex_uid in (None, inc_uid)):
-                            kv = dict(kv)
-                            kv["token"] = json.dumps(ex_tok)
-                            if "tokens" in ex_kv and "tokens" not in kv:
-                                kv["tokens"] = ex_kv["tokens"]
+                if orig_host_low in _DISCORD_WEB_HOSTS:
+                    kv, keep_dst_discord = _resolve_discord_local_storage_merge(
+                        kv,
+                        ex_kv,
+                        src_ts_us=src_ts_us,
+                        dst_ts_us=ex_ts,
+                    )
+                    if keep_dst_discord:
+                        bd_keep = compute_base_domain(orig_host_low)
+                        if bd_keep:
+                            preserved_discord_bds.add(bd_keep)
+                        stats.ls_keys_skipped += len(kv)
+                        continue
 
             orig_prefix = b"_" + orig_url.encode("utf-8") + b"\x00"
             if conflict_policy in ("overwrite", "newer"):
-                if (urllib.parse.urlsplit(orig_url).hostname or "").lower() in _DISCORD_WEB_HOSTS:
-                    kv = _sanitize_discord_cross_engine_ls(kv, "chromium")
+                if orig_host_low in _DISCORD_WEB_HOSTS:
+                    kv = _sanitize_discord_cross_engine_ls(kv, "chromium", source_engine=source_engine)
                 for old_uk in [uk for uk in merged_raw if uk.startswith(orig_prefix)]:
                     del merged_raw[old_uk]
                 size_acc = 0
@@ -8429,7 +8798,7 @@ def apply_local_storage_to_chromium(
                 stats.domain_counts[bd] = stats.domain_counts.get(bd, 0) + len(kv)
 
     if dry_run or not changed_any:
-        return
+        return preserved_discord_bds
 
     sorted_puts: List[Tuple[bytes, Optional[bytes]]] = [(k, v) for k, v in sorted(merged_raw.items())]
     log_bytes, last_seq = build_leveldb_write_batches(sorted_puts, start_seq=1)
@@ -8450,6 +8819,7 @@ def apply_local_storage_to_chromium(
         shutil.rmtree(ls_dir)
     os.replace(tmp_out, ls_dir)
     _LS_CACHE.clear()
+    return preserved_discord_bds
 
 
 def _origin_url_to_chromium_idb_dir_stem(orig_url: str) -> Optional[str]:
@@ -8581,6 +8951,7 @@ def read_and_convert_gecko_profile_cookies(
     session_ttl_hours: float = 24.0,
     partitioned_mode: str = "convert",
     strip_waf_cookies: bool = True,
+    strip_cross_engine_bound: bool = False,
 ) -> Tuple[List[ConvertedCookie], ProfileImportStats]:
     stats = ProfileImportStats(
         arc_profile=gecko_prof.name,
@@ -8644,7 +9015,9 @@ def read_and_convert_gecko_profile_cookies(
         if not domain_matches_filter(host_str, domain_filters, exclude_domain_filters):
             stats.skipped_domain_filter += 1
             continue
-        if strip_waf_cookies and is_transient_waf_cookie(name_str):
+        if (strip_waf_cookies and is_transient_waf_cookie(name_str)) or (
+            strip_cross_engine_bound and is_cross_engine_bound_cookie(host_str, name_str)
+        ):
             stats.skipped_waf += 1
             continue
 
@@ -9613,6 +9986,14 @@ def scan_any_site_catalog(
         return b
 
     low_filters = {str(x).strip().lower() for x in source_profile_filters if str(x).strip()}
+    src_eng_hint: Optional[str] = None
+    if bundle_data is not None:
+        b_eng = str((bundle_data.get("source") or {}).get("engine") or "").strip().lower()
+        if b_eng in ("chromium", "gecko"):
+            src_eng_hint = b_eng
+    elif source_ep is not None:
+        src_eng_hint = source_ep.engine
+    is_cross_eng_scan = bool(src_eng_hint and target_ep is not None and src_eng_hint != target_ep.engine)
 
     if bundle_data is not None:
         for prof in bundle_data.get("profiles", []):
@@ -9653,7 +10034,7 @@ def scan_any_site_catalog(
                 if is_part:
                     b["partitioned"] += 1
                 nm = nm_raw.strip()
-                is_waf = bool(nm and is_transient_waf_cookie(nm))
+                is_waf = bool(nm and (is_transient_waf_cookie(nm) or (is_cross_eng_scan and is_cross_engine_bound_cookie(host_str, nm))))
                 if nm:
                     b["names"].add(nm)
                     if is_waf:
@@ -9693,7 +10074,7 @@ def scan_any_site_catalog(
         c_profs = source_ep.chromium_profiles
         if low_filters:
             c_profs = [p for p in c_profs if p.dir_name.lower() in low_filters or p.display_name.lower() in low_filters]
-        raw_cat = scan_site_catalog(c_profs, None)
+        raw_cat = scan_site_catalog(c_profs, None, is_cross_engine=(target_ep.engine != "chromium") if target_ep is not None else False)
         for e in raw_cat:
             bd = e.base_domain
             z_st = t_ck_stats.get(bd)
@@ -9750,7 +10131,7 @@ def scan_any_site_catalog(
                     if is_part:
                         b["partitioned"] += 1
                     nm_s = str(nm or "").strip()
-                    is_waf = bool(nm_s and is_transient_waf_cookie(nm_s))
+                    is_waf = bool(nm_s and (is_transient_waf_cookie(nm_s) or (is_cross_eng_scan and is_cross_engine_bound_cookie(host_str, nm_s))))
                     if nm_s:
                         b["names"].add(nm_s)
                         if is_waf:
@@ -13844,6 +14225,15 @@ def run_universal_session_migration(
 
     src_units: List[Tuple[str, str, Optional[Path], List[ConvertedCookie], ProfileImportStats, Dict[str, Dict[str, str]], Dict[str, int], Dict[str, Dict[str, Dict[str, Any]]], Dict[str, int]]] = []
 
+    eff_source_engine: Optional[str] = None
+    if bundle_data is not None:
+        b_eng_raw = str((bundle_data.get("source") or {}).get("engine") or "").strip().lower()
+        if b_eng_raw in ("chromium", "gecko"):
+            eff_source_engine = b_eng_raw
+    elif src_ep is not None:
+        eff_source_engine = src_ep.engine
+    is_cross_engine_mig = bool(eff_source_engine and eff_source_engine != tgt_ep.engine)
+
     if bundle_data is not None:
         for prof in bundle_data.get("profiles", []):
             pid = str(prof.get("id") or "Default")
@@ -13864,7 +14254,9 @@ def run_universal_session_migration(
                     if not bd or (allowed_bds is not None and bd not in allowed_bds) or not domain_matches_filter(host_s, domain_filters, exclude_domain_filters):
                         st.skipped_domain_filter += 1
                         continue
-                    if strip_waf_cookies and is_transient_waf_cookie(name_s):
+                    if (strip_waf_cookies and is_transient_waf_cookie(name_s)) or (
+                        is_cross_engine_mig and is_cross_engine_bound_cookie(host_s, name_s)
+                    ):
                         st.skipped_waf += 1
                         continue
                     exp_ms = int(ck.get("expiry_ms") or 0)
@@ -13935,6 +14327,7 @@ def run_universal_session_migration(
                         exclude_domain_filters=exclude_domain_filters, allowed_base_domains=allowed_bds,
                         include_session=include_session, session_ttl_hours=session_ttl_hours,
                         partitioned_mode=partitioned_mode, strip_waf_cookies=strip_waf_cookies,
+                        strip_cross_engine_bound=is_cross_engine_mig,
                     )
                 else:
                     cks = []
@@ -13968,6 +14361,7 @@ def run_universal_session_migration(
                     exclude_domain_filters=exclude_domain_filters, allowed_base_domains=allowed_bds,
                     include_session=include_session, session_ttl_hours=session_ttl_hours,
                     partitioned_mode=partitioned_mode, strip_waf_cookies=strip_waf_cookies,
+                    strip_cross_engine_bound=is_cross_engine_mig,
                 )
             else:
                 cks = []
@@ -14070,25 +14464,54 @@ def run_universal_session_migration(
             tkc = tgt_spec.keychain_services[0] if tgt_spec.keychain_services else ("Chrome Safe Storage", "Chrome")
             eff_tgt_pw = target_explicit_passphrase if target_explicit_passphrase is not None else explicit_passphrase
 
-            if include_cookies:
-                with EphemeralArcKeyVault(tgt_ud, keychain_service=tkc[0], keychain_account=tkc[1], explicit_passphrase=eff_tgt_pw, keychain_candidates=tgt_spec.keychain_services) as tgt_vault:
-                    db_ver, verified_tot = apply_cookies_to_chromium(tgt_cp, c_batches, tgt_vault, conflict_policy=conflict_policy, dry_run=dry_run)
+            preserved_chr_disc_bds: Set[str] = set()
+            if include_local_storage:
+                preserved_chr_disc_bds = apply_local_storage_to_chromium(
+                    tgt_cp,
+                    c_ls_batches,
+                    conflict_policy=conflict_policy,
+                    source_engine=eff_source_engine,
+                    now_us=now_us,
+                    dry_run=dry_run,
+                )
+                apply_firebase_idb_to_chromium(tgt_cp, c_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
 
-            if strip_waf_cookies and include_cookies and c_batches:
+            if include_cookies:
+                eff_c_batches = _filter_preserved_cookie_batches(c_batches, preserved_chr_disc_bds)
+                with EphemeralArcKeyVault(tgt_ud, keychain_service=tkc[0], keychain_account=tkc[1], explicit_passphrase=eff_tgt_pw, keychain_candidates=tgt_spec.keychain_services) as tgt_vault:
+                    db_ver, verified_tot = apply_cookies_to_chromium(tgt_cp, eff_c_batches, tgt_vault, conflict_policy=conflict_policy, dry_run=dry_run)
+
+            if (strip_waf_cookies or (is_cross_engine_mig and "discord.com" not in preserved_chr_disc_bds)) and (include_cookies or include_local_storage) and (c_batches or c_ls_batches):
                 bds_f = waf_bds if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
-                pwaf = purge_chromium_waf_cookies(tgt_cp, target_domains=bds_f, dry_run=dry_run)
+                if strip_waf_cookies:
+                    pwaf = purge_chromium_waf_cookies(
+                        tgt_cp,
+                        target_domains=bds_f,
+                        purge_cross_engine_dbind=(is_cross_engine_mig and "discord.com" not in preserved_chr_disc_bds),
+                        dry_run=dry_run,
+                    )
+                elif is_cross_engine_mig and "discord.com" not in preserved_chr_disc_bds:
+                    pwaf = (
+                        purge_chromium_waf_cookies(
+                            tgt_cp,
+                            target_domains={"discord.com"},
+                            purge_cross_engine_dbind=True,
+                            dry_run=dry_run,
+                        )
+                        if (bds_f is None or "discord.com" in bds_f)
+                        else 0
+                    )
+                else:
+                    pwaf = 0
                 if pwaf > 0:
-                    c_batches[0][1].purged_waf += pwaf
+                    if c_batches:
+                        c_batches[0][1].purged_waf += pwaf
                     if not dry_run and tgt_cp.cookies_db_path.is_file():
                         chk = sqlite3.connect(str(tgt_cp.cookies_db_path), timeout=10.0)
                         try:
                             verified_tot = int(chk.execute("SELECT COUNT(*) FROM cookies").fetchone()[0])
                         finally:
                             chk.close()
-
-            if include_local_storage:
-                apply_local_storage_to_chromium(tgt_cp, c_ls_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
-                apply_firebase_idb_to_chromium(tgt_cp, c_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
 
             if include_extensions and c_batches:
                 c_ext_results, c_ext_guide = apply_extensions_to_chromium(
@@ -14218,15 +14641,50 @@ def run_universal_session_migration(
             if not dry_run
             else None
         )
-        schema_ver, verified_tot = apply_cookies_to_zen(tgt_zp, g_batches, conflict_policy=conflict_policy, dry_run=dry_run) if include_cookies else (tgt_zp.schema_version, None)
-        if strip_waf_cookies and (include_cookies or include_local_storage) and (g_batches or g_ls_batches or g_fb_batches):
+        preserved_g_disc_bds: Set[str] = set()
+        if include_local_storage:
+            preserved_g_disc_bds = apply_local_storage_to_zen(
+                tgt_zp,
+                g_ls_batches,
+                conflict_policy=conflict_policy,
+                source_engine=eff_source_engine,
+                now_us=now_us,
+                dry_run=dry_run,
+            )
+            apply_firebase_idb_to_zen(tgt_zp, g_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
+        if include_cookies:
+            eff_g_batches = _filter_preserved_cookie_batches(g_batches, preserved_g_disc_bds)
+            schema_ver, verified_tot = apply_cookies_to_zen(tgt_zp, eff_g_batches, conflict_policy=conflict_policy, dry_run=dry_run)
+        else:
+            schema_ver, verified_tot = tgt_zp.schema_version, None
+        if (strip_waf_cookies or (is_cross_engine_mig and "discord.com" not in preserved_g_disc_bds)) and (include_cookies or include_local_storage) and (g_batches or g_ls_batches or g_fb_batches):
             if domain_filters and not waf_cohorts:
                 for raw_df in expand_domain_filters_with_sso(domain_filters):
                     bd_df = compute_base_domain(raw_df.lstrip("*."))
                     if bd_df:
                         waf_cohorts.add((0, bd_df))
             cf = waf_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
-            pw = purge_zen_waf_cookies(tgt_zp, target_cohorts=cf, dry_run=dry_run)
+            if strip_waf_cookies:
+                pw = purge_zen_waf_cookies(
+                    tgt_zp,
+                    target_cohorts=cf,
+                    purge_cross_engine_dbind=(is_cross_engine_mig and "discord.com" not in preserved_g_disc_bds),
+                    dry_run=dry_run,
+                )
+            elif is_cross_engine_mig and "discord.com" not in preserved_g_disc_bds:
+                disc_cf = {(cid, "discord.com") for cid, bd in (cf or {(0, "discord.com")}) if bd == "discord.com"}
+                pw = (
+                    purge_zen_waf_cookies(
+                        tgt_zp,
+                        target_cohorts=disc_cf if cf is not None else {(0, "discord.com")},
+                        purge_cross_engine_dbind=True,
+                        dry_run=dry_run,
+                    )
+                    if (cf is None or disc_cf)
+                    else 0
+                )
+            else:
+                pw = 0
             if pw > 0:
                 if g_batches:
                     g_batches[0][1].purged_waf += pw
@@ -14236,9 +14694,6 @@ def run_universal_session_migration(
                         verified_tot = int(chk.execute("SELECT COUNT(*) FROM moz_cookies").fetchone()[0])
                     finally:
                         chk.close()
-        if include_local_storage:
-            apply_local_storage_to_zen(tgt_zp, g_ls_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
-            apply_firebase_idb_to_zen(tgt_zp, g_fb_batches, conflict_policy=conflict_policy, now_us=now_us, dry_run=dry_run)
         if not dry_run and (include_cookies or include_local_storage):
             u_cache_bds: Optional[Set[str]] = (
                 {bd for _, bd in waf_cohorts if bd}
@@ -14246,8 +14701,14 @@ def run_universal_session_migration(
                 else None
             )
             purge_gecko_http_cache2(tgt_zp.path, target_base_domains=u_cache_bds, dry_run=False)
-            sanitize_gecko_sessionstore_for_domains(tgt_zp.path, target_base_domains=u_cache_bds, dry_run=False)
+            sanitize_gecko_sessionstore_for_domains(
+                tgt_zp.path,
+                target_base_domains=u_cache_bds,
+                exclude_base_domains=preserved_g_disc_bds,
+                dry_run=False,
+            )
             ensure_gecko_proxy_websocket_prefs(tgt_zp.path, dry_run=False)
+            ensure_gecko_discord_persistent_permissions(tgt_zp.path, dry_run=False)
         if include_extensions and g_batches:
             g_ext_results = apply_extensions_to_gecko(
                 src_ep,

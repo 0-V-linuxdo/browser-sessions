@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.6")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.6")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.7")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.7")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.6", html)
+            self.assertIn("v0.2.7", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.6")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.6")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.7")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.7")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -2639,6 +2639,234 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         self.assertEqual(clean_after["tabs"][0]["_zenPinnedInitialState"]["entries"][0]["cacheKey"], 0)
         prefs_txt = (tgt_zp_dir / "prefs.js").read_text(encoding="utf-8")
         self.assertIn('user_pref("network.proxy.default_pac_script_socks_version", 5);', prefs_txt)
+        self.assertIn('user_pref("browser.tabs.unloadOnLowMemory", false);', prefs_txt)
+
+    def test_15_v027_discord_bidirectional_token_freshness_dbind_and_zen_tab_unload_guard(self) -> None:
+        import base64
+
+        def _mk_tok(uid_num: int, issued_unix_sec: int, label: str) -> str:
+            p0 = base64.urlsafe_b64encode(str(uid_num).encode("ascii")).decode("ascii").rstrip("=")
+            rel_sec = max(1, int(issued_unix_sec - 1_293_840_000))
+            p1 = base64.urlsafe_b64encode(rel_sec.to_bytes(4, "big")).decode("ascii").rstrip("=")
+            return f"{p0}.{p1}.synthetic_unit_test_hmac_{label}"
+
+        uid_num = 1086556679329558568
+        uid_str = str(uid_num)
+        tok_2023 = _mk_tok(uid_num, 1_702_761_486, "v1_2023")
+        tok_2026_a = _mk_tok(uid_num, 1_797_765_000, "v2_2026a")
+        tok_2026_b = _mk_tok(uid_num, 1_797_850_000, "v3_2026b")
+        tok_2026_c = _mk_tok(uid_num, 1_797_930_000, "v4_2026c")
+        tok_2026_d = _mk_tok(uid_num, 1_798_010_000, "v5_2026d")
+
+        parsed_uid, parsed_ts = mod._parse_discord_token_meta(tok_2023)
+        self.assertEqual(parsed_uid, uid_str)
+        self.assertEqual(parsed_ts, 1_702_761_486)
+
+        now_us = int(time.time() * 1_000_000)
+        cr_now = now_us + mod.CHROMIUM_EPOCH_OFFSET_US
+        future_cr = now_us + 86400 * 30 * 1_000_000 + mod.CHROMIUM_EPOCH_OFFSET_US
+
+        def _seed_chromium_discord(root_dir: Path, tok: str, dbind_val: str, install_id: str) -> Path:
+            p_def = root_dir / "Default"
+            (p_def / "Network").mkdir(parents=True, exist_ok=True)
+            (p_def / "Preferences").write_text('{"profile":{"name":"Default"}}', encoding="utf-8")
+            ck_db = p_def / "Network" / "Cookies"
+            conn = sqlite3.connect(str(ck_db))
+            mod._ensure_chromium_cookies_initialized(conn)
+            conn.execute("DELETE FROM cookies")
+            ck_rows = [
+                (cr_now + 1, "discord.com", "", "__dcfduid", "dcf_ok", b"", "/", future_cr, 1, 1, cr_now, 1, 1, 0, -1, 2, 443, cr_now, 0, 0),
+                (cr_now + 2, "discord.com", "", "dbind", dbind_val, b"", "/", future_cr, 1, 1, cr_now, 1, 1, 0, -1, 2, 443, cr_now, 0, 0),
+            ]
+            conn.executemany(
+                """
+                INSERT INTO cookies (
+                    creation_utc, host_key, top_frame_site_key, name, value, encrypted_value,
+                    path, expires_utc, is_secure, is_httponly, last_access_utc, has_expires,
+                    is_persistent, priority, samesite, source_scheme, source_port,
+                    last_update_utc, source_type, has_cross_site_ancestor
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                ck_rows,
+            )
+            conn.commit()
+            conn.close()
+
+            ap = mod.ArcProfileInfo("Default", "Default", "", p_def, ck_db)
+            kv = {
+                "token": json.dumps(tok),
+                "tokens": json.dumps({uid_str: tok}),
+                "user_id_cache": json.dumps(uid_str),
+                "MultiAccountStore": json.dumps({"_state": {"users": [{"id": uid_str, "username": "tester", "tokenStatus": 2}]}}),
+                "installation_id_v3": json.dumps(install_id),
+                "deviceProperties": json.dumps({"os": "Mac OS X", "browser": "Chrome"}),
+            }
+            st = mod.ProfileImportStats("Default", "Default", 0, "Default")
+            mod.apply_local_storage_to_chromium(
+                ap,
+                [([("https://discord.com", kv, now_us)], st)],
+                conflict_policy="overwrite",
+                source_engine="chromium",
+                now_us=now_us,
+            )
+            return p_def
+
+        src_arc = self.root / "ArcDiscordV027"
+        _seed_chromium_discord(src_arc, tok_2023, "arc_dbind_1", "arc_install_1")
+
+        tgt_zen = self.root / "ZenDiscordV027"
+        zp_dir = tgt_zen / "Profiles" / "z1.Default"
+        zp_dir.mkdir(parents=True, exist_ok=True)
+        (tgt_zen / "profiles.ini").write_text(
+            "[Profile0]\nName=Default\nIsRelative=1\nPath=Profiles/z1.Default\nDefault=1\n",
+            encoding="utf-8",
+        )
+        (zp_dir / "prefs.js").write_text('user_pref("browser.tabs.unloadOnLowMemory", true);\n', encoding="utf-8")
+
+        # 1. Cross-engine Chromium -> Gecko: strips `dbind` & `installation_id_v3`, writes `unloadOnLowMemory=false` & `permissions.sqlite`
+        mod.run_universal_session_migration(
+            source_selector=str(src_arc),
+            target_selector=str(tgt_zen),
+            conflict_policy="overwrite",
+            dry_run=False,
+        )
+        z_ls1, _ = mod.read_gecko_profile_local_storage(zp_dir, use_cache=False)
+        z_disc1 = z_ls1[0]["https://discord.com"]
+        self.assertEqual(json.loads(z_disc1["token"]), tok_2023)
+        self.assertNotIn("installation_id_v3", z_disc1)
+        self.assertNotIn("deviceProperties", z_disc1)
+
+        z_ck_conn = sqlite3.connect(str(zp_dir / "cookies.sqlite"))
+        z_ck_names = {r[0]: r[1] for r in z_ck_conn.execute("SELECT name, value FROM moz_cookies WHERE host LIKE '%discord%'").fetchall()}
+        z_ck_conn.close()
+        self.assertIn("__dcfduid", z_ck_names)
+        self.assertNotIn("dbind", z_ck_names)
+
+        prefs_after = (zp_dir / "prefs.js").read_text(encoding="utf-8")
+        self.assertIn('user_pref("browser.tabs.unloadOnLowMemory", false);', prefs_after)
+        perm_conn = sqlite3.connect(str(zp_dir / "permissions.sqlite"))
+        perm_rows = dict(
+            perm_conn.execute(
+                "SELECT type, permission FROM moz_perms WHERE origin = 'https://discord.com'"
+            ).fetchall()
+        )
+        perm_conn.close()
+        self.assertEqual(perm_rows.get("persistent-storage"), 1)
+        self.assertEqual(perm_rows.get("cookie"), 1)
+
+        # 2. User re-logs into Zen with NEWER `tok_2026_a` + Zen's own `dbind`; re-running Arc(tok_2023) -> Zen(overwrite) MUST NOT clobber Zen!
+        zp_info = mod.resolve_any_endpoint(str(tgt_zen), for_source=True).gecko_profiles[0]
+        spec_d = mod.build_gecko_origin_spec("https://discord.com", 0)
+        assert spec_d is not None
+        zen_fresh_kv = {
+            "token": json.dumps(tok_2026_a),
+            "tokens": json.dumps({uid_str: tok_2026_a}),
+            "user_id_cache": json.dumps(uid_str),
+            "MultiAccountStore": json.dumps({"_state": {"users": [{"id": uid_str, "username": "tester", "tokenStatus": 2}]}}),
+            "installation_id_v3": json.dumps("zen_install_fresh"),
+            "deviceProperties": json.dumps({"os": "Mac OS X", "browser": "Firefox"}),
+        }
+        mod.apply_local_storage_to_zen(
+            zp_info,
+            [([(spec_d, zen_fresh_kv, now_us + 10_000_000)], mod.ProfileImportStats("z", "z", 0, "Default"))],
+            conflict_policy="overwrite",
+            source_engine="gecko",
+            now_us=now_us + 10_000_000,
+        )
+        z_ck_conn = sqlite3.connect(str(zp_dir / "cookies.sqlite"))
+        z_ck_conn.execute(
+            "INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, sameSite, schemeMap) VALUES ('', 'dbind', 'zen_fresh_dbind', 'discord.com', '/', ?, ?, ?, 1, 1, 0, 2)",
+            ((now_us // 1000) + 86400_000, now_us, now_us),
+        )
+        z_ck_conn.commit()
+        z_ck_conn.close()
+
+        mod.run_universal_session_migration(
+            source_selector=str(src_arc),
+            target_selector=str(tgt_zen),
+            conflict_policy="overwrite",
+            dry_run=False,
+        )
+        z_ls2, _ = mod.read_gecko_profile_local_storage(zp_dir, use_cache=False)
+        self.assertEqual(json.loads(z_ls2[0]["https://discord.com"]["token"]), tok_2026_a)
+        self.assertEqual(json.loads(z_ls2[0]["https://discord.com"]["installation_id_v3"]), "zen_install_fresh")
+        z_ck_conn = sqlite3.connect(str(zp_dir / "cookies.sqlite"))
+        z_ck_names2 = {r[0]: r[1] for r in z_ck_conn.execute("SELECT name, value FROM moz_cookies WHERE host LIKE '%discord%'").fetchall()}
+        z_ck_conn.close()
+        self.assertEqual(z_ck_names2.get("dbind"), "zen_fresh_dbind")
+
+        # 3. User logs into Arc with EVEN NEWER `tok_2026_b`; Arc -> Zen MUST upgrade Zen to `tok_2026_b` and purge old `dbind`!
+        _seed_chromium_discord(src_arc, tok_2026_b, "arc_dbind_2", "arc_install_2")
+        mod.run_universal_session_migration(
+            source_selector=str(src_arc),
+            target_selector=str(tgt_zen),
+            conflict_policy="overwrite",
+            dry_run=False,
+        )
+        z_ls3, _ = mod.read_gecko_profile_local_storage(zp_dir, use_cache=False)
+        self.assertEqual(json.loads(z_ls3[0]["https://discord.com"]["token"]), tok_2026_b)
+        self.assertNotIn("installation_id_v3", z_ls3[0]["https://discord.com"])
+        z_ck_conn = sqlite3.connect(str(zp_dir / "cookies.sqlite"))
+        z_ck_names3 = {r[0]: r[1] for r in z_ck_conn.execute("SELECT name, value FROM moz_cookies WHERE host LIKE '%discord%'").fetchall()}
+        z_ck_conn.close()
+        self.assertNotIn("dbind", z_ck_names3)
+
+        # 4. Reverse direction Gecko -> Chromium: protect newer Chromium `tok_2026_c`, then upgrade when Gecko has `tok_2026_d`!
+        tgt_chr = self.root / "ChrDiscordTargetV027"
+        tgt_chr_def = _seed_chromium_discord(tgt_chr, tok_2026_c, "chr_fresh_dbind", "chr_install_fresh")
+        mod.run_universal_session_migration(
+            source_selector=str(tgt_zen),
+            target_selector=str(tgt_chr),
+            conflict_policy="overwrite",
+            dry_run=False,
+        )
+        c_ls1, _ = mod.read_arc_profile_local_storage(tgt_chr_def, use_cache=False)
+        self.assertEqual(json.loads(c_ls1["https://discord.com"]["token"]), tok_2026_c)
+        self.assertEqual(json.loads(c_ls1["https://discord.com"]["installation_id_v3"]), "chr_install_fresh")
+        c_conn = sqlite3.connect(str(tgt_chr_def / "Network" / "Cookies"))
+        c_names1 = {r[0] for r in c_conn.execute("SELECT name FROM cookies WHERE host_key LIKE '%discord%'").fetchall()}
+        c_conn.close()
+        self.assertIn("dbind", c_names1)
+
+        # Upgrade Zen to `tok_2026_d` + `zen_dbind_d`, then migrate Zen -> Chromium: upgrades to `tok_2026_d` and strips `dbind` & `installation_id_v3`!
+        zen_newer_kv = dict(zen_fresh_kv, token=json.dumps(tok_2026_d), tokens=json.dumps({uid_str: tok_2026_d}))
+        mod.apply_local_storage_to_zen(
+            zp_info,
+            [([(spec_d, zen_newer_kv, now_us + 20_000_000)], mod.ProfileImportStats("z", "z", 0, "Default"))],
+            conflict_policy="overwrite",
+            source_engine="gecko",
+            now_us=now_us + 20_000_000,
+        )
+        mod.run_universal_session_migration(
+            source_selector=str(tgt_zen),
+            target_selector=str(tgt_chr),
+            conflict_policy="overwrite",
+            dry_run=False,
+        )
+        c_ls2, _ = mod.read_arc_profile_local_storage(tgt_chr_def, use_cache=False)
+        self.assertEqual(json.loads(c_ls2["https://discord.com"]["token"]), tok_2026_d)
+        self.assertNotIn("installation_id_v3", c_ls2["https://discord.com"])
+        c_conn = sqlite3.connect(str(tgt_chr_def / "Network" / "Cookies"))
+        c_names2 = {r[0] for r in c_conn.execute("SELECT name FROM cookies WHERE host_key LIKE '%discord%'").fetchall()}
+        c_conn.close()
+        self.assertNotIn("dbind", c_names2)
+
+        # 5. Same-engine Chromium -> Chromium preserves both `dbind` and `installation_id_v3`!
+        same_chr_tgt = self.root / "SameEngineChrV027"
+        (same_chr_tgt / "Default" / "Network").mkdir(parents=True, exist_ok=True)
+        (same_chr_tgt / "Default" / "Preferences").write_text('{"profile":{"name":"Default"}}', encoding="utf-8")
+        mod.run_universal_session_migration(
+            source_selector=str(src_arc),
+            target_selector=str(same_chr_tgt),
+            conflict_policy="overwrite",
+            dry_run=False,
+        )
+        same_ls, _ = mod.read_arc_profile_local_storage(same_chr_tgt / "Default", use_cache=False)
+        self.assertEqual(json.loads(same_ls["https://discord.com"]["installation_id_v3"]), "arc_install_2")
+        sc_conn = sqlite3.connect(str(same_chr_tgt / "Default" / "Network" / "Cookies"))
+        sc_names = {r[0] for r in sc_conn.execute("SELECT name FROM cookies WHERE host_key LIKE '%discord%'").fetchall()}
+        sc_conn.close()
+        self.assertIn("dbind", sc_names)
 
 
 if __name__ == "__main__":
