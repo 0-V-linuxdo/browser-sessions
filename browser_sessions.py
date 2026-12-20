@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.2.5"
+TOOL_VERSION = "0.2.6"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -451,6 +451,14 @@ class SiteCatalogEntry:
     zen_idb_exists: bool = False
     sso_linked_domains: List[str] = dataclasses.field(default_factory=list)
     sso_optional_domains: List[str] = dataclasses.field(default_factory=list)
+    non_waf_unpart_persistent_count: int = 0
+    non_waf_unpart_session_count: int = 0
+    non_waf_part_persistent_count: int = 0
+    non_waf_part_session_count: int = 0
+    waf_unpart_persistent_count: int = 0
+    waf_unpart_session_count: int = 0
+    waf_part_persistent_count: int = 0
+    waf_part_session_count: int = 0
 
 
 @dataclasses.dataclass
@@ -758,26 +766,64 @@ class SQLiteSnapshot:
             tmp_dir.chmod(0o700)
         self._tmp_dir = tmp_dir
         dst = tmp_dir / self.source_db.name
-        try:
-            shutil.copyfile(real_src, dst)
-            if os.name != "nt":
-                dst.chmod(0o600)
-            for suffix in ("-wal", "-journal"):
-                companion = Path(str(real_src) + suffix)
-                if companion.is_file():
-                    dst_comp = Path(str(dst) + suffix)
-                    shutil.copyfile(companion, dst_comp)
-                    if os.name != "nt":
-                        dst_comp.chmod(0o600)
-        except PermissionError as exc:
+        def _stat_sig(base_p: Path) -> Tuple[Tuple[str, bool, int, int, int], ...]:
+            out_s: List[Tuple[str, bool, int, int, int]] = []
+            for sfx in ("", "-wal", "-journal"):
+                cand_p = Path(str(base_p) + sfx) if sfx else base_p
+                try:
+                    st = cand_p.stat()
+                    out_s.append((sfx, True, int(st.st_ino), int(st.st_size), int(st.st_mtime_ns)))
+                except FileNotFoundError:
+                    out_s.append((sfx, False, 0, 0, 0))
+            return tuple(out_s)
+
+        last_db_err: Optional[Exception] = None
+        for attempt in range(4):
+            try:
+                sig_before = _stat_sig(real_src)
+                for sfx in ("-wal", "-journal", "-shm"):
+                    Path(str(dst) + sfx).unlink(missing_ok=True)
+                shutil.copyfile(real_src, dst)
+                if os.name != "nt":
+                    dst.chmod(0o600)
+                for suffix in ("-wal", "-journal"):
+                    companion = Path(str(real_src) + suffix)
+                    if companion.is_file():
+                        dst_comp = Path(str(dst) + suffix)
+                        shutil.copyfile(companion, dst_comp)
+                        if os.name != "nt":
+                            dst_comp.chmod(0o600)
+                sig_after = _stat_sig(real_src)
+                if sig_before != sig_after and attempt < 3:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                v_conn = sqlite3.connect(str(dst), timeout=1.5)
+                try:
+                    v_conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+                finally:
+                    v_conn.close()
+                last_db_err = None
+                break
+            except PermissionError as exc:
+                self._cleanup()
+                raise MigrationError(
+                    f"权限不足，无法读取 {self.source_db}。如被 macOS 拦截，请在系统设置中为终端授予“完全磁盘访问权限”。",
+                    "db_permission",
+                ) from exc
+            except sqlite3.DatabaseError as db_exc:
+                last_db_err = db_exc
+                if attempt < 3:
+                    time.sleep(0.06 * (attempt + 1))
+                    continue
+            except OSError as exc:
+                if attempt < 3 and getattr(exc, "errno", None) in (errno.ENOENT, errno.EBUSY, errno.EAGAIN):
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                self._cleanup()
+                raise MigrationError(f"创建数据库快照失败 ({self.source_db}): {exc}", "db_snapshot_failed") from exc
+        if last_db_err is not None:
             self._cleanup()
-            raise MigrationError(
-                f"权限不足，无法读取 {self.source_db}。如被 macOS 拦截，请在系统设置中为终端授予“完全磁盘访问权限”。",
-                "db_permission",
-            ) from exc
-        except OSError as exc:
-            self._cleanup()
-            raise MigrationError(f"创建数据库快照失败 ({self.source_db}): {exc}", "db_snapshot_failed") from exc
+            raise MigrationError(f"数据库快照校验失败 ({self.source_db}): {last_db_err}", "db_snapshot_failed") from last_db_err
         self.db_path = dst
         return dst
 
@@ -3190,6 +3236,14 @@ def scan_site_catalog(
                 "has_psidts": False,
                 "waf_count": 0,
                 "idb_auth_keys": set(),
+                "nw_up_p": 0,
+                "nw_up_s": 0,
+                "nw_pt_p": 0,
+                "nw_pt_s": 0,
+                "wf_up_p": 0,
+                "wf_up_s": 0,
+                "wf_pt_p": 0,
+                "wf_pt_s": 0,
             }
             grouped[bd] = b
         return b
@@ -3208,13 +3262,17 @@ def scan_site_catalog(
                 )
                 upd_expr = "last_update_utc" if "last_update_utc" in avail_cols else "creation_utc"
                 part_expr = "top_frame_site_key" if "top_frame_site_key" in avail_cols else "''"
+                path_expr = "path" if "path" in avail_cols else "'/'"
+                val_expr = "value" if "value" in avail_cols else "''"
+                enc_expr = "encrypted_value" if "encrypted_value" in avail_cols else "x''"
 
                 cur.execute(
                     f"""
                     SELECT
                         host_key, name, expires_utc, {persist_expr} AS has_expires,
                         is_secure, is_httponly, creation_utc, last_access_utc,
-                        {upd_expr} AS last_update_utc, {part_expr} AS top_frame_site_key
+                        {upd_expr} AS last_update_utc, {part_expr} AS top_frame_site_key,
+                        {path_expr} AS cookie_path, {val_expr} AS plain_val, {enc_expr} AS enc_val
                     FROM cookies
                     """
                 )
@@ -3226,6 +3284,7 @@ def scan_site_catalog(
             host_key, name, expires_utc, has_expires,
             is_secure, is_httponly, creation_utc, last_access_utc,
             last_update_utc, top_frame_site_key,
+            cookie_path, plain_val, enc_val,
         ) in rows:
             host_str = str(host_key or "").strip().lower()
             if not host_str:
@@ -3234,11 +3293,32 @@ def scan_site_catalog(
             if not bd:
                 continue
 
+            name_raw = str(name or "")
+            path_str = str(cookie_path or "/")
+            if not path_str.startswith("/"):
+                path_str = "/" + path_str
+            sec_int = 1 if int(is_secure or 0) else 0
+            enc_bytes = bytes(enc_val) if isinstance(enc_val, (bytes, bytearray, memoryview)) else b""
+            if enc_bytes[:3] == b"v20":
+                continue
+            probe_val = str(plain_val or "") if not enc_bytes else "x"
+            if not name_raw and not probe_val:
+                continue
+            if not validate_cookie_record(host_str, name_raw, probe_val or "x", path_str, sec_int):
+                continue
+
+            top_site = str(top_frame_site_key or "").strip()
+            is_part = False
+            if top_site:
+                if format_gecko_partition_key(top_site) is None:
+                    continue
+                is_part = True
+
             entry = _ensure_bucket(bd)
             is_sess = (int(has_expires if has_expires is not None else 1) == 0) or (int(expires_utc or 0) <= 0)
             if not is_sess:
                 raw_exp_us = int(expires_utc) - CHROMIUM_EPOCH_OFFSET_US
-                if raw_exp_us <= now_us:
+                if raw_exp_us <= now_us or min(MAX_UNIX_MILLIS, raw_exp_us // 1000) <= now_ms:
                     entry["expired"] += 1
                     continue
                 entry["persistent"] += 1
@@ -3247,18 +3327,22 @@ def scan_site_catalog(
 
             entry["hosts"].add(host_str)
             entry["profiles"].add(ap.dir_name)
-            if str(top_frame_site_key or "").strip():
+            if is_part:
                 entry["partitioned"] += 1
 
-            name_str = str(name or "").strip()
+            name_str = name_raw.strip()
+            is_waf = bool(name_str and is_transient_waf_cookie(name_str))
             if name_str:
                 entry["names"].add(name_str)
-                if is_transient_waf_cookie(name_str):
+                if is_waf:
                     entry["waf_count"] += 1
                 if name_str in ("__Secure-1PSIDTS", "__Secure-3PSIDTS"):
                     entry["has_psidts"] = True
-                if not is_transient_waf_cookie(name_str) and is_likely_auth_cookie_name(name_str, int(is_httponly or 0), int(is_secure or 0)):
+                if not is_waf and is_likely_auth_cookie_name(name_str, int(is_httponly or 0), sec_int):
                     entry["auth_names"].add(name_str)
+
+            b_key = f"{'wf' if is_waf else 'nw'}_{'pt' if is_part else 'up'}_{'s' if is_sess else 'p'}"
+            entry[b_key] += 1
 
             c_us = chromium_utc_to_unix_us(int(creation_utc or 0)) if creation_utc else 0
             la_us = chromium_utc_to_unix_us(int(last_access_utc or 0)) if last_access_utc else 0
@@ -3371,6 +3455,14 @@ def scan_site_catalog(
                 zen_idb_exists=z_idb,
                 sso_linked_domains=t1_present,
                 sso_optional_domains=t2_present,
+                non_waf_unpart_persistent_count=info["nw_up_p"],
+                non_waf_unpart_session_count=info["nw_up_s"],
+                non_waf_part_persistent_count=info["nw_pt_p"],
+                non_waf_part_session_count=info["nw_pt_s"],
+                waf_unpart_persistent_count=info["wf_up_p"],
+                waf_unpart_session_count=info["wf_up_s"],
+                waf_part_persistent_count=info["wf_pt_p"],
+                waf_part_session_count=info["wf_pt_s"],
             )
         )
 
@@ -5193,25 +5285,63 @@ def purge_gecko_http_cache2(
                     ln for ln in lines
                     if not any(d in ln.lower() for d in expanded_domains)
                 ]
-            if len(kept_alt) != len(lines):
-                tmp_alt = zen_profile_dir / f".AlternateServices.txt.tmp-{os.getpid()}"
-                tmp_alt.write_text(("\n".join(kept_alt) + "\n") if kept_alt else "", encoding="utf-8")
-                os.replace(tmp_alt, alt_svc_file)
+                if len(kept_alt) != len(lines):
+                    tmp_alt = zen_profile_dir / f".AlternateServices.txt.tmp-{os.getpid()}"
+                    tmp_alt.write_text(("\n".join(kept_alt) + "\n") if kept_alt else "", encoding="utf-8")
+                    os.replace(tmp_alt, alt_svc_file)
         except OSError:
             pass
+
+    # Purge stale Discord CacheStorage (`storage/default/https+++discord.com*/cache`, e.g. `libdiscore-wasm-fetch`)
+    # even when migrating cookies-only or with `skip` policy, and resync `storage.sqlite` origin usage.
+    if expanded_domains is None or ("discord.com" in expanded_domains or "discordapp.com" in expanded_domains):
+        default_storage = zen_profile_dir / "storage" / "default"
+        touched_origin_dirs: List[str] = []
+        if default_storage.is_dir():
+            for odir in list(default_storage.iterdir()):
+                if not odir.is_dir():
+                    continue
+                low_nm = odir.name.lower()
+                if not (
+                    low_nm.startswith("https+++discord.com")
+                    or low_nm.startswith("https+++discordapp.com")
+                    or "+++ptb.discord.com" in low_nm
+                    or "+++canary.discord.com" in low_nm
+                ):
+                    continue
+                c_sub = odir / "cache"
+                if c_sub.is_dir():
+                    removed += 1
+                    if not dry_run:
+                        shutil.rmtree(c_sub, ignore_errors=True)
+                        touched_origin_dirs.append(odir.name)
+        if touched_origin_dirs and not dry_run:
+            try:
+                zp_stub = ZenProfileInfo(
+                    name=zen_profile_dir.name,
+                    path=zen_profile_dir,
+                    is_default=True,
+                    schema_version=16,
+                    containers=[],
+                    workspaces=[],
+                )
+                _sync_zen_storage_sqlite_origins(zp_stub, touched_origin_dirs, now_us=int(time.time() * 1_000_000))
+            except Exception:
+                pass
 
     return removed
 
 
 def ensure_gecko_proxy_websocket_prefs(zen_profile_dir: Path, *, dry_run: bool = False) -> bool:
-    """Harden Gecko proxy connection pool & HTTP/2 WebSocket preferences in `prefs.js`.
+    """Harden Gecko proxy connection pool, HTTP/2 WebSocket & macOS System SOCKS5 remote-DNS prefs in `prefs.js`.
 
-    In profiles with hundreds/thousands of restored tabs, active WebExtensions, or background userscript
-    fetches routed through a local proxy (e.g. Clash/Mihomo `127.0.0.1:7897`), Gecko's default
-    `network.http.max-persistent-connections-per-proxy = 32` (Bugzilla 423377), half-upgraded WebSocket
-    pool retention (Bugzilla 2051402), and HTTP/2 WebSocket Extended CONNECT coalescing over proxies
-    (`network.http.http2.websockets = true`, Bugzilla 1655372 / 1698307) starve `wss://gateway.discord.gg`
-    and leave Discord Web stuck on `"Did you know"`.
+    1. `network.http.max-persistent-connections-per-proxy >= 256` & `max-urgent-start-excessive-connections-per-host >= 12`
+       prevent Gecko's 32-slot local proxy ceiling (Bugzilla 423377 / 2051402) from starving `wss://gateway.discord.gg`.
+    2. `network.http.http2.websockets = false` avoids RFC 8441 Extended CONNECT coalescing stalls (Bugzilla 1655372 / 1698307).
+    3. On macOS with System Proxy (`network.proxy.type = 5`, e.g. Clash Verge / Mihomo `mixed-port`), `scutil --proxy`
+       exposes a versionless `SOCKSProxy`, causing Gecko to route `wss://` over legacy `socks4` (`default_pac_script_socks_version = 4`,
+       Bugzilla 1700857) with local DNS (`socks_remote_dns = false`, Bugzilla 1741375), breaking Fake-IP & IPv6 WebSockets after sleep/wake.
+       Setting `default_pac_script_socks_version = 5`, `socks5_remote_dns = true`, and `socks_remote_dns = true` enforces SOCKS5h remote DNS.
     """
     prefs_p = zen_profile_dir / "prefs.js"
     if not prefs_p.is_file():
@@ -5225,8 +5355,14 @@ def ensure_gecko_proxy_websocket_prefs(zen_profile_dir: Path, *, dry_run: bool =
         "network.http.max-persistent-connections-per-proxy": 256,
         "network.http.max-urgent-start-excessive-connections-per-host": 12,
     }
+    target_exact_vals: Dict[str, Tuple[Any, str]] = {
+        "network.http.http2.websockets": (False, "false"),
+        "network.proxy.default_pac_script_socks_version": (5, "5"),
+        "network.proxy.socks5_remote_dns": (True, "true"),
+        "network.proxy.socks_remote_dns": (True, "true"),
+    }
     existing_ints: Dict[str, int] = {}
-    existing_h2_ws: Optional[bool] = None
+    existing_exact: Dict[str, Any] = {}
     kept_lines: List[str] = []
 
     pref_re = re.compile(r'^\s*user_pref\(\s*"([^"]+)"\s*,\s*([^)]+?)\s*\)\s*;\s*$')
@@ -5241,8 +5377,15 @@ def ensure_gecko_proxy_websocket_prefs(zen_profile_dir: Path, *, dry_run: bool =
                     continue
                 except ValueError:
                     continue
-            elif pk == "network.http.http2.websockets":
-                existing_h2_ws = (pv.lower() == "true")
+            elif pk in target_exact_vals:
+                exp_py, _ = target_exact_vals[pk]
+                if isinstance(exp_py, bool):
+                    existing_exact[pk] = (pv.lower() == "true")
+                else:
+                    try:
+                        existing_exact[pk] = int(pv)
+                    except ValueError:
+                        existing_exact[pk] = pv
                 continue
         kept_lines.append(ln)
 
@@ -5251,7 +5394,7 @@ def ensure_gecko_proxy_websocket_prefs(zen_profile_dir: Path, *, dry_run: bool =
     already_optimal = (
         existing_ints.get("network.http.max-persistent-connections-per-proxy") == desired_proxy
         and existing_ints.get("network.http.max-urgent-start-excessive-connections-per-host") == desired_urgent
-        and existing_h2_ws is False
+        and all(existing_exact.get(k) == v[0] for k, v in target_exact_vals.items())
     )
     if already_optimal:
         return False
@@ -5260,7 +5403,8 @@ def ensure_gecko_proxy_websocket_prefs(zen_profile_dir: Path, *, dry_run: bool =
 
     kept_lines.append(f'user_pref("network.http.max-persistent-connections-per-proxy", {desired_proxy});')
     kept_lines.append(f'user_pref("network.http.max-urgent-start-excessive-connections-per-host", {desired_urgent});')
-    kept_lines.append('user_pref("network.http.http2.websockets", false);')
+    for pk, (_, pv_lit) in target_exact_vals.items():
+        kept_lines.append(f'user_pref("{pk}", {pv_lit});')
     tmp_pf = zen_profile_dir / f".prefs.js.proxy-tmp-{os.getpid()}"
     tmp_pf.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
     if os.name != "nt":
@@ -5340,13 +5484,25 @@ def sanitize_gecko_sessionstore_for_domains(
 
         init_state = tab.get("_zenPinnedInitialState")
         had_dirty_init = False
-        if isinstance(init_state, dict) and isinstance(init_state.get("entry"), dict):
-            if _matches_url(init_state["entry"].get("url")):
+        if isinstance(init_state, dict):
+            if isinstance(init_state.get("entry"), dict) and _matches_url(init_state["entry"].get("url")):
                 clean_init_e = _sanitize_gecko_session_entry_dict(init_state["entry"])
                 if init_state["entry"] != clean_init_e:
                     had_dirty_init = True
                     if not dry_run:
                         init_state["entry"] = clean_init_e
+            if isinstance(init_state.get("entries"), list) and init_state["entries"]:
+                init_ents = init_state["entries"]
+                if any(isinstance(e, dict) and _matches_url(e.get("url")) for e in init_ents):
+                    last_ie = next((e for e in reversed(init_ents) if isinstance(e, dict) and _matches_url(e.get("url"))), init_ents[-1])
+                    clean_ie = _sanitize_gecko_session_entry_dict(last_ie)
+                    if init_ents != [clean_ie] or any(k in init_state for k in ("storage", "wireframe", "formdata", "scroll", "presState")):
+                        had_dirty_init = True
+                        if not dry_run:
+                            init_state["entries"] = [clean_ie]
+                            init_state["index"] = 1
+                            for k_drop in ("storage", "wireframe", "formdata", "scroll", "presState"):
+                                init_state.pop(k_drop, None)
 
         if not (had_dirty_tab_fields or had_dirty_entry or had_dirty_init):
             return False
@@ -5358,16 +5514,25 @@ def sanitize_gecko_sessionstore_for_domains(
         return True
 
     sanitized_tabs = 0
-    rel_candidates = (
+    candidate_paths: List[Path] = []
+    for rel in (
         "zen-sessions.jsonlz4",
+        "zen-sessions-backup/clean.jsonlz4",
         "sessionstore.jsonlz4",
         "sessionstore-backups/recovery.jsonlz4",
         "sessionstore-backups/recovery.baklz4",
-    )
-    for rel in rel_candidates:
-        sp = zen_profile_dir / rel
-        if not sp.is_file():
-            continue
+        "sessionstore-backups/previous.jsonlz4",
+    ):
+        p_cand = zen_profile_dir / rel
+        if p_cand.is_file():
+            candidate_paths.append(p_cand)
+    zsb_dir = zen_profile_dir / "zen-sessions-backup"
+    if zsb_dir.is_dir():
+        for zp_b in sorted(zsb_dir.glob("*.jsonlz4")):
+            if zp_b not in candidate_paths and zp_b.is_file():
+                candidate_paths.append(zp_b)
+
+    for sp in candidate_paths:
         try:
             raw_json = decompress_mozlz4(sp.read_bytes())
             data = json.loads(raw_json.decode("utf-8"))
@@ -9441,6 +9606,8 @@ def scan_any_site_catalog(
                 "ls_origins": set(), "ls_keys_total": 0, "ls_auth_keys": set(),
                 "max_active_us": 0, "max_update_us": 0, "has_psidts": False,
                 "waf_count": 0, "idb_auth_keys": set(),
+                "nw_up_p": 0, "nw_up_s": 0, "nw_pt_p": 0, "nw_pt_s": 0,
+                "wf_up_p": 0, "wf_up_s": 0, "wf_pt_p": 0, "wf_pt_s": 0,
             }
             grouped[bd] = b
         return b
@@ -9458,9 +9625,23 @@ def scan_any_site_catalog(
                 bd = compute_base_domain(host_str)
                 if not bd:
                     continue
+                nm_raw = str(ck.get("name") or "")
+                path_str = str(ck.get("path") or "/")
+                if not path_str.startswith("/"):
+                    path_str = "/" + path_str
+                sec_int = 1 if int(ck.get("is_secure") or 0) else 0
+                if not validate_cookie_record(host_str, nm_raw, str(ck.get("value") or "x") or "x", path_str, sec_int):
+                    continue
+                top_s = str(ck.get("top_site") or "").strip()
+                is_part = False
+                if top_s:
+                    if format_gecko_partition_key(top_s) is None:
+                        continue
+                    is_part = True
                 b = _bucket(bd)
                 exp_ms = int(ck.get("expiry_ms") or 0)
-                if exp_ms <= 0:
+                is_sess = exp_ms <= 0
+                if is_sess:
                     b["session"] += 1
                 elif exp_ms <= now_ms:
                     b["expired"] += 1
@@ -9469,15 +9650,17 @@ def scan_any_site_catalog(
                     b["persistent"] += 1
                 b["hosts"].add(host_str)
                 b["profiles"].add(pid)
-                if ck.get("top_site"):
+                if is_part:
                     b["partitioned"] += 1
-                nm = str(ck.get("name") or "")
+                nm = nm_raw.strip()
+                is_waf = bool(nm and is_transient_waf_cookie(nm))
                 if nm:
                     b["names"].add(nm)
-                    if is_transient_waf_cookie(nm):
+                    if is_waf:
                         b["waf_count"] += 1
-                    elif is_likely_auth_cookie_name(nm, int(ck.get("is_httponly") or 0), int(ck.get("is_secure") or 0)):
+                    elif is_likely_auth_cookie_name(nm, int(ck.get("is_httponly") or 0), sec_int):
                         b["auth_names"].add(nm)
+                b[f"{'wf' if is_waf else 'nw'}_{'pt' if is_part else 'up'}_{'s' if is_sess else 'p'}"] += 1
                 up_us = int(ck.get("update_us") or ck.get("creation_us") or 0)
                 b["max_active_us"] = max(b["max_active_us"], up_us)
                 b["max_update_us"] = max(b["max_update_us"], up_us)
@@ -9552,7 +9735,8 @@ def scan_any_site_catalog(
                         continue
                     b = _bucket(bd)
                     raw_e = int(exp_v or 0)
-                    if raw_e <= 0:
+                    is_sess = raw_e <= 0
+                    if is_sess:
                         b["session"] += 1
                     else:
                         exp_ms = raw_e if use_ms else raw_e * 1000
@@ -9562,15 +9746,18 @@ def scan_any_site_catalog(
                         b["persistent"] += 1
                     b["hosts"].add(host_str)
                     b["profiles"].add(gp.name)
-                    if "partitionKey=" in oa_s:
+                    is_part = "partitionKey=" in oa_s
+                    if is_part:
                         b["partitioned"] += 1
                     nm_s = str(nm or "").strip()
+                    is_waf = bool(nm_s and is_transient_waf_cookie(nm_s))
                     if nm_s:
                         b["names"].add(nm_s)
-                        if is_transient_waf_cookie(nm_s):
+                        if is_waf:
                             b["waf_count"] += 1
                         elif is_likely_auth_cookie_name(nm_s, int(is_h or 0), int(is_s or 0)):
                             b["auth_names"].add(nm_s)
+                    b[f"{'wf' if is_waf else 'nw'}_{'pt' if is_part else 'up'}_{'s' if is_sess else 'p'}"] += 1
                     act_u = max(int(la_u or 0), int(up_u or 0))
                     b["max_active_us"] = max(b["max_active_us"], act_u)
                     b["max_update_us"] = max(b["max_update_us"], int(up_u or 0))
@@ -9651,6 +9838,14 @@ def scan_any_site_catalog(
                 zen_idb_exists=(bd in t_fb_bds),
                 sso_linked_domains=[d for d in t1 if d in present_bds],
                 sso_optional_domains=[d for d in t2 if d in present_bds],
+                non_waf_unpart_persistent_count=info["nw_up_p"],
+                non_waf_unpart_session_count=info["nw_up_s"],
+                non_waf_part_persistent_count=info["nw_pt_p"],
+                non_waf_part_session_count=info["nw_pt_s"],
+                waf_unpart_persistent_count=info["wf_up_p"],
+                waf_unpart_session_count=info["wf_up_s"],
+                waf_part_persistent_count=info["wf_pt_p"],
+                waf_part_session_count=info["wf_pt_s"],
             )
         )
     catalog.sort(key=lambda e: (0 if e.has_auth_signal else 1, 1 if e.is_tracker_domain else 0, -(e.persistent_count + e.session_count + e.ls_key_count), -e.last_active_ms, e.base_domain))
@@ -12410,7 +12605,7 @@ def apply_extensions_to_gecko(
                         installed_ok = _download_verified_amo_xpi(amo_meta, xpi_dst)
                     except Exception as dl_exc:
                         stats.warnings.append(f"下载 {item['name']} (.xpi) 失败: {dl_exc}")
-                elif can_local_repack:
+                if not installed_ok and can_local_repack:
                     installed_ok = _package_unpacked_dir_as_xpi(Path(item["ext_dir"]), gid, xpi_dst)
 
                 if not installed_ok:
@@ -14199,33 +14394,112 @@ def print_scan_overview(
     print("=" * 78 + "\n")
 
 
+def usable_site_entry_totals(
+    s: SiteCatalogEntry,
+    *,
+    include_session: bool = True,
+    include_local_storage: bool = True,
+    strip_waf_cookies: bool = True,
+    include_partitioned: bool = True,
+) -> Dict[str, int]:
+    ortho_sum = (
+        s.non_waf_unpart_persistent_count
+        + s.non_waf_unpart_session_count
+        + s.non_waf_part_persistent_count
+        + s.non_waf_part_session_count
+        + s.waf_unpart_persistent_count
+        + s.waf_unpart_session_count
+        + s.waf_part_persistent_count
+        + s.waf_part_session_count
+    )
+    if ortho_sum > 0 or ((s.persistent_count + s.session_count) == 0):
+        p_cnt = (
+            s.non_waf_unpart_persistent_count
+            + (s.non_waf_part_persistent_count if include_partitioned else 0)
+            + (0 if strip_waf_cookies else s.waf_unpart_persistent_count)
+            + ((s.waf_part_persistent_count if include_partitioned else 0) if not strip_waf_cookies else 0)
+        )
+        s_cnt = (
+            (
+                s.non_waf_unpart_session_count
+                + (s.non_waf_part_session_count if include_partitioned else 0)
+                + (0 if strip_waf_cookies else s.waf_unpart_session_count)
+                + ((s.waf_part_session_count if include_partitioned else 0) if not strip_waf_cookies else 0)
+            )
+            if include_session
+            else 0
+        )
+    else:
+        raw_ck = s.persistent_count + (s.session_count if include_session else 0)
+        if strip_waf_cookies:
+            raw_ck = max(0, raw_ck - s.waf_cookie_count)
+        p_cnt = min(s.persistent_count, raw_ck)
+        s_cnt = max(0, raw_ck - p_cnt)
+    ck_tot = p_cnt + s_cnt
+    ls_cnt = s.ls_key_count if include_local_storage else 0
+    idb_cnt = len(s.idb_auth_keys) if include_local_storage else 0
+    return {
+        "persistent": p_cnt,
+        "session": s_cnt,
+        "cookies": ck_tot,
+        "ls": ls_cnt,
+        "idb": idb_cnt,
+        "total": ck_tot + ls_cnt + idb_cnt,
+    }
+
+
 def print_sites_table(
     catalog: Sequence[SiteCatalogEntry],
     limit: int = 60,
     *,
     source_name: str = "来源",
     target_name: str = "目标",
+    strip_waf_cookies: bool = True,
+    include_session: bool = True,
+    include_local_storage: bool = True,
+    include_partitioned: bool = True,
 ) -> None:
-    auth_total = sum(1 for s in catalog if s.has_auth_signal)
-    missing_total = sum(1 for s in catalog if s.zen_existing_count == 0 and s.zen_ls_key_count == 0)
-    ls_sites = sum(1 for s in catalog if s.ls_key_count > 0)
+    eff_catalog = [
+        s
+        for s in catalog
+        if usable_site_entry_totals(
+            s,
+            include_session=include_session,
+            include_local_storage=include_local_storage,
+            strip_waf_cookies=strip_waf_cookies,
+            include_partitioned=include_partitioned,
+        )["total"]
+        > 0
+    ]
+    auth_total = sum(1 for s in eff_catalog if s.has_auth_signal)
+    missing_total = sum(
+        1 for s in eff_catalog if s.zen_existing_count == 0 and s.zen_ls_key_count == 0 and not s.zen_idb_exists
+    )
+    ls_sites = sum(1 for s in eff_catalog if s.ls_key_count > 0)
     print("=" * 96)
     print(
-        f"  {source_name} 站点目录 (共 {len(catalog)} 个独立站点 | 含登录凭证: {auth_total} 个 | 含 Local Storage: {ls_sites} 个 | {target_name} 未收录: {missing_total} 个)"
+        f"  {source_name} 站点目录 (共 {len(eff_catalog)} 个独立站点 | 含登录凭证: {auth_total} 个 | 含 Local Storage: {ls_sites} 个 | {target_name} 未收录: {missing_total} 个)"
     )
     print("=" * 96)
     print(f"  {'站点主域名 (baseDomain)':<28} {'Cookies':<11} {'LocalStorage':<14} {'状态标记':<18} {'代表凭证键'}")
     print("-" * 96)
-    shown = catalog[:limit] if limit > 0 else catalog
+    shown = eff_catalog[:limit] if limit > 0 else eff_catalog
     for s in shown:
-        cnt_str = f"{s.persistent_count}P" + (f"+{s.session_count}S" if s.session_count else "")
+        u_tot = usable_site_entry_totals(
+            s,
+            include_session=include_session,
+            include_local_storage=include_local_storage,
+            strip_waf_cookies=strip_waf_cookies,
+            include_partitioned=include_partitioned,
+        )
+        cnt_str = f"{u_tot['persistent']}P" + (f"+{u_tot['session']}S" if u_tot["session"] else "")
         ls_str = f"{s.ls_key_count} 键" if s.ls_key_count else "-"
         tags = []
         if s.has_auth_signal:
             tags.append("[登录凭证]")
         elif s.is_tracker_domain:
             tags.append("[追踪域]")
-        if s.zen_existing_count == 0 and s.zen_ls_key_count == 0:
+        if s.zen_existing_count == 0 and s.zen_ls_key_count == 0 and not s.zen_idb_exists:
             tags.append(f"[{target_name}缺失]")
         elif s.arc_has_newer:
             tags.append(f"[{source_name}较新]")
@@ -14236,8 +14510,8 @@ def print_sites_table(
         if len(sample_keys) > 24:
             sample_keys = sample_keys[:21] + "..."
         print(f"  {s.base_domain:<28} {cnt_str:<11} {ls_str:<14} {tag_str:<18} {sample_keys}")
-    if limit > 0 and len(catalog) > limit:
-        print(f"  ... 其余 {len(catalog) - limit} 个站点已省略（加 --limit 0 查看全部，或运行 --gui 打开工作台）")
+    if limit > 0 and len(eff_catalog) > limit:
+        print(f"  ... 其余 {len(eff_catalog) - limit} 个站点已省略（加 --limit 0 查看全部，或运行 --gui 打开工作台）")
     print("=" * 96 + "\n")
 
 
@@ -15153,10 +15427,45 @@ function getCheckedProfiles() {
 function usableCountsForSite(s) {
   const incSess = document.getElementById("includeSession").checked;
   const incLS = document.getElementById("includeLocalStorage").checked;
-  const cookies = (s.persistent_count || 0) + (incSess ? (s.session_count || 0) : 0);
+  const stripWaf = document.getElementById("stripWafCookies").checked;
+  const incPart = document.getElementById("convertPartitioned").checked;
+
+  const orthoSum =
+    (s.non_waf_unpart_persistent_count || 0) +
+    (s.non_waf_unpart_session_count || 0) +
+    (s.non_waf_part_persistent_count || 0) +
+    (s.non_waf_part_session_count || 0) +
+    (s.waf_unpart_persistent_count || 0) +
+    (s.waf_unpart_session_count || 0) +
+    (s.waf_part_persistent_count || 0) +
+    (s.waf_part_session_count || 0);
+
+  let persistent = 0;
+  let session = 0;
+  if (orthoSum > 0 || (((s.persistent_count || 0) + (s.session_count || 0)) === 0)) {
+    persistent =
+      (s.non_waf_unpart_persistent_count || 0) +
+      (incPart ? (s.non_waf_part_persistent_count || 0) : 0) +
+      (stripWaf ? 0 : (s.waf_unpart_persistent_count || 0)) +
+      ((!stripWaf && incPart) ? (s.waf_part_persistent_count || 0) : 0);
+    session = incSess
+      ? (
+          (s.non_waf_unpart_session_count || 0) +
+          (incPart ? (s.non_waf_part_session_count || 0) : 0) +
+          (stripWaf ? 0 : (s.waf_unpart_session_count || 0)) +
+          ((!stripWaf && incPart) ? (s.waf_part_session_count || 0) : 0)
+        )
+      : 0;
+  } else {
+    let rawCk = (s.persistent_count || 0) + (incSess ? (s.session_count || 0) : 0);
+    if (stripWaf) rawCk = Math.max(0, rawCk - (s.waf_cookie_count || 0));
+    persistent = Math.min(s.persistent_count || 0, rawCk);
+    session = Math.max(0, rawCk - persistent);
+  }
+  const cookies = persistent + session;
   const ls = incLS ? (s.ls_key_count || 0) : 0;
   const idb = incLS ? ((s.idb_auth_keys || []).length) : 0;
-  return { cookies: cookies, ls: ls, idb: idb, total: cookies + ls + idb };
+  return { persistent: persistent, session: session, cookies: cookies, ls: ls, idb: idb, total: cookies + ls + idb };
 }
 
 async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
@@ -15378,10 +15687,10 @@ async function loadSitesCatalog() {
     document.getElementById("trackerCountLabel").textContent = String(trackerCnt);
 
     if (!initializedSelection) {
-      selectedDomains = new Set(allSites.filter(function(s) { return !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
+      selectedDomains = new Set(allSites.filter(function(s) { return !s.is_tracker_domain && usableCountsForSite(s).total > 0; }).map(function(s) { return s.base_domain; }));
       initializedSelection = true;
     } else {
-      const valid = new Set(allSites.map(function(s) { return s.base_domain; }));
+      const valid = new Set(allSites.filter(function(s) { return usableCountsForSite(s).total > 0; }).map(function(s) { return s.base_domain; }));
       selectedDomains = new Set(Array.from(selectedDomains).filter(function(d) { return valid.has(d); }));
     }
     renderSitesTable();
@@ -15486,12 +15795,16 @@ function renderSitesTable() {
       sigHtml = '<div class="signal-cell"><span class="micro-tag is-muted">常规站点</span></div>';
     }
 
-    let ckCell = '<span class="mono cell-primary">' + (s.persistent_count || 0) + '</span>';
-    if (s.session_count > 0) {
-      ckCell += '<span class="mono cell-sub">' + (incSess ? ("+" + s.session_count + " 会话") : ("(" + s.session_count + " 略)")) + '</span>';
+    const uRow = usableCountsForSite(s);
+    let ckCell = '<span class="mono cell-primary">' + uRow.persistent + '</span>';
+    if (uRow.session > 0) {
+      ckCell += '<span class="mono cell-sub">+' + uRow.session + ' 会话</span>';
+    } else if (!incSess && (s.session_count || 0) > 0) {
+      ckCell += '<span class="mono cell-sub">(' + s.session_count + ' 略)</span>';
     }
-    if ((s.waf_cookie_count || 0) > 0 && document.getElementById("stripWafCookies").checked) {
-      ckCell += '<span class="mono cell-sub">(-' + s.waf_cookie_count + ' WAF)</span>';
+    const strippedWafRow = document.getElementById("stripWafCookies").checked ? (s.waf_cookie_count || 0) : 0;
+    if (strippedWafRow > 0) {
+      ckCell += '<span class="mono cell-sub">(已剥离 ' + strippedWafRow + ' WAF)</span>';
     }
 
     let lsCell = '<span class="mono cell-sub">—</span>';
@@ -16206,7 +16519,7 @@ document.getElementById("openTargetBtn").addEventListener("click", async functio
   }
 });
 
-["includeLocalStorage", "includeSession", "stripWafCookies", "hideTrackers"].forEach(function(id) {
+["includeLocalStorage", "includeSession", "stripWafCookies", "convertPartitioned", "hideTrackers"].forEach(function(id) {
   document.getElementById(id).addEventListener("change", renderSitesTable);
 });
 document.getElementById("includeExtensions").addEventListener("change", function() {
@@ -16239,9 +16552,9 @@ document.querySelectorAll("[data-preset]").forEach(function(btn) {
   btn.addEventListener("click", function() {
     const mode = btn.dataset.preset;
     if (mode === "none") selectedDomains.clear();
-    else if (mode === "auth") selectedDomains = new Set(allSites.filter(function(s) { return s.has_auth_signal && !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
-    else if (mode === "ls") selectedDomains = new Set(allSites.filter(function(s) { return (s.ls_key_count || 0) > 0 && !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
-    else if (mode === "missing") selectedDomains = new Set(allSites.filter(function(s) { return (s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0 && !s.is_tracker_domain; }).map(function(s) { return s.base_domain; }));
+    else if (mode === "auth") selectedDomains = new Set(allSites.filter(function(s) { return s.has_auth_signal && !s.is_tracker_domain && usableCountsForSite(s).total > 0; }).map(function(s) { return s.base_domain; }));
+    else if (mode === "ls") selectedDomains = new Set(allSites.filter(function(s) { return (s.ls_key_count || 0) > 0 && !s.is_tracker_domain && usableCountsForSite(s).total > 0; }).map(function(s) { return s.base_domain; }));
+    else if (mode === "missing") selectedDomains = new Set(allSites.filter(function(s) { return (s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0 && !s.zen_idb_exists && !s.is_tracker_domain && usableCountsForSite(s).total > 0; }).map(function(s) { return s.base_domain; }));
     renderSitesTable();
   });
 });

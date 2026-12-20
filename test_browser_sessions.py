@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.5")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.5")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.6")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.6")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.5", html)
+            self.assertIn("v0.2.6", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.5")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.5")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.6")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.6")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -2454,6 +2454,9 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         self.assertIn('user_pref("network.http.max-persistent-connections-per-proxy", 256);', prefs_after)
         self.assertIn('user_pref("network.http.max-urgent-start-excessive-connections-per-host", 12);', prefs_after)
         self.assertIn('user_pref("network.http.http2.websockets", false);', prefs_after)
+        self.assertIn('user_pref("network.proxy.default_pac_script_socks_version", 5);', prefs_after)
+        self.assertIn('user_pref("network.proxy.socks5_remote_dns", true);', prefs_after)
+        self.assertIn('user_pref("network.proxy.socks_remote_dns", true);', prefs_after)
 
         zs_after = json.loads(mod.decompress_mozlz4((self.zen_prof_dir / "zen-sessions.jsonlz4").read_bytes()).decode("utf-8"))
         d_tab_after = zs_after["tabs"][0]
@@ -2522,6 +2525,120 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         fake_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
         extracted = mod._extract_outermost_macos_app_bundle(str(fake_bin))
         self.assertEqual(extracted, self.root / "ZenTest.app")
+
+    def test_14_v026_orthogonal_waf_partitioned_catalog_parity_and_zen_session_backups(self) -> None:
+        # 1. Build a Chromium source profile containing:
+        #    (a) Pure WAF-only partitioned site (`cloudflare.com` -> 1 persistent partitioned `cf_clearance`)
+        #    (b) Pure WAF-only session site (`discordapp.net` -> 1 session `_cfuvid`)
+        #    (c) Mixed site (`example.org` -> 1 normal persistent `sid` + 1 WAF partitioned `cf_clearance`)
+        src_root = self.root / "ArcWafParity" / "User Data"
+        src_def = src_root / "Default"
+        (src_def / "Network").mkdir(parents=True, exist_ok=True)
+        (src_def / "Preferences").write_text('{"profile":{"name":"Default"}}', encoding="utf-8")
+        ck_db = src_def / "Network" / "Cookies"
+        conn = sqlite3.connect(str(ck_db))
+        mod._ensure_chromium_cookies_initialized(conn)
+        now_us = int(time.time() * 1_000_000)
+        future_cr = now_us + 86400 * 30 * 1_000_000 + mod.CHROMIUM_EPOCH_OFFSET_US
+        cr_now = now_us + mod.CHROMIUM_EPOCH_OFFSET_US
+        rows = [
+            (cr_now + 1, ".cloudflare.com", "", "cf_clearance", "waf_val_1", b"", "/", future_cr, 1, 1, cr_now, 1, 1, 0, -1, 2, 443, cr_now, 0, "https://app.example"),
+            (cr_now + 2, ".discordapp.net", "", "_cfuvid", "waf_val_2", b"", "/", 0, 1, 1, cr_now, 0, 1, 0, -1, 2, 443, cr_now, 0, ""),
+            (cr_now + 3, ".example.org", "", "sid", "real_session_val", b"", "/", future_cr, 1, 1, cr_now, 1, 1, 0, 1, 2, 443, cr_now, 0, ""),
+            (cr_now + 4, ".example.org", "", "cf_clearance", "waf_val_3", b"", "/", future_cr, 1, 1, cr_now, 1, 1, 0, -1, 2, 443, cr_now, 0, "https://example.org"),
+        ]
+        conn.executemany(
+            """
+            INSERT INTO cookies (
+                creation_utc, host_key, top_frame_site_key, name, value, encrypted_value,
+                path, expires_utc, is_secure, is_httponly, last_access_utc, has_expires,
+                is_persistent, priority, samesite, source_scheme, source_port,
+                last_update_utc, source_type, has_cross_site_ancestor
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            [
+                (r[0], r[1], r[19], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15], r[16], r[17], r[18], 0)
+                for r in rows
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        tgt_zen_root = self.root / "ZenParityTarget"
+        tgt_zp_dir = tgt_zen_root / "Profiles" / "zp1.Default"
+        (tgt_zp_dir / "zen-sessions-backup").mkdir(parents=True, exist_ok=True)
+        (tgt_zen_root / "profiles.ini").write_text(
+            "[Profile0]\nName=Default\nIsRelative=1\nPath=Profiles/zp1.Default\nDefault=1\n",
+            encoding="utf-8",
+        )
+        (tgt_zp_dir / "prefs.js").write_text('user_pref("network.proxy.default_pac_script_socks_version", 4);\n', encoding="utf-8")
+
+        # Put dirty Discord tab inside zen-sessions-backup/clean.jsonlz4 with plural _zenPinnedInitialState.entries
+        backup_clean_lz4 = tgt_zp_dir / "zen-sessions-backup" / "clean.jsonlz4"
+        dirty_backup_obj = {
+            "tabs": [
+                {
+                    "pinned": True,
+                    "zenWorkspace": "{ws-1}",
+                    "storage": {"https://discord.com": {"stale": "1"}},
+                    "entries": [{"url": "https://discord.com/channels/@me", "title": "Discord", "cacheKey": 77, "csp": "old"}],
+                    "_zenPinnedInitialState": {
+                        "entries": [{"url": "https://discord.com/channels/@me", "title": "Discord", "cacheKey": 88, "csp": "old"}],
+                        "storage": {"https://discord.com": {"stale": "1"}},
+                    },
+                }
+            ]
+        }
+        backup_clean_lz4.write_bytes(mod.compress_mozlz4_literals(json.dumps(dirty_backup_obj).encode("utf-8")))
+
+        # Put stale Discord CacheStorage directory without running LS migration (cookies-only migration)
+        stale_disc_cache = tgt_zp_dir / "storage" / "default" / "https+++discord.com" / "cache"
+        stale_disc_cache.mkdir(parents=True, exist_ok=True)
+        (stale_disc_cache / "caches.sqlite").write_bytes(b"stale")
+
+        # 2. Run migration with default strip_waf_cookies=True & include_session=True
+        rep = mod.run_universal_session_migration(
+            source_selector=str(src_root),
+            target_selector=str(tgt_zen_root),
+            include_cookies=True,
+            include_session=True,
+            include_local_storage=True,
+            strip_waf_cookies=True,
+            dry_run=False,
+        )
+        self.assertEqual(rep.summary_totals()["added"], 1)  # Only example.org `sid`!
+        self.assertEqual(rep.summary_totals()["skipped_waf"], 3)
+
+        # 3. Re-scan catalog (simulating page refresh on http://127.0.0.1:18924/) and verify 0 missing items!
+        src_ep = mod.resolve_any_endpoint(str(src_root), for_source=True)
+        tgt_ep = mod.resolve_any_endpoint(str(tgt_zen_root), include_storage_counts=False)
+        cat = mod.scan_any_site_catalog(src_ep, target_ep=tgt_ep)
+        by_bd = {e.base_domain: e for e in cat}
+
+        # Pure WAF sites have 0 usable items when strip_waf_cookies=True, and >0 when strip_waf_cookies=False
+        self.assertEqual(mod.usable_site_entry_totals(by_bd["cloudflare.com"], strip_waf_cookies=True)["total"], 0)
+        self.assertEqual(mod.usable_site_entry_totals(by_bd["cloudflare.com"], strip_waf_cookies=False)["total"], 1)
+        self.assertEqual(mod.usable_site_entry_totals(by_bd["discordapp.net"], strip_waf_cookies=True)["total"], 0)
+        self.assertEqual(mod.usable_site_entry_totals(by_bd["discordapp.net"], strip_waf_cookies=False)["total"], 1)
+
+        # Mixed site (`1 normal unpartitioned` + `1 WAF partitioned`) must NEVER double-subtract when BOTH strip_waf=True AND include_partitioned=False!
+        self.assertEqual(
+            mod.usable_site_entry_totals(by_bd["example.org"], strip_waf_cookies=True, include_partitioned=False)["cookies"],
+            1,
+        )
+        # Missing count across usable basePool after import + reload MUST be 0!
+        usable_after = [e for e in cat if mod.usable_site_entry_totals(e, strip_waf_cookies=True)["total"] > 0]
+        missing_after = [e for e in usable_after if e.zen_existing_count == 0 and e.zen_ls_key_count == 0 and not e.zen_idb_exists]
+        self.assertEqual(len(usable_after), 1)
+        self.assertEqual(len(missing_after), 0)
+
+        # Verify zen-sessions-backup/clean.jsonlz4 plural _zenPinnedInitialState.entries sanitized, socks5 prefs upgraded, and Discord CacheStorage purged!
+        self.assertFalse(stale_disc_cache.exists())
+        clean_after = json.loads(mod.decompress_mozlz4(backup_clean_lz4.read_bytes()).decode("utf-8"))
+        self.assertNotIn("storage", clean_after["tabs"][0]["_zenPinnedInitialState"])
+        self.assertEqual(clean_after["tabs"][0]["_zenPinnedInitialState"]["entries"][0]["cacheKey"], 0)
+        prefs_txt = (tgt_zp_dir / "prefs.js").read_text(encoding="utf-8")
+        self.assertIn('user_pref("network.proxy.default_pac_script_socks_version", 5);', prefs_txt)
 
 
 if __name__ == "__main__":
