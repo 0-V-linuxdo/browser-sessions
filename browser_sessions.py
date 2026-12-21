@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.2.8"
+TOOL_VERSION = "0.2.9"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -15834,17 +15834,50 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 const TOKEN = __CSRF_TOKEN__;
 const PRELOADED = window.__ARC2ZEN_PREVIEW_DATA__ || null;
 
+const LAST_ROUTE_STORAGE_KEY = "bs_last_browser_route_v1";
+
+function cleanOptionDisplayName(rawText) {
+  return String(rawText || "").replace(/\s*\(当前浏览器\)\s*$/, "").trim();
+}
+
+function isPersistableBrowserId(id) {
+  if (typeof id !== "string") return false;
+  const s = id.trim();
+  return s.length > 0 && s !== "__bundle__" && s.indexOf("/") === -1 && s.indexOf("\\") === -1;
+}
+
+function readSavedBrowserRoute() {
+  try {
+    const raw = localStorage.getItem(LAST_ROUTE_STORAGE_KEY);
+    if (!raw) return { source: "", target: "", source_name: "", target_name: "" };
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") {
+      return { source: "", target: "", source_name: "", target_name: "" };
+    }
+    const src = isPersistableBrowserId(parsed.source) ? parsed.source.trim() : "";
+    const rawTgt = isPersistableBrowserId(parsed.target) ? parsed.target.trim() : "";
+    const tgt = (rawTgt && rawTgt === src) ? "" : rawTgt;
+    const srcName = (src && typeof parsed.source_name === "string") ? cleanOptionDisplayName(parsed.source_name) : "";
+    const tgtName = (tgt && typeof parsed.target_name === "string") ? cleanOptionDisplayName(parsed.target_name) : "";
+    return { source: src, target: tgt, source_name: srcName, target_name: tgtName };
+  } catch (e) {
+    return { source: "", target: "", source_name: "", target_name: "" };
+  }
+}
+
+const initialSavedRoute = readSavedBrowserRoute();
+
 let allSites = [];
 let allExtensions = [];
 let loadedBundleData = null;
 let loadedBundleName = "";
 let currentSourceId = "";
-let lastLocalSourceId = "";
+let lastLocalSourceId = initialSavedRoute.source;
 let currentTargetId = "";
-let desiredSourceId = "";
-let desiredTargetId = "";
-let currentSourceName = "Chromium";
-let currentTargetName = "Firefox";
+let desiredSourceId = initialSavedRoute.source;
+let desiredTargetId = initialSavedRoute.target;
+let currentSourceName = initialSavedRoute.source_name || "Chromium";
+let currentTargetName = initialSavedRoute.target_name || "Firefox";
 let currentViewerId = "";
 let currentTargetRunning = false;
 let catalogOpSeq = 0;
@@ -15997,10 +16030,6 @@ function usableCountsForSite(s) {
   return { persistent: persistent, session: session, cookies: cookies, ls: ls, idb: idb, total: cookies + ls + idb };
 }
 
-function cleanOptionDisplayName(rawText) {
-  return String(rawText || "").replace(/\s*\(当前浏览器\)\s*$/, "").trim();
-}
-
 function lookupBrowserLabelById(browserId, fallbackName) {
   if (!browserId) return fallbackName || "";
   if (browserId === "__bundle__") {
@@ -16017,6 +16046,48 @@ function lookupBrowserLabelById(browserId, fallbackName) {
     }
   }
   return fallbackName || browserId;
+}
+
+function writeSavedBrowserRoute(sourceId, targetId, sourceName, targetName) {
+  const prev = readSavedBrowserRoute();
+  const src = isPersistableBrowserId(sourceId) ? sourceId.trim() : "";
+  const rawTgt = isPersistableBrowserId(targetId) ? targetId.trim() : "";
+  const tgt = (rawTgt && rawTgt === src) ? "" : rawTgt;
+  if (!src && !tgt) return;
+  const sName = src
+    ? (cleanOptionDisplayName(sourceName) || (prev.source === src ? prev.source_name : "") || lookupBrowserLabelById(src, src))
+    : "";
+  const tName = tgt
+    ? (cleanOptionDisplayName(targetName) || (prev.target === tgt ? prev.target_name : "") || lookupBrowserLabelById(tgt, tgt))
+    : "";
+  try {
+    localStorage.setItem(LAST_ROUTE_STORAGE_KEY, JSON.stringify({
+      source: src,
+      target: tgt,
+      source_name: sName,
+      target_name: tName
+    }));
+  } catch (e) {}
+}
+
+function applyInitialSavedSelectPlaceholders() {
+  const saved = readSavedBrowserRoute();
+  if (saved.source) {
+    const sEl = document.getElementById("sourceBrowser");
+    if (sEl && (!sEl.options || sEl.options.length <= 1) && (!sEl.options || !sEl.options[0] || !sEl.options[0].value)) {
+      const sLabel = saved.source_name || saved.source;
+      sEl.innerHTML = '<option value="' + esc(saved.source) + '" selected>' + esc(sLabel) + '</option>';
+      sEl.title = sLabel;
+    }
+  }
+  if (saved.target) {
+    const tEl = document.getElementById("targetBrowser");
+    if (tEl && (!tEl.options || tEl.options.length <= 1) && (!tEl.options || !tEl.options[0] || !tEl.options[0].value)) {
+      const tLabel = saved.target_name || saved.target;
+      tEl.innerHTML = '<option value="' + esc(saved.target) + '" selected>' + esc(tLabel) + '</option>';
+      tEl.title = tLabel;
+    }
+  }
 }
 
 function setSelectValueIfPresent(selectId, val) {
@@ -16193,6 +16264,15 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts)
     desiredTargetId = currentTargetId;
     currentSourceName = scan.selected_source_name || "Chromium";
     currentTargetName = scan.selected_target_name || "Firefox";
+    const persistSrcId = (!loadedBundleData && isPersistableBrowserId(currentSourceId))
+      ? currentSourceId
+      : ((isPersistableBrowserId(lastLocalSourceId) && lastLocalSourceId !== currentTargetId) ? lastLocalSourceId : "");
+    const persistSrcName = (persistSrcId === currentSourceId)
+      ? currentSourceName
+      : lookupBrowserLabelById(persistSrcId, "");
+    if (persistSrcId || isPersistableBrowserId(currentTargetId)) {
+      writeSavedBrowserRoute(persistSrcId, currentTargetId, persistSrcName, currentTargetName);
+    }
 
     function formatEndpointOptionLabel(item, viewerId) {
       return item.name + (viewerId && item.id === viewerId ? " (当前浏览器)" : "");
@@ -17331,6 +17411,10 @@ document.getElementById("sourceBrowser").addEventListener("change", function(e) 
   const keepProf = (!tgtAutoSwapped && nextTgt && nextTgt === currentTargetId) ? document.getElementById("zenProfile").value : null;
   const srcNamePreview = lookupBrowserLabelById(rawVal, "所选来源");
   const tgtNamePreview = lookupBrowserLabelById(nextTgt || prevTgt, currentTargetName);
+  if (nextSrc && isPersistableBrowserId(nextSrc)) {
+    lastLocalSourceId = nextSrc;
+    writeSavedBrowserRoute(nextSrc, nextTgt || "", srcNamePreview, nextTgt ? tgtNamePreview : "");
+  }
   refreshAll(keepProf, nextSrc, nextTgt, {
     reason: "正在切换来源浏览器并扫描 " + srcNamePreview + (tgtNamePreview ? (" → " + tgtNamePreview) : "") + "…",
     badgeText: "正在切换来源…",
@@ -17363,6 +17447,20 @@ document.getElementById("targetBrowser").addEventListener("change", function(e) 
     ? lookupBrowserLabelById("__bundle__", "会话包")
     : lookupBrowserLabelById(nextSrc || prevSrc, currentSourceName);
   const tgtNamePreview = lookupBrowserLabelById(nextTgt, "所选目标");
+  if (isPersistableBrowserId(nextTgt)) {
+    if (!loadedBundleData && isPersistableBrowserId(nextSrc)) {
+      lastLocalSourceId = nextSrc;
+    }
+    const saveSrc = (!loadedBundleData && isPersistableBrowserId(nextSrc))
+      ? nextSrc
+      : ((isPersistableBrowserId(lastLocalSourceId) && lastLocalSourceId !== nextTgt) ? lastLocalSourceId : "");
+    writeSavedBrowserRoute(
+      saveSrc,
+      nextTgt,
+      saveSrc ? lookupBrowserLabelById(saveSrc, "") : "",
+      tgtNamePreview
+    );
+  }
   refreshAll(null, nextSrc, nextTgt, {
     reason: "正在切换目标浏览器并对比 " + (srcNamePreview ? (srcNamePreview + " → ") : "") + tgtNamePreview + " 状态…",
     badgeText: "正在切换目标…",
@@ -17643,6 +17741,10 @@ document.getElementById("swapBrowsersBtn").addEventListener("click", function() 
   if (nextTgt) desiredTargetId = nextTgt;
   const newSrcLabel = lookupBrowserLabelById(prevTgt, currentTargetName);
   const newTgtLabel = lookupBrowserLabelById(nextTgt, currentSourceName);
+  if (isPersistableBrowserId(prevTgt)) {
+    lastLocalSourceId = prevTgt;
+    writeSavedBrowserRoute(prevTgt, nextTgt || "", newSrcLabel, nextTgt ? newTgtLabel : "");
+  }
   refreshAll(null, prevTgt, nextTgt, {
     reason: "正在互换来源与目标浏览器 (" + newSrcLabel + (newTgtLabel ? (" → " + newTgtLabel) : "") + ")…",
     badgeText: "正在互换方向…",
@@ -17671,6 +17773,9 @@ document.getElementById("clearBundleBtn").addEventListener("click", function() {
   initializedSelection = false;
   initializedExtSelection = false;
   const restoredLabel = lookupBrowserLabelById(restoredSrc, "本地浏览器");
+  if ((restoredSrc && isPersistableBrowserId(restoredSrc)) || (keepTgt && isPersistableBrowserId(keepTgt))) {
+    writeSavedBrowserRoute(restoredSrc || "", keepTgt || "", restoredSrc ? restoredLabel : "", currentTargetName);
+  }
   refreshAll(keepTgt ? document.getElementById("zenProfile").value : null, restoredSrc, keepTgt, {
     reason: "正在切回本地来源浏览器" + (restoredSrc ? (" (" + restoredLabel + ")") : "") + "并重新扫描…",
     badgeText: "正在切回本地…",
@@ -17854,10 +17959,17 @@ function detectPendingBootJobId() {
 }
 
 async function bootWorkbench() {
+  applyInitialSavedSelectPlaceholders();
   const jobId = detectPendingBootJobId();
   if (!jobId) {
+    const saved = readSavedBrowserRoute();
+    const bootRouteDesc = (saved.source || saved.target)
+      ? ((saved.source_name || saved.source || "自动检测") + " → " + (saved.target_name || saved.target || "自动检测"))
+      : "";
     await refreshAll(undefined, undefined, undefined, {
-      reason: "正在扫描本机浏览器与会话目录…",
+      reason: bootRouteDesc
+        ? ("正在恢复上次选择的浏览器路线 (" + bootRouteDesc + ") 并扫描会话目录…")
+        : "正在扫描本机浏览器与会话目录…",
       badgeText: "正在扫描…"
     });
     return;
@@ -17884,11 +17996,11 @@ async function bootWorkbench() {
       }
       clearPendingSelfJob(jobId);
       if (st.status === "error") {
-        await refreshAll(st.target_profile || null, st.source_browser || null, st.target_browser || null, { keepNotice: true });
+        await refreshAll(st.target_profile || null, st.source_browser || undefined, st.target_browser || undefined, { keepNotice: true });
         showNotice("error", st.error || "迁移或回滚执行失败。");
         return;
       }
-      await refreshAll(st.target_profile || null, st.source_browser || null, st.target_browser || null, {
+      await refreshAll(st.target_profile || null, st.source_browser || undefined, st.target_browser || undefined, {
         reason: "后台任务已完成，正在同步最新目录状态…",
         badgeText: "正在同步结果…",
         keepNotice: true
@@ -18025,11 +18137,31 @@ def create_gui_http_server(
                 raw_req_tgt = req.get("target_browser")
                 if self.path == "/api/scan":
                     clear_runtime_caches(running_only=not bool(req.get("force_refresh")))
-                eff_source = raw_req_src or arc_path
-                eff_target = raw_req_tgt or zen_path
+                eff_source = arc_path if (self.path == "/api/scan" and arc_path) else (raw_req_src or arc_path)
+                eff_target = zen_path if (self.path == "/api/scan" and zen_path) else (raw_req_tgt or zen_path)
                 all_choices_cached = discover_all_browser_endpoints()
                 installed_ids = {c["id"] for c in all_choices_cached}
                 viewer_bid = self._resolve_viewer_browser_id(installed_ids)
+
+                if self.path == "/api/scan":
+                    if eff_source and not arc_path and not bundle_in:
+                        try:
+                            resolve_any_endpoint(eff_source, for_source=True, include_storage_counts=False)
+                        except MigrationError as src_exc:
+                            if src_exc.code in ("browser_not_found", "arc_not_found", "zen_not_found"):
+                                eff_source = None
+                                raw_req_src = None
+                            else:
+                                raise
+                    if eff_target and not zen_path:
+                        try:
+                            resolve_any_endpoint(eff_target, include_storage_counts=False)
+                        except MigrationError as tgt_exc:
+                            if tgt_exc.code in ("browser_not_found", "arc_not_found", "zen_not_found"):
+                                eff_target = None
+                                raw_req_tgt = None
+                            else:
+                                raise
 
                 if not eff_target and viewer_bid:
                     norm_src = _normalize_browser_id_alias(str(eff_source)) if eff_source else ""

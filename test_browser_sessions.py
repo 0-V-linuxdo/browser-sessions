@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.8")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.8")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.9")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.9")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.8", html)
+            self.assertIn("v0.2.9", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.8")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.8")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.9")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.9")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -3449,6 +3449,510 @@ function drainReq(expectedPath) {{
         )
         self.assertEqual(jsc_run.returncode, 0, f"JSC v0.2.8 harness failed: {jsc_run.stdout}\\n{jsc_run.stderr}")
         self.assertIn("JSC_V028_STATE_MACHINE_OK", jsc_run.stdout)
+
+    def test_17_v029_local_storage_browser_route_persistence_and_uninstalled_fallback(self) -> None:
+        import os
+        import re
+        import subprocess
+        import unittest.mock
+
+        # 1. Server-side /api/scan honors remembered source+target (even overriding viewer_browser_id)
+        #    and gracefully heals if either remembered browser was later uninstalled.
+        fake_home = self.root / "fake_home_v029"
+        arc_def = fake_home / "Library" / "Application Support" / "Arc" / "User Data" / "Default"
+        (arc_def / "Network").mkdir(parents=True, exist_ok=True)
+        (arc_def / "Preferences").write_text('{"profile":{"name":"Default"}}', encoding="utf-8")
+        arc_db = sqlite3.connect(str(arc_def / "Network" / "Cookies"))
+        arc_db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        arc_db.execute("INSERT INTO meta VALUES ('version', '24')")
+        arc_db.execute(
+            "CREATE TABLE cookies (creation_utc INTEGER, host_key TEXT, top_frame_site_key TEXT, name TEXT, value TEXT, "
+            "encrypted_value BLOB, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, last_access_utc INTEGER, "
+            "has_expires INTEGER, is_persistent INTEGER, priority INTEGER, samesite INTEGER, source_scheme INTEGER, source_port INTEGER, last_update_utc INTEGER)"
+        )
+        arc_db.commit()
+        arc_db.close()
+
+        hel_def = fake_home / "Library" / "Application Support" / "net.imput.helium" / "Default"
+        (hel_def / "Network").mkdir(parents=True, exist_ok=True)
+        (hel_def / "Preferences").write_text('{"profile":{"name":"Default"}}', encoding="utf-8")
+        hel_db = sqlite3.connect(str(hel_def / "Network" / "Cookies"))
+        hel_db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        hel_db.execute("INSERT INTO meta VALUES ('version', '24')")
+        hel_db.execute(
+            "CREATE TABLE cookies (creation_utc INTEGER, host_key TEXT, top_frame_site_key TEXT, name TEXT, value TEXT, "
+            "encrypted_value BLOB, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, last_access_utc INTEGER, "
+            "has_expires INTEGER, is_persistent INTEGER, priority INTEGER, samesite INTEGER, source_scheme INTEGER, source_port INTEGER, last_update_utc INTEGER)"
+        )
+        now_cr = (int(time.time()) + 11_644_473_600) * 1_000_000
+        for idx in range(5):
+            hel_db.execute(
+                "INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,1,1,?,1,1,1,0,2,443,?)",
+                (now_cr + idx, f".s{idx}.example", "", "session_token", "v", b"", "/", now_cr + 86400_000_000, now_cr, now_cr),
+            )
+        hel_db.commit()
+        hel_db.close()
+
+        zen_base = fake_home / "Library" / "Application Support" / "zen"
+        zp = zen_base / "Profiles" / "p1.default"
+        zp.mkdir(parents=True, exist_ok=True)
+        (zen_base / "profiles.ini").write_text(
+            "[Profile0]\nName=Default\nIsRelative=1\nPath=Profiles/p1.default\nDefault=1\n",
+            encoding="utf-8",
+        )
+
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(fake_home)}), \
+             unittest.mock.patch.object(mod, "_snapshot_running_browser_ids", return_value={"zen"}), \
+             unittest.mock.patch.object(mod, "_detect_system_default_browser_id", return_value="zen"), \
+             unittest.mock.patch.object(mod, "_detect_http_request_browser_id", return_value="zen"):
+            mod.clear_runtime_caches(running_only=False)
+            srv, tok = mod.create_gui_http_server(port=0)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                u = f"http://127.0.0.1:{srv.server_address[1]}"
+
+                def _post_scan(payload: dict) -> dict:
+                    req = urllib.request.Request(
+                        u + "/api/scan",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-C2F-Token": tok},
+                        method="POST",
+                    )
+                    return json.loads(urllib.request.urlopen(req, timeout=5).read().decode("utf-8"))
+
+                # First visit (no remembered route): defaults to helium -> zen (viewer)
+                sc_def = _post_scan({})
+                self.assertEqual(sc_def["selected_source_id"], "helium")
+                self.assertEqual(sc_def["selected_target_id"], "zen")
+
+                # Remembered route where current viewer ("zen") was chosen as SOURCE and "arc" as TARGET
+                sc_rem = _post_scan({"source_browser": "zen", "target_browser": "arc"})
+                self.assertEqual(sc_rem["selected_source_id"], "zen")
+                self.assertEqual(sc_rem["selected_target_id"], "arc")
+
+                # Remembered source ("firefox") was uninstalled, remembered target ("arc") still installed
+                sc_uninst_src = _post_scan({"source_browser": "firefox", "target_browser": "arc"})
+                self.assertEqual(sc_uninst_src["selected_target_id"], "arc")
+                self.assertIn(sc_uninst_src["selected_source_id"], ("helium", "zen"))
+
+                # Remembered target ("firefox") was uninstalled, remembered source ("arc") still installed
+                sc_uninst_tgt = _post_scan({"source_browser": "arc", "target_browser": "firefox"})
+                self.assertEqual(sc_uninst_tgt["selected_source_id"], "arc")
+                self.assertEqual(sc_uninst_tgt["selected_target_id"], "zen")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 2. Frontend JavaScriptCore verification across simulated page refreshes and isolated browsers
+        jsc_bin = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+        if not jsc_bin.is_file():
+            return
+
+        rendered = mod.GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps("tok-v029")).replace("__TOOL_VERSION__", mod.TOOL_VERSION)
+        scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", rendered, flags=re.S | re.I)
+        main_js = scripts[-1]
+        id_tags = re.findall(r"<([a-zA-Z0-9]+)\b[^>]*\bid=\"([^\"]+)\"[^>]*>", rendered)
+
+        harness_v029 = f"""
+const __ID_TAGS__ = {json.dumps(id_tags)};
+const __MAIN_JS__ = {json.dumps(main_js)};
+
+function makeStorage() {{
+  const map = Object.create(null);
+  return {{
+    getItem: function(k) {{ return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null; }},
+    setItem: function(k, v) {{ map[String(k)] = String(v); }},
+    removeItem: function(k) {{ delete map[String(k)]; }},
+    _dump: function() {{ return JSON.parse(JSON.stringify(map)); }}
+  }};
+}}
+
+function bootPageWithStorage(localStore) {{
+  function makeClassList() {{
+    const set = new Set();
+    return {{
+      add: function() {{ for (let i = 0; i < arguments.length; i++) set.add(String(arguments[i])); }},
+      remove: function() {{ for (let i = 0; i < arguments.length; i++) set.delete(String(arguments[i])); }},
+      toggle: function(cls, force) {{
+        const has = set.has(cls);
+        const next = (force === undefined) ? !has : Boolean(force);
+        if (next) set.add(cls); else set.delete(cls);
+        return next;
+      }},
+      contains: function(cls) {{ return set.has(cls); }},
+      _resetFrom: function(s) {{
+        set.clear();
+        String(s || "").split(/\\s+/).filter(Boolean).forEach(function(c) {{ set.add(c); }});
+      }}
+    }};
+  }}
+
+  const byId = Object.create(null);
+  function makeEl(tag, id) {{
+    const listeners = Object.create(null);
+    const attrs = Object.create(null);
+    const cl = makeClassList();
+    const el = {{
+      tagName: String(tag || "DIV").toUpperCase(),
+      id: id || "",
+      hidden: false,
+      disabled: false,
+      checked: true,
+      textContent: "",
+      title: "",
+      dataset: Object.create(null),
+      style: Object.create(null),
+      children: [],
+      classList: cl,
+      _innerHTML: "",
+      _value: "",
+      set className(v) {{ cl._resetFrom(v); }},
+      get className() {{ return ""; }},
+      set innerHTML(v) {{
+        this._innerHTML = String(v == null ? "" : v);
+        this.children = [];
+        if (this.tagName === "SELECT" && this._innerHTML.indexOf("<option") !== -1) {{
+          const optRe = /<option([^>]*)>(.*?)<\\/option>/gi;
+          let m;
+          while ((m = optRe.exec(this._innerHTML)) !== null) {{
+            const o = makeEl("OPTION", "");
+            const vm = /value="([^"]*)"/.exec(m[1]);
+            o._value = vm ? vm[1] : "";
+            o.disabled = /\\bdisabled\\b/.test(m[1]);
+            o.selected = /\\bselected\\b/.test(m[1]);
+            o.textContent = m[2];
+            this.children.push(o);
+          }}
+        }}
+        const cbMatch = /class="profCheck"\\s+value="([^"]*)"/.exec(this._innerHTML);
+        if (cbMatch) {{
+          const cb = makeEl("INPUT", "");
+          cb.classList.add("profCheck");
+          cb._value = cbMatch[1];
+          cb.checked = /\\bchecked\\b/.test(this._innerHTML);
+          this._profCb = cb;
+          this.children.push(cb);
+        }} else {{
+          this._profCb = null;
+        }}
+      }},
+      get innerHTML() {{ return this._innerHTML; }},
+      appendChild: function(ch) {{ this.children.push(ch); return ch; }},
+      remove: function() {{}},
+      click: function() {{ this.dispatchEvent({{ type: "click", target: this }}); }},
+      focus: function() {{}},
+      blur: function() {{}},
+      scrollIntoView: function() {{}},
+      setAttribute: function(k, v) {{ attrs[k] = String(v); }},
+      getAttribute: function(k) {{ return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; }},
+      addEventListener: function(type, fn) {{
+        if (!listeners[type]) listeners[type] = [];
+        listeners[type].push(fn);
+      }},
+      dispatchEvent: function(ev) {{
+        const e = ev || {{}};
+        if (!e.target) e.target = this;
+        if (!e.stopPropagation) e.stopPropagation = function() {{}};
+        if (!e.preventDefault) e.preventDefault = function() {{}};
+        const arr = listeners[e.type] || [];
+        for (let i = 0; i < arr.length; i++) arr[i].call(this, e);
+      }},
+      querySelector: function(sel) {{
+        if (sel === "input" && this._profCb) return this._profCb;
+        if (sel === ".profCheck") {{
+          for (let i = 0; i < this.children.length; i++) {{
+            if (this.children[i]._profCb) return this.children[i]._profCb;
+          }}
+        }}
+        return null;
+      }},
+      closest: function() {{ return null; }},
+      get options() {{
+        if (this.tagName !== "SELECT") return undefined;
+        const out = [];
+        function walk(node) {{
+          for (let i = 0; i < node.children.length; i++) {{
+            const c = node.children[i];
+            if (c.tagName === "OPTION") out.push(c);
+            else if (c.children && c.children.length) walk(c);
+          }}
+        }}
+        walk(this);
+        return out;
+      }},
+      get selectedIndex() {{
+        if (this.tagName !== "SELECT") return -1;
+        const opts = this.options;
+        for (let i = 0; i < opts.length; i++) if (opts[i].selected) return i;
+        return opts.length ? 0 : -1;
+      }},
+      get value() {{
+        if (this.tagName === "SELECT") {{
+          const opts = this.options;
+          const idx = this.selectedIndex;
+          return (idx >= 0 && opts[idx]) ? opts[idx].value : this._value;
+        }}
+        return this._value;
+      }},
+      set value(v) {{
+        const sv = String(v == null ? "" : v);
+        this._value = sv;
+        if (this.tagName === "SELECT") {{
+          const opts = this.options;
+          for (let i = 0; i < opts.length; i++) opts[i].selected = (opts[i].value === sv);
+        }}
+      }}
+    }};
+    if (id) byId[id] = el;
+    return el;
+  }}
+
+  __ID_TAGS__.forEach(function(pair) {{
+    const el = makeEl(pair[0], pair[1]);
+    if (pair[1] === "sourceBrowser" || pair[1] === "targetBrowser" || pair[1] === "zenProfile") {{
+      el.innerHTML = '<option value="">正在检测…</option>';
+    }}
+    if (pair[1] === "siteSort" || pair[1] === "extSort") el._value = "recommended";
+    if (pair[1] === "conflictPolicy") el._value = "overwrite";
+    if (pair[1] === "siteSearch" || pair[1] === "extSearch") el._value = "";
+    if (["noticeBar", "clearBundleBtn", "mappingDrawer", "extFilterTabs", "installMissingExtWrap", "catalogLoadingBar", "extsInspectorWrap", "reportPanel", "openExtGuideBtn", "openTargetBtn", "spinDry", "spinImp", "spinExp", "spinRb", "spinOpenTgt", "spinBundle", "zenStatusSpinner"].indexOf(pair[1]) !== -1) {{
+      el.hidden = true;
+    }}
+  }});
+
+  const docEl = makeEl("HTML", "");
+  docEl.setAttribute("data-theme", "light");
+  const docBody = makeEl("BODY", "");
+  const document = {{
+    documentElement: docEl,
+    body: docBody,
+    activeElement: docBody,
+    createElement: function(tag) {{ return makeEl(tag, ""); }},
+    getElementById: function(id) {{
+      if (!byId[id]) throw new Error("Missing #" + id);
+      return byId[id];
+    }},
+    querySelectorAll: function(sel) {{
+      if (sel === ".profCheck" || sel === ".profCheck:checked") {{
+        const strip = byId["profilesStrip"];
+        const cbs = [];
+        if (strip) {{
+          strip.children.forEach(function(lbl) {{
+            if (lbl._profCb && (sel === ".profCheck" || lbl._profCb.checked)) cbs.push(lbl._profCb);
+          }});
+        }}
+        return cbs;
+      }}
+      return [];
+    }},
+    addEventListener: function() {{}}
+  }};
+
+  const pendingReqs = [];
+  function fetch(path, init) {{
+    const body = init && init.body ? JSON.parse(init.body) : {{}};
+    return new Promise(function(resolve, reject) {{
+      pendingReqs.push({{
+        path: path,
+        body: body,
+        resolveJson: function(obj, status) {{
+          const st = status || 200;
+          resolve({{ ok: st >= 200 && st < 300, status: st, text: function() {{ return Promise.resolve(JSON.stringify(obj)); }} }});
+        }},
+        rejectErr: function(msg) {{ reject(new Error(msg)); }}
+      }});
+    }});
+  }}
+  function drainReq(expectedPath) {{
+    for (let i = 0; i < pendingReqs.length; i++) {{
+      if (pendingReqs[i].path === expectedPath) return pendingReqs.splice(i, 1)[0];
+    }}
+    throw new Error("Expected " + expectedPath + ", found: " + JSON.stringify(pendingReqs.map(function(r) {{ return r.path; }})));
+  }}
+
+  const sessionStore = makeStorage();
+  const navigator = {{ userAgentData: {{ brands: [] }} }};
+  const window = {{
+    __ARC2ZEN_PREVIEW_DATA__: null,
+    location: {{ search: "", pathname: "/", hash: "" }},
+    history: {{ replaceState: function() {{}} }},
+    innerWidth: 1440,
+    innerHeight: 900,
+    confirm: function() {{ return true; }},
+    prompt: function() {{ return "pw"; }},
+    open: function() {{}}
+  }};
+  let lastReader = null;
+  function FileReader() {{ lastReader = this; }}
+  FileReader.prototype.readAsArrayBuffer = function(f) {{ this._file = f; }};
+  function TextDecoder() {{}}
+  TextDecoder.prototype.decode = function(u8) {{
+    let s = "";
+    for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    return s;
+  }};
+
+  const fn = new Function(
+    "window", "document", "localStorage", "sessionStorage", "navigator", "fetch",
+    "FileReader", "TextDecoder", "setTimeout", "clearTimeout",
+    __MAIN_JS__
+  );
+  fn(
+    window, document, localStore, sessionStore, navigator, fetch,
+    FileReader, TextDecoder, function() {{ return 1; }}, function() {{}}
+  );
+  return {{ document: document, drainReq: drainReq, pendingReqs: pendingReqs, getLastReader: function() {{ return lastReader; }} }};
+}}
+
+function assert(cond, msg) {{ if (!cond) throw new Error("ASSERT_FAIL: " + msg); }}
+function tick() {{ return new Promise(function(r) {{ Promise.resolve().then(function() {{ Promise.resolve().then(r); }}); }}); }}
+
+(async function run() {{
+  const browsersList = [
+    {{ id: "arc", name: "Arc", engine: "chromium" }},
+    {{ id: "helium", name: "Helium", engine: "chromium" }},
+    {{ id: "zen", name: "Zen Browser", engine: "gecko" }},
+    {{ id: "firefox", name: "Mozilla Firefox", engine: "gecko" }}
+  ];
+
+  // Browser A (Zen Browser) localStorage
+  const zenBrowserLocalStorage = makeStorage();
+  // Browser B (Helium Browser) separate localStorage
+  const heliumBrowserLocalStorage = makeStorage();
+
+  // --- Load 1 in Browser A: empty localStorage -> auto-detects arc -> zen ---
+  const page1 = bootPageWithStorage(zenBrowserLocalStorage);
+  const scan1 = page1.drainReq("/api/scan");
+  assert(scan1.body.source_browser === null && scan1.body.target_browser === null, "first boot sends null source/target");
+  scan1.resolveJson({{
+    viewer_browser_id: "zen",
+    source_browsers: browsersList,
+    target_browsers: browsersList,
+    selected_source_id: "arc",
+    selected_source_name: "Arc",
+    selected_target_id: "zen",
+    selected_target_name: "Zen Browser",
+    selected_zen_path: "/zp/main",
+    zen_running: true,
+    zen_profiles: [{{ name: "Default", path: "/zp/main", schema_version: 16, running: true }}],
+    rows: [{{ dir_name: "Default", display_name: "Default", spaces: [], total_rows: 3, encrypted_rows: 3, ls_origins_count: 1, ls_keys_count: 1, user_context_id: 0, container_name: "Default", match_reason: "d", needs_creation: false }}]
+  }});
+  await tick();
+  page1.drainReq("/api/sites").resolveJson({{ sites: [] }});
+  page1.drainReq("/api/extensions").resolveJson({{ extensions: [] }});
+  await tick();
+  await tick();
+
+  let savedA = JSON.parse(zenBrowserLocalStorage.getItem("bs_last_browser_route_v1"));
+  assert(savedA.source === "arc" && savedA.target === "zen", "initial resolved pair saved");
+
+  // User changes source to "helium" and target to "firefox"
+  const src1 = page1.document.getElementById("sourceBrowser");
+  src1.value = "helium";
+  src1.dispatchEvent({{ type: "change", target: src1 }});
+  const tgt1 = page1.document.getElementById("targetBrowser");
+  tgt1.value = "firefox";
+  tgt1.dispatchEvent({{ type: "change", target: tgt1 }});
+
+  savedA = JSON.parse(zenBrowserLocalStorage.getItem("bs_last_browser_route_v1"));
+  assert(savedA.source === "helium" && savedA.target === "firefox", "eagerly saved helium -> firefox even before scan completes");
+  assert(savedA.source_name === "Helium" && savedA.target_name === "Mozilla Firefox", "saved clean browser display names without (当前浏览器)");
+
+  // Drain pending scans on page1 and click Swap ("firefox" -> "helium")
+  page1.drainReq("/api/scan");
+  const activeChangeScan = page1.drainReq("/api/scan");
+  activeChangeScan.resolveJson({{
+    viewer_browser_id: "zen",
+    source_browsers: browsersList,
+    target_browsers: browsersList,
+    selected_source_id: "helium",
+    selected_source_name: "Helium",
+    selected_target_id: "firefox",
+    selected_target_name: "Mozilla Firefox",
+    selected_zen_path: "/ff/main",
+    zen_running: false,
+    zen_profiles: [{{ name: "default-release", path: "/ff/main", schema_version: 16, running: false }}],
+    rows: []
+  }});
+  await tick();
+  await tick();
+
+  page1.document.getElementById("swapBrowsersBtn").click();
+  savedA = JSON.parse(zenBrowserLocalStorage.getItem("bs_last_browser_route_v1"));
+  assert(savedA.source === "firefox" && savedA.target === "helium", "swap immediately persisted firefox -> helium");
+
+  // Simulate loading a .json bundle: must NOT pollute savedA.source with "__bundle__"
+  page1.drainReq("/api/scan").resolveJson({{
+    viewer_browser_id: "zen",
+    source_browsers: browsersList,
+    target_browsers: browsersList,
+    selected_source_id: "firefox",
+    selected_source_name: "Mozilla Firefox",
+    selected_target_id: "helium",
+    selected_target_name: "Helium",
+    selected_zen_path: "/hel/Default",
+    zen_running: false,
+    zen_profiles: [{{ name: "Default", path: "/hel/Default", schema_version: 24, running: false }}],
+    rows: []
+  }});
+  await tick();
+  await tick();
+
+  const bIn = page1.document.getElementById("bundleFileInput");
+  bIn.dispatchEvent({{ type: "change", target: {{ files: [{{ name: "plain.json" }}], value: "plain.json" }} }});
+  const jsonText = JSON.stringify({{ format: "browser-sessions-bundle", version: 1, profiles: [] }});
+  const u8 = new Uint8Array(jsonText.length);
+  for (let i = 0; i < jsonText.length; i++) u8[i] = jsonText.charCodeAt(i);
+  page1.getLastReader().result = u8.buffer;
+  const bProm = page1.getLastReader().onload();
+  await tick();
+  page1.drainReq("/api/scan").resolveJson({{
+    viewer_browser_id: "zen",
+    source_browsers: browsersList,
+    target_browsers: browsersList,
+    selected_source_id: "__bundle__",
+    selected_source_name: "会话文件",
+    selected_target_id: "helium",
+    selected_target_name: "Helium",
+    selected_zen_path: "/hel/Default",
+    zen_running: false,
+    zen_profiles: [{{ name: "Default", path: "/hel/Default", schema_version: 24, running: false }}],
+    rows: []
+  }});
+  await tick();
+  await bProm;
+  savedA = JSON.parse(zenBrowserLocalStorage.getItem("bs_last_browser_route_v1"));
+  assert(savedA.source === "firefox" && savedA.target === "helium", "bundle load preserved local source=firefox and target=helium");
+
+  // --- Load 2 in Browser A (Page Refresh!): restores firefox -> helium immediately at 0ms and requests it in /api/scan ---
+  const page2 = bootPageWithStorage(zenBrowserLocalStorage);
+  assert(page2.document.getElementById("sourceBrowser").value === "firefox", "0ms refresh pre-filled sourceBrowser=firefox");
+  assert(page2.document.getElementById("targetBrowser").value === "helium", "0ms refresh pre-filled targetBrowser=helium");
+  assert(page2.document.getElementById("catalogLoadingText").textContent.indexOf("Mozilla Firefox → Helium") !== -1, "0ms refresh loading bar names remembered route");
+  const scan2 = page2.drainReq("/api/scan");
+  assert(scan2.body.source_browser === "firefox" && scan2.body.target_browser === "helium", "page refresh requested remembered source=firefox & target=helium");
+
+  // --- Load 1 in Browser B (Helium): isolated localStorage is empty -> unaffected by Browser A ---
+  const pageB = bootPageWithStorage(heliumBrowserLocalStorage);
+  const scanB = pageB.drainReq("/api/scan");
+  assert(scanB.body.source_browser === null && scanB.body.target_browser === null, "second browser has isolated localStorage");
+  assert(heliumBrowserLocalStorage.getItem("bs_last_browser_route_v1") === null, "second browser localStorage untouched before scan resolves");
+
+  print("JSC_V029_ROUTE_MEMORY_OK");
+}})().catch(function(e) {{
+  print("JSC_V029_ERROR: " + (e && e.stack ? e.stack : e));
+  throw e;
+}});
+"""
+        jsc_run = subprocess.run(
+            [str(jsc_bin), "-e", harness_v029],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(jsc_run.returncode, 0, f"JSC v0.2.9 harness failed: {jsc_run.stdout}\\n{jsc_run.stderr}")
+        self.assertIn("JSC_V029_ROUTE_MEMORY_OK", jsc_run.stdout)
 
 
 if __name__ == "__main__":
