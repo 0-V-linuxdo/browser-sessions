@@ -1,4 +1,4 @@
-# browser-sessions — 跨浏览器全向登录会话 · 拓展与配置一键互导工作台 (v0.2.11)
+# browser-sessions — 跨浏览器全向登录会话 · 拓展与配置一键互导工作台 (v0.2.12)
 
 > 原 `arc2zen-cookies` / `chromium2firefox-sessions` 统一升级为 **`browser-sessions`**（采用 `0.x.x` 版本规范，保留 `chromium2firefox_sessions.py` 与 `arc2zen_cookies.py` 兼容入口）。
 
@@ -15,7 +15,7 @@
 - **便携会话包（Portable Session Bundle）**：
   支持将勾选站点的三层会话导出为无损代理安全 `.json` 或 `PBKDF2-HMAC-SHA256`（210,000 轮 Encrypt-then-MAC）加密 `.psb` 会话文件，并随时导回任意 Chromium 或 Firefox 浏览器。
 
-## 核心能力 (v0.2.11)
+## 核心能力 (v0.2.12)
 
 1. **拓展 + 对应配置 + 启停/权限/固定状态四向无损互导（`storage.local` + `storage.sync` + `IndexedDB` + 未开启态/隐私窗口/MV3 站点权限/工具栏固定）**
    - **跨内核智能匹配、通用词防撞库、官方 `browser-mappings` 与 MV3 安全转码直装**：内置 70+ 款主流拓展跨平台 ID 注册表（Violentmonkey、Tampermonkey、Stylus、uBlock Origin、Dark Reader、Bitwarden、1Password、小电视空降助手、Voyager、pakku、Read Frog、Immersive Translate、Vimium、Saladict、ZeroOmega、React/Vue DevTools 等）与 Mozilla AMO REST API v5（含 `browser-mappings/?browser=chrome` 映射表、精确全名优先双阶段校验与通用短词防误匹配保护）；目标为 Firefox / Zen Browser 时优先复用本机签名 `.xpi` 或下载校验 AMO `SHA-256` 签名包，对本地未打包 MV3 开发拓展及目标已开启 `xpinstall.signatures.required=false` 时的兼容 Chrome WebExtension 自动执行 Chromium MV3 → Gecko MV3 清单转码（`background.service_worker` → `background.scripts`、`userScripts` 移入 `optional_permissions`、规范化 `declarative_net_request` 与根路径 `/` 资源引用、校验 `_locales` 与 `default_locale` 一致性，自动拦截 `oauth2`/`offscreen`/`debugger` 等 Chrome 专有二进制/运行时拓展）并预分配 `extensions.webextensions.uuids` 实现零点击激活。

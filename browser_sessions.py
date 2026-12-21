@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 
-TOOL_VERSION = "0.2.11"
+TOOL_VERSION = "0.2.12"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -1875,7 +1875,10 @@ def apply_local_storage_to_zen(
                                     f"SELECT key, {c_conv}, {c_comp}, value FROM data WHERE key IN ('token', 'tokens', 'user_id_cache', 'MultiAccountStore', 'email_cache', 'LAST_CLIENT_HEARTBEAT_SESSION', 'UserSettingsProtoLastWriteTimes')"
                                 ).fetchall():
                                     rb = bytes(dblob) if dblob is not None else b""
-                                    if int(dcomp or 0) == 1 and rb:
+                                    comp_i = int(dcomp or 0)
+                                    if comp_i not in (0, 1):
+                                        continue
+                                    if comp_i == 1 and rb:
                                         rb = snappy_decompress(rb)
                                     if int(dconv if dconv is not None else 1) == 0:
                                         dv = rb.decode("utf-16-le", errors="surrogatepass")
@@ -2503,21 +2506,33 @@ def decode_blink_v8_serialized_value(
         if tag == ord("Z"):
             bf, p = _read_varint(raw, p, n)
             bl = bf >> 1
+            if p + bl > n:
+                raise ValueError("Truncated V8 BigInt")
             mag = int.from_bytes(raw[p : p + bl], "little")
             return (-mag if (bf & 1) else mag), p + bl
         if tag == ord('"'):
             slen, p = _read_varint(raw, p, n)
+            if p + slen > n:
+                raise ValueError("Truncated V8 string")
             return raw[p : p + slen].decode("latin-1"), p + slen
         if tag == ord("S"):
             slen, p = _read_varint(raw, p, n)
+            if p + slen > n:
+                raise ValueError("Truncated V8 string")
             return raw[p : p + slen].decode("utf-8", errors="surrogatepass"), p + slen
         if tag == ord("c"):
             blen, p = _read_varint(raw, p, n)
+            if p + blen > n:
+                raise ValueError("Truncated V8 UTF-16 string")
             return raw[p : p + blen].decode("utf-16-le", errors="surrogatepass"), p + blen
         if tag == ord("^"):
             rid, p = _read_varint(raw, p, n)
+            if rid < 0 or rid >= len(refs):
+                raise ValueError("Invalid V8 backreference")
             return refs[rid], p
         if tag == ord("D"):
+            if p + 8 > n:
+                raise ValueError("Truncated V8 Date")
             ms = struct.unpack_from("<d", raw, p)[0]
             refs.append(ms)
             return ms, p + 8
@@ -2528,16 +2543,22 @@ def decode_blink_v8_serialized_value(
             refs.append(False)
             return False, p
         if tag == ord("n"):
+            if p + 8 > n:
+                raise ValueError("Truncated V8 Number")
             dv = struct.unpack_from("<d", raw, p)[0]
             refs.append(dv)
             return dv, p + 8
         if tag == ord("s"):
             slen, p = _read_varint(raw, p, n)
+            if p + slen > n:
+                raise ValueError("Truncated V8 StringObject")
             sv = raw[p : p + slen].decode("utf-8", errors="surrogatepass")
             refs.append(sv)
             return sv, p + slen
         if tag == ord("B"):
             blen, p = _read_varint(raw, p, n)
+            if p + blen > n:
+                raise ValueError("Truncated V8 ArrayBuffer")
             ab = raw[p : p + blen]
             p += blen
             refs.append(ab)
@@ -2551,6 +2572,8 @@ def decode_blink_v8_serialized_value(
                 vlen, p = _read_varint(raw, p, n)
                 if v8_ver >= 14:
                     _, p = _read_varint(raw, p, n)
+                if boff < 0 or vlen < 0 or boff + vlen > len(ab):
+                    raise ValueError("Out-of-bounds V8 ArrayBufferView")
                 view = list(ab[boff : boff + vlen])
                 refs.append(view)
                 return view, p
@@ -2561,6 +2584,8 @@ def decode_blink_v8_serialized_value(
             while True:
                 while p < n and raw[p] == 0x00:
                     p += 1
+                if p >= n:
+                    raise ValueError("Truncated V8 Object")
                 if raw[p] == ord("{"):
                     p += 1
                     _, p = _read_varint(raw, p, n)
@@ -2579,6 +2604,8 @@ def decode_blink_v8_serialized_value(
             while True:
                 while p < n and raw[p] == 0x00:
                     p += 1
+                if p >= n:
+                    raise ValueError("Truncated V8 Array")
                 if raw[p] == ord("$"):
                     p += 1
                     _, p = _read_varint(raw, p, n)
@@ -2593,6 +2620,8 @@ def decode_blink_v8_serialized_value(
             while True:
                 while p < n and raw[p] == 0x00:
                     p += 1
+                if p >= n:
+                    raise ValueError("Truncated V8 SparseArray")
                 if raw[p] == ord("@"):
                     p += 1
                     _, p = _read_varint(raw, p, n)
@@ -2611,6 +2640,8 @@ def decode_blink_v8_serialized_value(
             while True:
                 while p < n and raw[p] == 0x00:
                     p += 1
+                if p >= n:
+                    raise ValueError("Truncated V8 Map")
                 if raw[p] == ord(":"):
                     p += 1
                     _, p = _read_varint(raw, p, n)
@@ -2624,6 +2655,8 @@ def decode_blink_v8_serialized_value(
             while True:
                 while p < n and raw[p] == 0x00:
                     p += 1
+                if p >= n:
+                    raise ValueError("Truncated V8 Set")
                 if raw[p] == ord(","):
                     p += 1
                     _, p = _read_varint(raw, p, n)
@@ -3097,11 +3130,18 @@ def apply_firebase_idb_to_zen(
             _ensure_gecko_origin_metadata_v2(origin_dir, spec, now_us)
             idb_dir.mkdir(parents=True, exist_ok=True)
             (idb_dir / files_dir_name).mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                for d_ch in (origin_dir, idb_dir, idb_dir / files_dir_name):
+                    try:
+                        d_ch.chmod(0o700)
+                    except OSError:
+                        pass
 
+            tmp_sq = idb_dir / f".{sq_path.name}.tmp-{os.getpid()}"
             for ext in ("", "-wal", "-shm", "-journal"):
-                Path(str(sq_path) + ext).unlink(missing_ok=True)
+                Path(str(tmp_sq) + ext).unlink(missing_ok=True)
 
-            conn = sqlite3.connect(str(sq_path), timeout=15.0)
+            conn = sqlite3.connect(str(tmp_sq), timeout=15.0)
             try:
                 conn.create_function("update_refcount", 2, lambda a, b: None)
                 conn.executescript(
@@ -3196,13 +3236,21 @@ def apply_firebase_idb_to_zen(
                 qc = conn.execute("PRAGMA quick_check").fetchone()
                 if not qc or str(qc[0]).lower() != "ok":
                     raise MigrationError(f"写入后 Zen IndexedDB 自检失败 ({spec.dir_name})", "verify_failed")
-            finally:
+            except Exception:
+                conn.close()
+                for ext in ("", "-wal", "-shm", "-journal"):
+                    Path(str(tmp_sq) + ext).unlink(missing_ok=True)
+                raise
+            else:
                 conn.close()
 
-            for sidecar in ("-wal", "-shm"):
+            for sidecar in ("-wal", "-shm", "-journal"):
+                Path(str(tmp_sq) + sidecar).unlink(missing_ok=True)
+            if os.name != "nt" and tmp_sq.is_file():
+                tmp_sq.chmod(0o600)
+            for sidecar in ("-wal", "-shm", "-journal"):
                 Path(str(sq_path) + sidecar).unlink(missing_ok=True)
-            if os.name != "nt" and sq_path.is_file():
-                sq_path.chmod(0o600)
+            os.replace(tmp_sq, sq_path)
             wrote_any = True
             fb_written_dirs.append(spec.dir_name)
 
@@ -5980,6 +6028,68 @@ def list_zen_backups(zen_profile: ZenProfileInfo) -> List[Path]:
     return sorted(found, key=lambda d: d.name, reverse=True)
 
 
+def _resolve_safe_subpath(base_dir: Path, rel_path: str, *, err_label: str = "备份清单路径") -> Path:
+    raw = str(rel_path or "").strip()
+    if not raw or raw.startswith(("/", "\\")) or "\x00" in raw:
+        raise MigrationError(f"{err_label}非法: {rel_path!r}", "backup_corrupt")
+    rel_obj = Path(raw)
+    if rel_obj.is_absolute() or any(part in ("..", ".", "") for part in rel_obj.parts):
+        raise MigrationError(f"{err_label}包含越界路径段: {rel_path!r}", "backup_corrupt")
+    base_res = base_dir.resolve()
+    cur_chk = base_dir
+    for part in rel_obj.parts[:-1]:
+        cur_chk = cur_chk / part
+        if cur_chk.is_symlink():
+            raise MigrationError(f"{err_label}命中符号链接目录: {cur_chk}", "backup_corrupt")
+    cand = base_dir / rel_obj
+    if cand.is_symlink():
+        raise MigrationError(f"{err_label}命中符号链接目标: {cand}", "backup_corrupt")
+    cand_parent_res = cand.parent.resolve()
+    if cand_parent_res != base_res and not cand_parent_res.is_relative_to(base_res):
+        raise MigrationError(f"{err_label}逃逸目标根目录: {rel_path!r}", "backup_corrupt")
+    return cand
+
+
+def _atomic_restore_tree_with_perms(src_dir: Path, target_dir: Path) -> None:
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = target_dir.parent / f".{target_dir.name}.restore-{os.getpid()}"
+    prev_dir = target_dir.parent / f".{target_dir.name}.prev-{os.getpid()}"
+    for p_c in (tmp_dir, prev_dir):
+        if p_c.exists():
+            shutil.rmtree(p_c, ignore_errors=True)
+    shutil.copytree(src_dir, tmp_dir, symlinks=False)
+    if os.name != "nt":
+        try:
+            tmp_dir.chmod(0o700)
+        except OSError:
+            pass
+        for rp, dns, fns in os.walk(tmp_dir):
+            for dn in dns:
+                try:
+                    (Path(rp) / dn).chmod(0o700)
+                except OSError:
+                    pass
+            for fn in fns:
+                try:
+                    (Path(rp) / fn).chmod(0o600)
+                except OSError:
+                    pass
+    had_prev = False
+    if target_dir.exists():
+        os.replace(target_dir, prev_dir)
+        had_prev = True
+    try:
+        os.replace(tmp_dir, target_dir)
+    except Exception:
+        if had_prev and prev_dir.exists() and not target_dir.exists():
+            os.replace(prev_dir, target_dir)
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    if had_prev and prev_dir.exists():
+        shutil.rmtree(prev_dir, ignore_errors=True)
+
+
 def rollback_zen_backup(
     zen_profile: ZenProfileInfo,
     backup_dir: Optional[Path] = None,
@@ -6011,11 +6121,11 @@ def rollback_zen_backup(
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         restored_names: Set[str] = set()
         for entry in manifest.get("files", []):
-            rel = entry["name"]
+            rel = str(entry["name"])
+            dst = _resolve_safe_subpath(zen_profile.path, rel)
             restored_names.add(rel)
-            dst = zen_profile.path / rel
             if entry.get("existed"):
-                src = backup_dir / rel
+                src = _resolve_safe_subpath(backup_dir, rel)
                 if not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != entry.get("sha256"):
                     raise MigrationError(f"备份文件缺失或 SHA-256 校验失败: {src}", "backup_corrupt")
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -6041,22 +6151,20 @@ def rollback_zen_backup(
         if ls_records:
             ls_backup_root = backup_dir / "ls_origins"
             default_root = zen_profile.path / "storage" / "default"
+            default_root.mkdir(parents=True, exist_ok=True)
             for rec in ls_records:
                 dname = str(rec["dir_name"])
-                target_dir = default_root / dname
+                target_dir = _resolve_safe_subpath(default_root, dname, err_label="Local Storage 备份目录")
                 if rec.get("existed"):
-                    src_dir = ls_backup_root / dname
+                    src_dir = _resolve_safe_subpath(ls_backup_root, dname, err_label="Local Storage 备份源目录")
                     exp_files = rec.get("files") or {}
                     if not src_dir.is_dir() or not isinstance(exp_files, dict):
                         raise MigrationError(f"Local Storage 备份目录缺失: {src_dir}", "backup_corrupt")
                     for rel_p, exp_sha in exp_files.items():
-                        sf = src_dir / rel_p
+                        sf = _resolve_safe_subpath(src_dir, str(rel_p), err_label="Local Storage 备份文件")
                         if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != exp_sha:
                             raise MigrationError(f"Local Storage 备份文件校验失败: {sf}", "backup_corrupt")
-                    if target_dir.exists():
-                        shutil.rmtree(target_dir)
-                    target_dir.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(src_dir, target_dir)
+                    _atomic_restore_tree_with_perms(src_dir, target_dir)
                 else:
                     if target_dir.exists():
                         shutil.rmtree(target_dir)
@@ -6942,6 +7050,18 @@ def _run_chromium_to_gecko_migration(
                 backup_dir=backup_dir,
             )
         write_ok = not dry_run
+    except Exception:
+        if not dry_run and backup_dir is not None and not write_ok:
+            try:
+                rollback_zen_backup(
+                    zen_prof,
+                    backup_dir=backup_dir,
+                    quit_zen=False,
+                    relaunch_zen=False,
+                )
+            except Exception:
+                pass
+        raise
     finally:
         if not dry_run:
             clear_runtime_caches()
@@ -7243,84 +7363,6 @@ def encrypt_chromium_cookie_value(
     return b"v10" + ct
 
 
-def decode_spidermonkey_structured_clone(buf: bytes) -> Any:
-    """Decode SpiderMonkey JSStructuredClone v9 buffer back into Python dict/list/str/num/bool/None."""
-    n = len(buf)
-    if n < 8:
-        raise ValueError("Truncated SpiderMonkey StructuredClone buffer")
-    pos = 0
-    lo0, hi0 = struct.unpack_from("<II", buf, 0)
-    if hi0 == 0xFFF10000:
-        pos = 8
-    refs: List[Any] = []
-    _END_KEYS = object()
-
-    def _read_item(p: int) -> Tuple[Any, int]:
-        if p + 8 > n:
-            raise ValueError("Unexpected EOF in SpiderMonkey StructuredClone")
-        lo, hi = struct.unpack_from("<II", buf, p)
-        p += 8
-        if hi <= 0xFFF00000:
-            dv = struct.unpack("<d", struct.pack("<II", lo, hi))[0]
-            if dv.is_integer() and -9007199254740991 <= dv <= 9007199254740991:
-                return int(dv), p
-            return dv, p
-        if hi == 0xFFFF0013:
-            return _END_KEYS, p
-        if hi in (0xFFFF0000, 0xFFFF0001):
-            return None, p
-        if hi == 0xFFFF0002:
-            return bool(lo), p
-        if hi == 0xFFFF0003:
-            return (lo - 0x100000000 if lo >= 0x80000000 else lo), p
-        if hi == 0xFFFF0004:
-            length = lo & 0x7FFFFFFF
-            is_latin1 = bool(lo & 0x80000000)
-            blen = length if is_latin1 else length * 2
-            padded = (blen + 7) & ~7
-            if p + padded > n:
-                raise ValueError("Truncated SpiderMonkey string")
-            raw_s = buf[p : p + blen]
-            p += padded
-            return (raw_s.decode("latin-1") if is_latin1 else raw_s.decode("utf-16-le", errors="surrogatepass")), p
-        if hi == 0xFFFF0005:
-            if p + 8 > n:
-                raise ValueError("Truncated SpiderMonkey Date")
-            ms = struct.unpack_from("<d", buf, p)[0]
-            refs.append(ms)
-            return ms, p + 8
-        if hi == 0xFFFF0007:
-            arr_len = lo
-            arr: List[Any] = [None] * min(arr_len, 65536)
-            refs.append(arr)
-            while True:
-                k, p = _read_item(p)
-                if k is _END_KEYS:
-                    return arr, p
-                v, p = _read_item(p)
-                idx = int(k) if isinstance(k, (int, float)) else (int(k) if str(k).isdigit() else -1)
-                if 0 <= idx < len(arr):
-                    arr[idx] = v
-                elif idx >= len(arr) and idx < 65536:
-                    arr.extend([None] * (idx - len(arr) + 1))
-                    arr[idx] = v
-        if hi == 0xFFFF0008:
-            obj: Dict[str, Any] = {}
-            refs.append(obj)
-            while True:
-                k, p = _read_item(p)
-                if k is _END_KEYS:
-                    return obj, p
-                v, p = _read_item(p)
-                obj[str(k)] = v
-        if hi == 0xFFFF000D:
-            return refs[lo], p
-        raise ValueError(f"Unsupported SpiderMonkey SCTAG hi=0x{hi:08x}")
-
-    val, _ = _read_item(pos)
-    return val
-
-
 def encode_blink_v8_firebase_value(obj: Any, record_version: int = 1) -> bytes:
     """Encode JSON-like Python object into Chromium IndexedDB record (`version` varint + Blink v21 + V8 v15)."""
     out = bytearray()
@@ -7541,7 +7583,10 @@ def read_gecko_profile_local_storage(
                 if k_str is None:
                     continue
                 raw_b = bytes(val_blob) if val_blob is not None else b""
-                if int(comp_t or 0) == 1 and raw_b:
+                comp_i = int(comp_t or 0)
+                if comp_i not in (0, 1):
+                    continue
+                if comp_i == 1 and raw_b:
                     raw_b = snappy_decompress(raw_b)
                 if int(conv_t if conv_t is not None else 1) == 0:
                     v_str = raw_b.decode("utf-16-le", errors="surrogatepass")
@@ -7599,12 +7644,16 @@ def read_gecko_profile_firebase_auth(
                     for _, data_blob in conn.execute("SELECT key, data FROM object_data").fetchall():
                         if not data_blob:
                             continue
-                        sc_raw = snappy_decompress(bytes(data_blob))
-                        obj = decode_spidermonkey_structured_clone(sc_raw)
-                        if isinstance(obj, dict) and "value" in obj:
-                            fk = str(obj.get("fbase_key") or "")
-                            if fk.startswith("firebase:authUser:"):
-                                recs[fk] = {"fbase_key": fk, "value": obj["value"]}
+                        try:
+                            raw_db = bytes(data_blob)
+                            sc_raw = raw_db if (len(raw_db) >= 8 and struct.unpack_from("<II", raw_db, 0)[1] == SCTAG_HEADER) else snappy_decompress(raw_db)
+                            obj = decode_spidermonkey_structured_clone(sc_raw)
+                            if isinstance(obj, dict) and "value" in obj:
+                                fk = str(obj.get("fbase_key") or "")
+                                if fk.startswith("firebase:authUser:"):
+                                    recs[fk] = {"fbase_key": fk, "value": obj["value"]}
+                        except Exception:
+                            continue
                 finally:
                     conn.close()
         except Exception:
@@ -8449,11 +8498,11 @@ def rollback_chromium_backup(
 
         restored_rels: Set[str] = set()
         for entry in manifest.get("files", []):
-            rel = entry["name"]
+            rel = str(entry["name"])
+            dst = _resolve_safe_subpath(profile_dir, rel)
             restored_rels.add(rel)
-            dst = profile_dir / rel
             if entry.get("existed"):
-                src = backup_dir / "files" / rel
+                src = _resolve_safe_subpath(backup_dir / "files", rel)
                 if not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != entry.get("sha256"):
                     raise MigrationError(f"备份文件校验失败: {src}", "backup_corrupt")
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -8524,13 +8573,14 @@ def rollback_chromium_backup(
                 shutil.rmtree(ls_dir)
 
         idb_root = profile_dir / "IndexedDB"
+        idb_root.mkdir(parents=True, exist_ok=True)
         for rec in manifest.get("indexeddb", []):
-            dname = rec["dir_name"]
-            td = idb_root / dname
+            dname = str(rec["dir_name"])
+            td = _resolve_safe_subpath(idb_root, dname, err_label="IndexedDB 备份目录")
             if rec.get("existed"):
-                sd = backup_dir / "indexeddb" / dname
+                sd = _resolve_safe_subpath(backup_dir / "indexeddb", dname, err_label="IndexedDB 备份源目录")
                 for rp, sha in (rec.get("files") or {}).items():
-                    sf = sd / rp
+                    sf = _resolve_safe_subpath(sd, str(rp), err_label="IndexedDB 备份文件")
                     if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != sha:
                         raise MigrationError(f"IndexedDB 备份校验失败: {sf}", "backup_corrupt")
                 tmp_td = idb_root / f".{dname}.restore-{os.getpid()}"
@@ -8545,12 +8595,12 @@ def rollback_chromium_backup(
 
         for erec in manifest.get("ext_settings", []):
             rel_d = str(erec["rel_dir"])
-            td = profile_dir / rel_d
+            td = _resolve_safe_subpath(profile_dir, rel_d, err_label="拓展配置备份目录")
             if erec.get("existed"):
-                sd = backup_dir / "ext_settings" / rel_d
+                sd = _resolve_safe_subpath(backup_dir / "ext_settings", rel_d, err_label="拓展配置备份源目录")
                 exp_f = erec.get("files") or {}
                 for fn, sha in exp_f.items():
-                    sf = sd / fn
+                    sf = _resolve_safe_subpath(sd, str(fn), err_label="拓展配置备份文件")
                     if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != sha:
                         raise MigrationError(f"拓展配置备份校验失败: {sf}", "backup_corrupt")
                 tmp_ed = td.parent / f".{td.name}.restore-{os.getpid()}"
@@ -8565,10 +8615,16 @@ def rollback_chromium_backup(
                 if td.exists():
                     shutil.rmtree(td)
 
+        allowed_ext_desc_root = (profile_dir.parent.parent if profile_dir.parent.name == "User Data" else profile_dir.parent).resolve()
         for drec in manifest.get("ext_descriptors", []):
             ap = Path(str(drec["abs_path"]))
+            if ap.is_symlink():
+                raise MigrationError(f"外部拓展描述路径命中符号链接: {ap}", "backup_corrupt")
+            ap_parent_res = ap.parent.resolve()
+            if ap_parent_res != allowed_ext_desc_root and not ap_parent_res.is_relative_to(allowed_ext_desc_root):
+                raise MigrationError(f"外部拓展描述路径越界: {ap}", "backup_corrupt")
             if drec.get("existed"):
-                sb = backup_dir / str(drec["backup_rel"])
+                sb = _resolve_safe_subpath(backup_dir, str(drec["backup_rel"]), err_label="外部拓展备份源")
                 if drec.get("is_dir"):
                     if ap.exists():
                         shutil.rmtree(ap)
@@ -8696,7 +8752,8 @@ def _write_or_sim_chromium_cookies(
         f"SELECT rowid, host_key, {part_col}, {xsite_col}, name, path, {scheme_col}, {port_col}, creation_utc, {upd_col} FROM cookies"
     )
     existing_map: Dict[Tuple[Any, ...], Tuple[int, int, int, int, int]] = {}
-    existing_by_bd: Dict[str, Dict[Tuple[Any, ...], int]] = {}
+    existing_all_rowids: Dict[Tuple[Any, ...], List[int]] = {}
+    existing_by_bd: Dict[str, Dict[Tuple[Any, ...], List[int]]] = {}
     used_creation: Set[int] = set()
 
     for rowid, hk, tfk, xsite, nm, pth, sch, prt, c_utc, u_utc in cur.fetchall():
@@ -8705,13 +8762,15 @@ def _write_or_sim_chromium_cookies(
         nm_s = str(nm or "")
         pth_s = str(pth or "/")
         ukey = (hk_s, tfk_s, nm_s, pth_s)
+        rid_i = int(rowid)
+        existing_all_rowids.setdefault(ukey, []).append(rid_i)
+        bd = compute_base_domain(hk_s)
+        if bd:
+            existing_by_bd.setdefault(bd, {}).setdefault(ukey, []).append(rid_i)
         ts_us = chromium_utc_to_unix_us(int(u_utc or c_utc or 0))
         prev_ex = existing_map.get(ukey)
         if prev_ex is None or ts_us >= prev_ex[1]:
-            existing_map[ukey] = (int(rowid), ts_us, int(c_utc or 0), int(xsite or 0), int(prt or 0))
-            bd = compute_base_domain(hk_s)
-            if bd:
-                existing_by_bd.setdefault(bd, {})[ukey] = int(rowid)
+            existing_map[ukey] = (rid_i, ts_us, int(c_utc or 0), int(xsite or 0), int(prt or 0))
         if c_utc:
             used_creation.add(int(c_utc))
 
@@ -8805,12 +8864,14 @@ def _write_or_sim_chromium_cookies(
                     purged_bds.add(bd)
                     ex_uks = existing_by_bd.get(bd) or {}
                     keep_set = incoming_keys_by_bd.get(bd, set())
-                    for old_uk, old_rowid in list(ex_uks.items()):
+                    for old_uk, old_rowids in list(ex_uks.items()):
                         if old_uk not in keep_set:
-                            if write and old_rowid > 0:
-                                cur.execute("DELETE FROM cookies WHERE rowid = ?", (old_rowid,))
+                            for old_rowid in old_rowids:
+                                if write and old_rowid > 0:
+                                    cur.execute("DELETE FROM cookies WHERE rowid = ?", (old_rowid,))
+                                stats.purged_stale += 1
                             existing_map.pop(old_uk, None)
-                            stats.purged_stale += 1
+                            existing_all_rowids.pop(old_uk, None)
 
                 existing = existing_map.get(uk)
                 if existing is None:
@@ -8847,6 +8908,10 @@ def _write_or_sim_chromium_cookies(
                     if orig_xsite and fields.get("top_frame_site_key"):
                         fields["has_cross_site_ancestor"] = orig_xsite
                     if write and rid > 0:
+                        for r_x in [rx for rx in existing_all_rowids.get(uk, []) if rx > 0 and rx != rid]:
+                            cur.execute("DELETE FROM cookies WHERE rowid = ?", (r_x,))
+                            stats.purged_stale += 1
+                        existing_all_rowids[uk] = [rid]
                         upd_vals = [
                             fields[col] if col in fields else (0 if "INT" in str(next(ci[2] for ci in col_infos if ci[1] == col) or "").upper() else "")
                             for col in mut_cols
@@ -9367,6 +9432,7 @@ def read_and_convert_gecko_profile_cookies(
 
 PSB_MAGIC = b"PSBE1\x00"
 PSB_MIN_ITERATIONS = 210_000
+PSB_MAX_ITERATIONS = 5_000_000
 
 
 def _has_lone_surrogate(s: str) -> bool:
@@ -9448,7 +9514,7 @@ def deserialize_session_bundle_bytes(raw_bytes: bytes, passphrase: Optional[str]
         if len(raw_bytes) < 42 + 16 + 32:
             raise MigrationError("会话包长度损坏。", "bundle_corrupt")
         iters = struct.unpack_from(">I", raw_bytes, 6)[0]
-        if iters < PSB_MIN_ITERATIONS:
+        if iters < PSB_MIN_ITERATIONS or iters > PSB_MAX_ITERATIONS:
             raise MigrationError("会话包参数无效或已损坏。", "bundle_corrupt")
         salt = raw_bytes[10:26]
         iv = raw_bytes[26:42]
@@ -10272,6 +10338,13 @@ def scan_any_site_catalog(
     is_cross_eng_scan = bool(src_eng_hint and target_ep is not None and src_eng_hint != target_ep.engine)
 
     if bundle_data is not None:
+        bundle_exp_us = 0
+        raw_exp_cat = str(bundle_data.get("exported_at") or "").strip()
+        if raw_exp_cat:
+            try:
+                bundle_exp_us = max(0, int(dt.datetime.fromisoformat(raw_exp_cat.replace("Z", "+00:00")).timestamp() * 1_000_000))
+            except Exception:
+                bundle_exp_us = 0
         for prof in bundle_data.get("profiles", []):
             pid = str(prof.get("id") or "Default")
             plabel = str(prof.get("label") or pid)
@@ -10323,6 +10396,8 @@ def scan_any_site_catalog(
                 up_us = int(ck.get("update_us") or ck.get("creation_us") or 0)
                 b["max_active_us"] = max(b["max_active_us"], up_us)
                 b["max_update_us"] = max(b["max_update_us"], up_us)
+            raw_p_ls_ts = prof.get("local_storage_timestamps") if isinstance(prof.get("local_storage_timestamps"), dict) else {}
+            raw_p_fb_ts = prof.get("firebase_idb_timestamps") if isinstance(prof.get("firebase_idb_timestamps"), dict) else {}
             for orig_url, kv in (prof.get("local_storage") or {}).items():
                 ohost = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
                 bd = compute_base_domain(ohost)
@@ -10333,6 +10408,9 @@ def scan_any_site_catalog(
                 b["profiles"].add(pid)
                 b["ls_origins"].add(orig_url)
                 b["ls_keys_total"] += len(kv)
+                orig_ts_us = int(raw_p_ls_ts.get(orig_url, bundle_exp_us) or 0)
+                b["max_active_us"] = max(b["max_active_us"], orig_ts_us)
+                b["max_update_us"] = max(b["max_update_us"], orig_ts_us)
                 for k_name in kv:
                     if is_likely_auth_local_storage_key(k_name):
                         b["ls_auth_keys"].add(k_name)
@@ -10344,6 +10422,9 @@ def scan_any_site_catalog(
                 b = _bucket(bd)
                 b["hosts"].add(ohost)
                 b["profiles"].add(pid)
+                fb_ts_us = int(raw_p_fb_ts.get(orig_url, bundle_exp_us) or 0)
+                b["max_active_us"] = max(b["max_active_us"], fb_ts_us)
+                b["max_update_us"] = max(b["max_update_us"], fb_ts_us)
                 for fk in recs:
                     if str(fk).startswith("firebase:authUser:"):
                         b["idb_auth_keys"].add("firebase:authUser")
@@ -10718,12 +10799,14 @@ class ExtensionCatalogEntry:
     pinned: bool = False
 
 
-def decompress_snappy_framed(buf: bytes) -> bytes:
-    """Decompress Snappy Framing Format (`0xff 0x06 0x00 0x00 sNaPpY`) used in Gecko IndexedDB `.files/`."""
+def decompress_snappy_framed(buf: bytes, *, max_output_bytes: int = 64 * 1024 * 1024) -> bytes:
+    """Decompress Snappy Framing Format (`0xff 0x06 0x00 0x00 sNaPpY`) with masked CRC-32C validation."""
     out = bytearray()
     pos = 0
     n = len(buf)
-    while pos + 4 <= n:
+    while pos < n:
+        if pos + 4 > n:
+            raise ValueError("Truncated Snappy frame header")
         ctype = buf[pos]
         clen = buf[pos + 1] | (buf[pos + 2] << 8) | (buf[pos + 3] << 16)
         pos += 4
@@ -10732,21 +10815,26 @@ def decompress_snappy_framed(buf: bytes) -> bytes:
         chunk = buf[pos : pos + clen]
         pos += clen
         if ctype == 0xFF:
+            if chunk != b"sNaPpY":
+                raise ValueError("Invalid Snappy stream identifier magic")
             continue
-        if ctype == 0x00:
+        if ctype in (0x00, 0x01):
             if len(chunk) < 4:
-                raise ValueError("Truncated Snappy compressed frame")
-            out.extend(snappy_decompress(chunk[4:]))
-        elif ctype == 0x01:
-            if len(chunk) < 4:
-                raise ValueError("Truncated Snappy uncompressed frame")
-            out.extend(chunk[4:])
+                raise ValueError("Truncated Snappy data frame")
+            exp_crc = struct.unpack_from("<I", chunk, 0)[0]
+            raw_part = snappy_decompress(chunk[4:]) if ctype == 0x00 else chunk[4:]
+            if leveldb_masked_crc32c(raw_part) != exp_crc:
+                raise ValueError("Snappy frame CRC-32C mismatch")
+            if len(out) + len(raw_part) > max_output_bytes:
+                raise ValueError("Snappy framed stream exceeds maximum allowed uncompressed size")
+            out.extend(raw_part)
         elif 0x80 <= ctype <= 0xFD:
             raise ValueError(f"Unsupported unskippable Snappy frame chunk {ctype:#x}")
     return bytes(out)
 
 
 def decode_gecko_idb_key(buf: bytes) -> Any:
+    import math
     if not buf:
         return ""
     t = buf[0]
@@ -10778,24 +10866,29 @@ def decode_gecko_idb_key(buf: bytes) -> Any:
         else:
             u = (~u) & 0xFFFFFFFFFFFFFFFF
         f = struct.unpack(">d", struct.pack(">Q", u))[0]
+        if not math.isfinite(f):
+            return None
         return int(f) if f == int(f) else f
     return buf.hex()
 
 
 def decode_spidermonkey_structured_clone(buf: bytes) -> Any:
-    """Pure-Python decoder for SpiderMonkey Structured Clone (`JSStructuredCloneReader`)."""
+    """Pure-Python decoder for SpiderMonkey Structured Clone (`JSStructuredCloneReader`, v9+)."""
+    import base64
+    import math
     n = len(buf)
+    if n < 8:
+        raise ValueError("Truncated SpiderMonkey StructuredClone buffer")
     pos = 0
-    if n >= 8:
-        _, t0 = struct.unpack_from("<II", buf, 0)
-        if t0 == SCTAG_HEADER:
-            pos = 8
+    _, t0 = struct.unpack_from("<II", buf, 0)
+    if t0 == SCTAG_HEADER:
+        pos = 8
     refs: List[Any] = []
 
     def _read_pair() -> Tuple[int, int]:
         nonlocal pos
         if pos + 8 > n:
-            raise EOFError("Truncated SpiderMonkey structured clone pair")
+            raise ValueError("Truncated SpiderMonkey structured clone pair")
         data, tag = struct.unpack_from("<II", buf, pos)
         pos += 8
         return tag, data
@@ -10804,57 +10897,67 @@ def decode_spidermonkey_structured_clone(buf: bytes) -> Any:
         nonlocal pos
         is_l1 = bool(data & 0x80000000)
         ln = data & 0x7FFFFFFF
-        if is_l1:
-            s = buf[pos : pos + ln].decode("latin-1")
-            pos += ln + ((-ln) & 7)
-            return s
-        blen = ln * 2
-        s = buf[pos : pos + blen].decode("utf-16-le", "replace")
-        pos += blen + ((-blen) & 7)
-        return s
+        blen = ln if is_l1 else ln * 2
+        padded = (blen + 7) & ~7
+        if pos + padded > n:
+            raise ValueError("Truncated SpiderMonkey string")
+        raw_s = buf[pos : pos + blen]
+        pos += padded
+        return raw_s.decode("latin-1") if is_l1 else raw_s.decode("utf-16-le", errors="surrogatepass")
 
     def _dec() -> Any:
         nonlocal pos
         if pos + 8 > n:
-            return None
+            raise ValueError("Unexpected EOF in SpiderMonkey StructuredClone")
         raw8 = buf[pos : pos + 8]
-        data, tag = struct.unpack("<II", raw8)
+        data, tag = struct.unpack_from("<II", raw8, 0)
         if tag <= SCTAG_FLOAT_MAX:
             pos += 8
             val_f = struct.unpack("<d", raw8)[0]
-            import math
-            return None if (math.isnan(val_f) or math.isinf(val_f)) else val_f
+            if not math.isfinite(val_f):
+                return None
+            if val_f.is_integer() and -9007199254740991 <= val_f <= 9007199254740991:
+                return int(val_f)
+            return val_f
         pos += 8
-        if tag in (0xFFFF0000, 0xFFFF0001, SCTAG_NULL):
+        if tag in (SCTAG_NULL, SCTAG_UNDEFINED):
             return None
-        if tag in (SCTAG_BOOLEAN, 0xFFFF0002, 0xFFFF0011):
+        if tag == SCTAG_BOOLEAN:
             return bool(data)
-        if tag in (SCTAG_INT32, 0xFFFF0003):
+        if tag == SCTAG_INT32:
             return struct.unpack("<i", struct.pack("<I", data))[0]
-        if tag in (SCTAG_STRING, 0xFFFF0004):
+        if tag == SCTAG_STRING:
             return _read_str(data)
-        if tag in (0xFFFF0005, 0xFFFF0012):  # DATE_OBJECT / NUMBER_OBJECT
+        if tag in (0xFFFF0005, 0xFFFF000C):  # SCTAG_DATE_OBJECT / SCTAG_NUMBER_OBJECT
             if pos + 8 > n:
-                return 0
+                raise ValueError("Truncated SpiderMonkey Date/Number object")
             d_val = struct.unpack_from("<d", buf, pos)[0]
             pos += 8
-            return d_val
-        if tag == 0xFFFF0006:  # REGEXP_OBJECT
-            _, d_s = _read_pair()
-            return _read_str(d_s)
-        if tag == 0xFFFF0013:  # STRING_OBJECT
-            _, d_s = _read_pair()
-            return _read_str(d_s)
-        if tag in (SCTAG_ARRAY_OBJECT, 0xFFFF0007):
+            out_num: Any = None if not math.isfinite(d_val) else (int(d_val) if (tag == 0xFFFF0005 and d_val.is_integer() and -9007199254740991 <= d_val <= 9007199254740991) else d_val)
+            refs.append(out_num)
+            return out_num
+        if tag == 0xFFFF0006:  # SCTAG_REGEXP_OBJECT
+            r_slot = len(refs)
+            refs.append("")
+            st_tag, d_s = _read_pair()
+            if st_tag != SCTAG_STRING:
+                raise ValueError("Invalid SpiderMonkey RegExp source tag")
+            rx_s = _read_str(d_s)
+            refs[r_slot] = rx_s
+            return rx_s
+        if tag == SCTAG_ARRAY_OBJECT:
             arr: List[Any] = []
             refs.append(arr)
-            while pos + 8 <= n:
+            while True:
                 kt, kd = _read_pair()
                 if kt == SCTAG_END_OF_KEYS:
                     break
-                item_val = _dec()
-                if kt in (SCTAG_INT32, 0xFFFF0003):
+                if kt == SCTAG_STRING:
+                    _ = _read_str(kd)
+                    _ = _dec()
+                elif kt == SCTAG_INT32:
                     idx_i = struct.unpack("<i", struct.pack("<I", kd))[0]
+                    item_val = _dec()
                     if 0 <= idx_i < 1_000_000:
                         while len(arr) < idx_i:
                             arr.append(None)
@@ -10862,31 +10965,57 @@ def decode_spidermonkey_structured_clone(buf: bytes) -> Any:
                             arr.append(item_val)
                         else:
                             arr[idx_i] = item_val
-                elif kt in (SCTAG_STRING, 0xFFFF0004):
-                    _ = _read_str(kd)
+                else:
+                    _ = _dec()
             return arr
-        if tag in (SCTAG_OBJECT_OBJECT, 0xFFFF0008):
+        if tag == SCTAG_OBJECT_OBJECT:
             obj: Dict[str, Any] = {}
             refs.append(obj)
-            while pos + 8 <= n:
+            while True:
                 kt, kd = _read_pair()
                 if kt == SCTAG_END_OF_KEYS:
                     break
-                if kt in (SCTAG_STRING, 0xFFFF0004):
+                if kt == SCTAG_STRING:
                     k_str = _read_str(kd)
-                elif kt in (SCTAG_INT32, 0xFFFF0003):
+                elif kt == SCTAG_INT32:
                     k_str = str(struct.unpack("<i", struct.pack("<I", kd))[0])
                 else:
                     k_str = str(kd)
                 obj[k_str] = _dec()
             return obj
-        if tag == 0xFFFF0009:  # BACK_REFERENCE_OBJECT
-            return refs[data] if 0 <= data < len(refs) else None
-        if tag == 0xFFFF0015:  # MAP_OBJECT
+        if tag == 0xFFFF0009:  # SCTAG_ARRAY_BUFFER_OBJECT_V4
+            blen = data & 0x7FFFFFFF
+            padded = (blen + 7) & ~7
+            if pos + padded > n:
+                raise ValueError("Truncated SpiderMonkey ArrayBuffer v4")
+            b64_v = base64.b64encode(buf[pos : pos + blen]).decode("ascii")
+            pos += padded
+            refs.append(b64_v)
+            return b64_v
+        if tag == 0xFFFF000A:  # SCTAG_BOOLEAN_OBJECT
+            bv = bool(data)
+            refs.append(bv)
+            return bv
+        if tag == 0xFFFF000B:  # SCTAG_STRING_OBJECT
+            s_slot = len(refs)
+            refs.append("")
+            st_tag, d_s = _read_pair()
+            if st_tag != SCTAG_STRING:
+                raise ValueError("Invalid SpiderMonkey StringObject payload tag")
+            sv = _read_str(d_s)
+            refs[s_slot] = sv
+            return sv
+        if tag == 0xFFFF000D:  # SCTAG_BACK_REFERENCE_OBJECT
+            if 0 <= data < len(refs):
+                return refs[data]
+            raise ValueError(f"Invalid SpiderMonkey backreference index {data}")
+        if tag == 0xFFFF0011:  # SCTAG_MAP_OBJECT
             mp: Dict[str, Any] = {}
             refs.append(mp)
-            while pos + 8 <= n:
-                pk_d, pk_t = struct.unpack_from("<II", buf, pos)
+            while True:
+                if pos + 8 > n:
+                    raise ValueError("Truncated SpiderMonkey Map")
+                _, pk_t = struct.unpack_from("<II", buf, pos)
                 if pk_t == SCTAG_END_OF_KEYS:
                     pos += 8
                     break
@@ -10894,30 +11023,42 @@ def decode_spidermonkey_structured_clone(buf: bytes) -> Any:
                 mv = _dec()
                 mp[str(mk)] = mv
             return mp
-        if tag == 0xFFFF0016:  # SET_OBJECT
+        if tag == 0xFFFF0012:  # SCTAG_SET_OBJECT
             st_list: List[Any] = []
             refs.append(st_list)
-            while pos + 8 <= n:
-                pk_d, pk_t = struct.unpack_from("<II", buf, pos)
+            while True:
+                if pos + 8 > n:
+                    raise ValueError("Truncated SpiderMonkey Set")
+                _, pk_t = struct.unpack_from("<II", buf, pos)
                 if pk_t == SCTAG_END_OF_KEYS:
                     pos += 8
                     break
                 st_list.append(_dec())
             return st_list
-        if tag in (0xFFFF000A, 0xFFFF0014):  # ARRAY_BUFFER_OBJECT
-            blen = data & 0x7FFFFFFF
-            raw_ab = buf[pos : pos + blen]
-            pos += blen + ((-blen) & 7)
-            return base64.b64encode(raw_ab).decode("ascii")
-        if tag == 0xFFFF0017:  # BIGINT
+        if tag == 0xFFFF001D:  # SCTAG_BIGINT
+            neg = bool(data & 0x80000000)
             length_u32 = data & 0x7FFFFFFF
             blen = length_u32 * 8
+            if pos + blen > n:
+                raise ValueError("Truncated SpiderMonkey BigInt")
+            mag = int.from_bytes(buf[pos : pos + blen], "little") if blen > 0 else 0
             pos += blen
-            return 0
+            return -mag if neg else mag
+        if tag == 0xFFFF001E:  # SCTAG_ARRAY_BUFFER_OBJECT (v9+)
+            if pos + 8 > n:
+                raise ValueError("Truncated SpiderMonkey ArrayBuffer length")
+            blen = struct.unpack_from("<Q", buf, pos)[0]
+            pos += 8
+            padded = (blen + 7) & ~7
+            if pos + padded > n:
+                raise ValueError("Truncated SpiderMonkey ArrayBuffer payload")
+            b64_v = base64.b64encode(buf[pos : pos + blen]).decode("ascii")
+            pos += padded
+            refs.append(b64_v)
+            return b64_v
         raise ValueError(f"Unsupported SpiderMonkey structured clone tag {tag:#x}")
 
     return _dec()
-
 
 def _resolve_chromium_i18n_string(ext_ver_dir: Path, manifest: Dict[str, Any], raw_val: Any) -> str:
     s = str(raw_val or "").strip()
@@ -11931,6 +12072,22 @@ def _get_chromium_profile_ext_dom_storage(profile_dir: Path) -> Dict[str, Dict[s
     return by_ext
 
 
+def _path_tree_max_mtime_us(*paths: Path) -> int:
+    best = 0
+    for pt in paths:
+        try:
+            if pt.is_file():
+                best = max(best, int(pt.stat().st_mtime * 1_000_000))
+            elif pt.is_dir():
+                best = max(best, int(pt.stat().st_mtime * 1_000_000))
+                for ch in pt.iterdir():
+                    if ch.is_file() and ch.name != "LOCK":
+                        best = max(best, int(ch.stat().st_mtime * 1_000_000))
+        except OSError:
+            continue
+    return best
+
+
 def read_chromium_extension_config(
     profile_dir: Path,
     crx_id: str,
@@ -11995,6 +12152,7 @@ def read_chromium_extension_config(
         "storage_sync": storage_sync,
         "ext_local_storage": ext_ls,
         "stylus_styles": stylus_styles,
+        "config_mtime_us": _path_tree_max_mtime_us(les_dir, ses_dir, idb_ldb),
     }
 
 
@@ -12022,20 +12180,26 @@ def read_gecko_extension_config(
                     finally:
                         conn.close()
                 for k_b, fids, d_b in rows:
-                    ks = str(decode_gecko_idb_key(bytes(k_b)))
-                    if fids:
-                        fid = str(fids).lstrip(".").split(",")[0].strip()
-                        fp = fdir / fid
-                        if not fp.is_file():
-                            continue
-                        if strip_rebuildable_caches and _is_rebuildable_ext_cache_key(addon_id, ks, fp.stat().st_size):
-                            continue
-                        raw_sc = decompress_snappy_framed(fp.read_bytes())
-                    else:
-                        if strip_rebuildable_caches and _is_rebuildable_ext_cache_key(addon_id, ks, len(d_b)):
-                            continue
-                        raw_sc = snappy_decompress(bytes(d_b))
-                    storage_local[ks] = decode_spidermonkey_structured_clone(raw_sc)
+                    try:
+                        ks = str(decode_gecko_idb_key(bytes(k_b)))
+                        if fids:
+                            fid = str(fids).lstrip(".").split(",")[0].strip()
+                            fp = fdir / fid
+                            if not fp.is_file() or fp.is_symlink():
+                                continue
+                            if strip_rebuildable_caches and _is_rebuildable_ext_cache_key(addon_id, ks, fp.stat().st_size):
+                                continue
+                            raw_sc = decompress_snappy_framed(fp.read_bytes())
+                        else:
+                            raw_db = bytes(d_b) if d_b is not None else b""
+                            if not raw_db:
+                                continue
+                            if strip_rebuildable_caches and _is_rebuildable_ext_cache_key(addon_id, ks, len(raw_db)):
+                                continue
+                            raw_sc = raw_db if (len(raw_db) >= 8 and struct.unpack_from("<II", raw_db, 0)[1] == SCTAG_HEADER) else snappy_decompress(raw_db)
+                        storage_local[ks] = decode_spidermonkey_structured_clone(raw_sc)
+                    except Exception:
+                        continue
             except Exception:
                 pass
 
@@ -12077,11 +12241,13 @@ def read_gecko_extension_config(
             except Exception:
                 pass
 
+    sl_cand = (profile_dir / "storage" / "default" / f"moz-extension+++{uid}^userContextId=4294967295" / "idb" / "3647222921wleabcEoxlt-eengsairo.sqlite") if uid else (profile_dir / "__nonexistent__")
     return {
         "storage_local": storage_local,
         "storage_sync": storage_sync,
         "ext_local_storage": {},
         "stylus_styles": stylus_styles,
+        "config_mtime_us": _path_tree_max_mtime_us(sl_cand, Path(str(sl_cand) + "-wal"), profile_dir / "browser-extension-data" / addon_id / "storage.js"),
     }
 
 
@@ -12397,10 +12563,10 @@ def _norm_zip_rel_path(val: Any) -> Any:
     s = val.strip()
     if s.startswith(("http://", "https://", "data:", "moz-extension://", "chrome-extension://")):
         return s
-    while s.startswith("./"):
-        s = s[2:]
-    s = s.lstrip("/")
-    return s or val
+    parts = [seg for seg in s.replace("\\", "/").split("/") if seg and seg != "."]
+    if not parts or any(seg == ".." for seg in parts):
+        return ""
+    return "/".join(parts)
 
 
 def _can_repack_chromium_ext_for_gecko(src_dir: Any, *, is_unpacked: bool = False) -> bool:
@@ -12475,11 +12641,18 @@ def _transcode_chromium_manifest_for_gecko(
         sw = bg.pop("service_worker", None)
         if isinstance(sw, str) and sw.strip():
             sw_rel = _norm_zip_rel_path(sw)
-            if not bg.get("scripts"):
+            if sw_rel and not bg.get("scripts"):
                 bg["scripts"] = [sw_rel]
-            if "type" not in bg and src_dir is not None and (src_dir / sw_rel).is_file():
+            sw_fp = (src_dir / sw_rel) if (src_dir is not None and sw_rel) else None
+            if (
+                "type" not in bg
+                and sw_fp is not None
+                and not sw_fp.is_symlink()
+                and sw_fp.is_file()
+                and sw_fp.resolve().is_relative_to(src_dir.resolve())
+            ):
                 try:
-                    sw_head = (src_dir / sw_rel).read_text(encoding="utf-8", errors="ignore")[:16384]
+                    sw_head = sw_fp.read_text(encoding="utf-8", errors="ignore")[:16384]
                     if re.search(r"^\s*(?:import\s+(?:[\w*{]|['\"])|export\s+)", sw_head, re.MULTILINE):
                         bg["type"] = "module"
                 except Exception:
@@ -12637,6 +12810,13 @@ def _package_unpacked_dir_as_xpi(src_dir: Path, gecko_id: str, dest_xpi: Path) -
             ]
             for fn in sorted(fnames):
                 fp = Path(rp) / fn
+                if fp.is_symlink():
+                    continue
+                try:
+                    if not fp.resolve().is_relative_to(src_dir.resolve()):
+                        continue
+                except OSError:
+                    continue
                 rel = fp.relative_to(src_dir).as_posix()
                 if rel in ("manifest.json", "manifest.fingerprint") or fn.startswith("."):
                     continue
@@ -12724,6 +12904,8 @@ def plan_chromium_extension_backup_targets(
             desc_paths.append(target_root / "External Extensions" / f"{cid}.json")
         if item.get("is_unpacked"):
             desc_paths.append(ud / "Migrated Unpacked Extensions" / cid)
+    if ext_ids:
+        desc_paths.append(ud / "Migrated Extensions" / "install_pending_extensions.html")
     return idb_dirs, ext_ids, desc_paths
 
 
@@ -13451,6 +13633,11 @@ def apply_extensions_to_gecko(
                         shutil.rmtree(d_mdir)
                         did_touch_storage = True
                     continue
+                if conflict_policy == "newer" and d_mdir.is_dir():
+                    s_mt = _path_tree_max_mtime_us(s_mdir / "idb")
+                    d_mt = _path_tree_max_mtime_us(d_mdir / "idb")
+                    if d_mt > 0 and s_mt > 0 and s_mt < d_mt:
+                        continue
                 if dry_run:
                     keys_written_this += int(item.get("storage_local_count") or 0) if sfx else 0
                     idb_written_this += int(item.get("idb_item_count") or 0) if not sfx else 0
@@ -13492,10 +13679,17 @@ def apply_extensions_to_gecko(
         else:
             if "bundle_payload" in item:
                 bp = item["bundle_payload"]
+                b_exp_us = 0
+                if isinstance(bundle_data, dict) and bundle_data.get("exported_at"):
+                    try:
+                        b_exp_us = max(0, int(dt.datetime.fromisoformat(str(bundle_data["exported_at"]).replace("Z", "+00:00")).timestamp() * 1_000_000))
+                    except Exception:
+                        b_exp_us = 0
                 cfg = {
                     "storage_local": dict(bp.get("storage_local") or {}),
                     "storage_sync": dict(bp.get("storage_sync") or {}),
                     "stylus_styles": list(bp.get("stylus_styles") or []),
+                    "config_mtime_us": int(bp.get("config_mtime_us") or b_exp_us or 0),
                 }
                 src_origin_pfx = bp.get("origin_prefix")
             elif src_eng == "chromium" and item.get("profile_dir"):
@@ -13533,7 +13727,13 @@ def apply_extensions_to_gecko(
                     f"拓展「{item.get('name')}」包含 {non_stylus_idb_cnt} 项私有 IndexedDB 数据（已完整迁移 storage.local/sync，跨内核或便携包模式不重写未知私有 IDB 表结构）。"
                 )
 
-            if dry_run:
+            dst_sl_sq = zen_prof.path / "storage" / "default" / f"moz-extension+++{uid}^userContextId=4294967295" / "idb" / "3647222921wleabcEoxlt-eengsairo.sqlite"
+            dst_ext_mt = _path_tree_max_mtime_us(dst_sl_sq, Path(str(dst_sl_sq) + "-wal"))
+            src_ext_mt = int(cfg.get("config_mtime_us") or 0)
+            skip_newer_g = bool(conflict_policy == "newer" and dst_ext_mt > 0 and src_ext_mt > 0 and src_ext_mt < dst_ext_mt)
+            if skip_newer_g:
+                pass
+            elif dry_run:
                 keys_written_this += len(s_loc) + len(s_syn)
                 idb_written_this += bridged_sty
             else:
@@ -13622,9 +13822,10 @@ def apply_extensions_to_gecko(
             tmp_ep.write_text(json.dumps(ext_prefs_obj, ensure_ascii=False, indent=2), encoding="utf-8")
             if os.name != "nt":
                 tmp_ep.chmod(0o600)
-            os.replace(tmp_ep, ext_prefs_p)
             if not ext_prefs_existed:
                 dyn_created_files.append("extension-preferences.json")
+                _record_dynamic_gecko_backup_creations(backup_dir, ["extension-preferences.json"], ())
+            os.replace(tmp_ep, ext_prefs_p)
 
         # Update prefs.js atomically
         existing_lines = _update_gecko_ui_customization_prefs_lines(
@@ -13882,14 +14083,18 @@ def apply_extensions_to_chromium(
             else:
                 s_les = src_pdir / "Local Extension Settings" / cid
                 d_les = target_profile.profile_dir / "Local Extension Settings" / cid
-                if s_les.is_dir():
+                s_ses = src_pdir / "Sync Extension Settings" / cid
+                d_ses = target_profile.profile_dir / "Sync Extension Settings" / cid
+                s_mt_c = _path_tree_max_mtime_us(s_les, s_ses)
+                d_mt_c = _path_tree_max_mtime_us(d_les, d_ses)
+                if conflict_policy == "newer" and d_mt_c > 0 and s_mt_c > 0 and s_mt_c < d_mt_c:
+                    pass
+                elif s_les.is_dir():
                     _copy_leveldb_or_blob_tree_without_lock(s_les, d_les)
                     keys_w += int(item.get("storage_local_count") or 0)
                 elif conflict_policy == "overwrite" and d_les.is_dir():
                     shutil.rmtree(d_les)
-                s_ses = src_pdir / "Sync Extension Settings" / cid
-                d_ses = target_profile.profile_dir / "Sync Extension Settings" / cid
-                if s_ses.is_dir():
+                if not (conflict_policy == "newer" and d_mt_c > 0 and s_mt_c > 0 and s_mt_c < d_mt_c) and s_ses.is_dir():
                     _copy_leveldb_or_blob_tree_without_lock(s_ses, d_ses)
                     keys_w += int(item.get("storage_sync_count") or 0)
                 elif conflict_policy == "overwrite" and d_ses.is_dir():
@@ -13905,11 +14110,18 @@ def apply_extensions_to_chromium(
         else:
             if "bundle_payload" in item:
                 bp = item["bundle_payload"]
+                b_exp_c_us = 0
+                if isinstance(bundle_data, dict) and bundle_data.get("exported_at"):
+                    try:
+                        b_exp_c_us = max(0, int(dt.datetime.fromisoformat(str(bundle_data["exported_at"]).replace("Z", "+00:00")).timestamp() * 1_000_000))
+                    except Exception:
+                        b_exp_c_us = 0
                 cfg = {
                     "storage_local": dict(bp.get("storage_local") or {}),
                     "storage_sync": dict(bp.get("storage_sync") or {}),
                     "ext_local_storage": dict(bp.get("ext_local_storage") or {}),
                     "stylus_styles": list(bp.get("stylus_styles") or []),
+                    "config_mtime_us": int(bp.get("config_mtime_us") or b_exp_c_us or 0),
                 }
                 src_pfx = bp.get("origin_prefix")
             elif src_eng == "gecko" and item.get("profile_dir"):
@@ -13947,7 +14159,15 @@ def apply_extensions_to_chromium(
                     f"拓展「{item.get('name')}」包含 {non_stylus_idb_c} 项私有 IndexedDB 数据（已完整迁移 storage.local/sync，跨内核或便携包模式不重写未知私有 IDB 表结构）。"
                 )
 
-            if dry_run:
+            dst_chr_mt = _path_tree_max_mtime_us(
+                target_profile.profile_dir / "Local Extension Settings" / cid,
+                target_profile.profile_dir / "Sync Extension Settings" / cid,
+            )
+            src_chr_mt = int(cfg.get("config_mtime_us") or 0)
+            skip_newer_c = bool(conflict_policy == "newer" and dst_chr_mt > 0 and src_chr_mt > 0 and src_chr_mt < dst_chr_mt)
+            if skip_newer_c:
+                pass
+            elif dry_run:
                 keys_w += len(s_loc) + len(s_syn)
                 idb_w += bridged
             else:
@@ -13977,7 +14197,12 @@ def apply_extensions_to_chromium(
                     if up_dst.exists():
                         shutil.rmtree(up_dst)
                     up_dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(Path(item["ext_dir"]), up_dst)
+                    shutil.copytree(
+                        Path(item["ext_dir"]),
+                        up_dst,
+                        symlinks=False,
+                        ignore=lambda d_p, ns: [n_i for n_i in ns if (Path(d_p) / n_i).is_symlink()],
+                    )
                 else:
                     if src_enabled:
                         desc_json = json.dumps({"external_update_url": update_url}, indent=2)
@@ -14157,6 +14382,7 @@ def export_extensions_for_bundle(
             "storage_sync": cfg["storage_sync"],
             "ext_local_storage": cfg["ext_local_storage"],
             "stylus_styles": cfg["stylus_styles"],
+            "config_mtime_us": int(cfg.get("config_mtime_us") or 0),
         })
     return exported
 
@@ -14413,6 +14639,7 @@ def filter_bundle_dict_for_export(
     *,
     source_profile_filters: Sequence[str] = (),
     selected_base_domains: Optional[Sequence[str]] = None,
+    include_cookies: bool = True,
     include_session: bool = True,
     include_local_storage: bool = True,
     include_extensions: bool = False,
@@ -14440,7 +14667,7 @@ def filter_bundle_dict_for_export(
         if low_pf and pid.lower() not in low_pf and plabel.lower() not in low_pf:
             continue
         out_cks: List[Dict[str, Any]] = []
-        if allowed_bds is None or len(allowed_bds) > 0:
+        if include_cookies and (allowed_bds is None or len(allowed_bds) > 0):
             for ck in (prof.get("cookies") or []):
                 if not isinstance(ck, dict):
                     continue
@@ -14467,6 +14694,8 @@ def filter_bundle_dict_for_export(
             for ou, payload in orig_map.items():
                 oh = (urllib.parse.urlsplit(str(ou)).hostname or "").lower()
                 bd = compute_base_domain(oh)
+                if not bd:
+                    continue
                 if allowed_bds is None or bd in allowed_bds:
                     kept[str(ou)] = payload
             return kept
@@ -14486,7 +14715,7 @@ def filter_bundle_dict_for_export(
                 km = _filter_origin_dict(cm)
                 if km:
                     out_ls_by_c[str(cid_k)] = km
-                    cts = raw_ct.get(str(cid_k)) or {}
+                    cts = raw_ct.get(cid_k) or raw_ct.get(str(cid_k)) or {}
                     out_ls_ts_by_c[str(cid_k)] = {k: int(cts[k]) for k in km if k in cts}
 
         out_fb_by_c: Dict[str, Any] = {}
@@ -14497,7 +14726,7 @@ def filter_bundle_dict_for_export(
                 km = _filter_origin_dict(cm)
                 if km:
                     out_fb_by_c[str(cid_k)] = km
-                    fcts = raw_fct.get(str(cid_k)) or {}
+                    fcts = raw_fct.get(cid_k) or raw_fct.get(str(cid_k)) or {}
                     out_fb_ts_by_c[str(cid_k)] = {k: int(fcts[k]) for k in km if k in fcts}
 
         if out_cks or out_ls or out_fb or out_ls_by_c or out_fb_by_c:
@@ -15204,6 +15433,19 @@ def run_universal_session_migration(
                     dry_run=dry_run,
                 )
             write_ok = not dry_run
+        except Exception:
+            if not dry_run and bk_dir is not None and not write_ok:
+                try:
+                    rollback_chromium_backup(
+                        tgt_cp.profile_dir,
+                        spec=tgt_spec,
+                        backup_dir=bk_dir,
+                        quit_target=False,
+                        relaunch_target=False,
+                    )
+                except Exception:
+                    pass
+            raise
         finally:
             if not dry_run:
                 clear_runtime_caches()
@@ -15449,6 +15691,18 @@ def run_universal_session_migration(
                 backup_dir=bk_dir,
             )
         write_ok = not dry_run
+    except Exception:
+        if not dry_run and bk_dir is not None and not write_ok:
+            try:
+                rollback_zen_backup(
+                    tgt_zp,
+                    backup_dir=bk_dir,
+                    quit_zen=False,
+                    relaunch_zen=False,
+                )
+            except Exception:
+                pass
+        raise
     finally:
         if not dry_run:
             clear_runtime_caches()
@@ -17585,10 +17839,16 @@ function renderSitesTable() {
 function toggleDomainWithSso(bd, nextChecked) {
   if (nextChecked) selectedDomains.add(bd); else selectedDomains.delete(bd);
   if (document.getElementById("autoLinkSso").checked) {
+    const hideTrk = document.getElementById("hideTrackers").checked;
     const entry = allSites.find(function(x) { return x.base_domain === bd; });
     if (entry && (entry.sso_linked_domains || []).length) {
       entry.sso_linked_domains.forEach(function(peer) {
-        if (nextChecked) selectedDomains.add(peer); else selectedDomains.delete(peer);
+        if (nextChecked) {
+          const pe = allSites.find(function(x) { return x.base_domain === peer; });
+          if (pe && !(hideTrk && pe.is_tracker_domain)) selectedDomains.add(peer);
+        } else {
+          selectedDomains.delete(peer);
+        }
       });
     }
   }
@@ -17876,7 +18136,9 @@ function updateSummaryBar() {
   let siteCnt = 0, ckTotal = 0, lsTotal = 0;
   const usableByDomain = Object.create(null);
   let usablePoolCount = 0;
+  const hideTrk = document.getElementById("hideTrackers").checked;
   allSites.forEach(function(s) {
+    if (hideTrk && s.is_tracker_domain) return;
     const u = usableCountsForSite(s);
     if (u.total <= 0) return;
     usablePoolCount++;
@@ -18106,7 +18368,9 @@ async function executeMigration(dryRun) {
   if (busy || catalogLoading) return;
   const profs = getCheckedProfiles();
   if (!profs.length) { showNotice("warn", "请至少勾选一个来源配置。"); return; }
+  const hideTrkMig = document.getElementById("hideTrackers").checked;
   const chosen = allSites.filter(function(s) {
+    if (hideTrkMig && s.is_tracker_domain) return false;
     return selectedDomains.has(s.base_domain) && usableCountsForSite(s).total > 0;
   }).map(function(s) { return s.base_domain; });
   const incExtFlag = document.getElementById("includeExtensions").checked;
@@ -18839,6 +19103,11 @@ document.getElementById("bundleFileInput").addEventListener("change", function(e
       if (!parsed || parsed.format !== "browser-sessions-bundle") {
         throw new Error("不是有效的 browser-sessions 会话包 (.json / .psb)");
       }
+      const prevBundleData = loadedBundleData;
+      const prevBundleName = loadedBundleName;
+      const prevDesiredSrc = desiredSourceId;
+      const prevInitSel = initializedSelection;
+      const prevInitExt = initializedExtSelection;
       loadedBundleData = parsed;
       loadedBundleName = f.name;
       desiredSourceId = "__bundle__";
@@ -18855,7 +19124,15 @@ document.getElementById("bundleFileInput").addEventListener("change", function(e
         profilesPlaceholder: "正在解析会话包配置…",
         clearOnFailure: true
       });
-      if (ok) showNotice("ok", "已加载会话文件: " + f.name);
+      if (ok) {
+        showNotice("ok", "已加载会话文件: " + f.name);
+      } else {
+        loadedBundleData = prevBundleData;
+        loadedBundleName = prevBundleName;
+        desiredSourceId = prevDesiredSrc;
+        initializedSelection = prevInitSel;
+        initializedExtSelection = prevInitExt;
+      }
     } catch (err) {
       showNotice("error", "读取会话文件失败: " + err.message);
     } finally {
@@ -18896,7 +19173,9 @@ function base64ToUint8Array(b64) {
 document.getElementById("btnExport").addEventListener("click", async function(e) {
   if (busy || catalogLoading) return;
   const profs = getCheckedProfiles();
+  const hideTrkExp = document.getElementById("hideTrackers").checked;
   const chosen = allSites.filter(function(s) {
+    if (hideTrkExp && s.is_tracker_domain) return false;
     return selectedDomains.has(s.base_domain) && usableCountsForSite(s).total > 0;
   }).map(function(s) { return s.base_domain; });
   const incExtFlag = document.getElementById("includeExtensions").checked;
@@ -18923,6 +19202,7 @@ document.getElementById("btnExport").addEventListener("click", async function(e)
       bundle_data: loadedBundleData,
       arc_profiles: profs,
       selected_base_domains: chosen,
+      include_cookies: chosen.length > 0,
       include_session: document.getElementById("includeSession").checked,
       include_local_storage: chosen.length > 0 && document.getElementById("includeLocalStorage").checked,
       include_extensions: chosenExts.length > 0,
@@ -19127,7 +19407,39 @@ def create_gui_http_server(
                     pass
             return det
 
+        def _check_loopback_security(self, *, is_post: bool) -> bool:
+            srv_p = int(self.server.server_address[1])
+            allowed_hosts = {
+                f"127.0.0.1:{srv_p}",
+                f"localhost:{srv_p}",
+                f"[::1]:{srv_p}",
+                "127.0.0.1",
+                "localhost",
+                "[::1]",
+            }
+            raw_host = (self.headers.get("Host") or "").strip().lower()
+            if raw_host and raw_host not in allowed_hosts:
+                self._send_json(403, {"error": "拒绝非本地回环 Host 请求 (DNS Rebinding 防护)。", "code": "dns_rebinding_blocked"})
+                return False
+            if is_post:
+                raw_origin = (self.headers.get("Origin") or "").strip().lower()
+                allowed_origins = {
+                    f"http://127.0.0.1:{srv_p}",
+                    f"http://localhost:{srv_p}",
+                    f"http://[::1]:{srv_p}",
+                }
+                if raw_origin and raw_origin not in allowed_origins:
+                    self._send_json(403, {"error": "拒绝跨源 Origin 请求。", "code": "cross_origin_blocked"})
+                    return False
+                sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if sfs and sfs not in ("same-origin", "none"):
+                    self._send_json(403, {"error": "拒绝跨站 Sec-Fetch-Site 请求。", "code": "cross_site_blocked"})
+                    return False
+            return True
+
         def do_GET(self) -> None:
+            if not self._check_loopback_security(is_post=False):
+                return
             req_path = urllib.parse.urlsplit(self.path).path
             if req_path == "/api/health":
                 self._send_json(200, {"ok": True, "app": "browser-sessions", "version": TOOL_VERSION, "pid": os.getpid()})
@@ -19181,8 +19493,10 @@ def create_gui_http_server(
                 return
 
         def do_POST(self) -> None:
-            tok_hdr = self.headers.get("X-C2F-Token") or self.headers.get("X-Arc2Zen-Token")
-            if tok_hdr != csrf_token:
+            if not self._check_loopback_security(is_post=True):
+                return
+            tok_hdr = str(self.headers.get("X-C2F-Token") or self.headers.get("X-Arc2Zen-Token") or "")
+            if not hmac.compare_digest(tok_hdr, csrf_token):
                 self._send_json(403, {"error": "Invalid CSRF token", "code": "csrf_expired"})
                 return
             try:
@@ -19448,11 +19762,13 @@ def create_gui_http_server(
                     )
                     self._send_json(200, {"extensions": [dataclasses.asdict(e) for e in ext_cat]})
                 elif req_path == "/api/export":
+                    exp_inc_ck = True if req.get("include_cookies") is None else bool(req.get("include_cookies"))
                     if bundle_in:
                         b_dict = filter_bundle_dict_for_export(
                             bundle_in,
                             source_profile_filters=req.get("arc_profiles") or (),
                             selected_base_domains=req.get("selected_base_domains"),
+                            include_cookies=exp_inc_ck,
                             include_session=bool(req.get("include_session", True)),
                             include_local_storage=bool(req.get("include_local_storage", True)),
                             include_extensions=bool(req.get("include_extensions", False)),
@@ -19467,6 +19783,7 @@ def create_gui_http_server(
                             source_selector=exp_src_sel,
                             source_profile_filters=req.get("arc_profiles") or (),
                             selected_base_domains=req.get("selected_base_domains"),
+                            include_cookies=exp_inc_ck,
                             include_session=bool(req.get("include_session", True)),
                             include_local_storage=bool(req.get("include_local_storage", True)),
                             include_extensions=bool(req.get("include_extensions", False)),
@@ -19491,10 +19808,13 @@ def create_gui_http_server(
                         safe_b = _encode_bundle_obj(b_dict)
                         self._send_json(200, {"bundle": safe_b, "filename": f"sessions-{bname}-{stamp}.json"})
                 elif req_path == "/api/decode_bundle":
-                    raw_b64 = str(req.get("raw_b64") or "")
+                    raw_b64 = re.sub(r"\s+", "", str(req.get("raw_b64") or ""))
                     if not raw_b64:
                         raise MigrationError("缺少会话包文件数据。", "bundle_invalid")
-                    raw_bytes = base64.b64decode(raw_b64)
+                    try:
+                        raw_bytes = base64.b64decode(raw_b64, validate=True)
+                    except Exception:
+                        raise MigrationError("会话包 Base64 数据格式无效或已损坏。", "bundle_invalid")
                     pw_arg = req.get("passphrase")
                     decoded_b = deserialize_session_bundle_bytes(
                         raw_bytes,
@@ -19565,6 +19885,7 @@ def create_gui_http_server(
                                     open_target_after=bool(req.get("open_target_after")),
                                     target_reopen_url=reopen_url,
                                 )
+                                clear_runtime_caches()
                                 latest_ext_guide_path[0] = r_bg.pending_extension_guide or None
                                 rep_dict = {
                                     "dry_run": r_bg.dry_run,
@@ -19679,6 +20000,7 @@ def create_gui_http_server(
                                     relaunch_target=True,
                                     target_reopen_url=reopen_url,
                                 )
+                                clear_runtime_caches()
                                 with jobs_lock:
                                     completed_jobs[job_id] = {
                                         "status": "done",
@@ -19747,6 +20069,7 @@ def launch_local_gui(
             existing_url = f"http://127.0.0.1:{port}/"
             html_probe = ""
             probe_ver = ""
+            health_pid: Optional[int] = None
             try:
                 import urllib.request
                 with urllib.request.urlopen(existing_url + "api/health", timeout=1.5) as h_resp:
@@ -19754,13 +20077,18 @@ def launch_local_gui(
                     if isinstance(h_obj, dict) and h_obj.get("app") == "browser-sessions":
                         html_probe = "browser-sessions"
                         probe_ver = str(h_obj.get("version") or "")
+                        raw_hpid = h_obj.get("pid")
+                        if isinstance(raw_hpid, int) and raw_hpid > 0:
+                            health_pid = raw_hpid
             except Exception:
                 pass
             if not html_probe:
                 try:
                     import urllib.request
                     with urllib.request.urlopen(existing_url, timeout=2) as resp:
-                        html_probe = resp.read(8192).decode("utf-8", errors="ignore")
+                        cand_html = resp.read(8192).decode("utf-8", errors="ignore")
+                        if "let TOKEN =" in cand_html and "browser-sessions" in cand_html:
+                            html_probe = cand_html
                 except Exception:
                     html_probe = ""
             if "browser-sessions" in html_probe:
@@ -19770,17 +20098,12 @@ def launch_local_gui(
                         webbrowser.open(existing_url)
                     return 0
                 rebound = False
-                if os.name != "nt":
-                    lsof_bin = "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else (shutil.which("lsof") or "")
-                    if lsof_bin:
-                        try:
-                            lr = subprocess.run([lsof_bin, f"-tiTCP:{port}", "-sTCP:LISTEN"], capture_output=True, text=True, timeout=2.0)
-                            for pid_tok in (lr.stdout or "").split():
-                                if pid_tok.isdigit() and int(pid_tok) != os.getpid():
-                                    try:
-                                        os.kill(int(pid_tok), signal.SIGTERM)
-                                    except OSError:
-                                        pass
+                if os.name != "nt" and health_pid is not None and health_pid != os.getpid():
+                    try:
+                        ps_r = subprocess.run(["/bin/ps", "-p", str(health_pid), "-o", "command="], capture_output=True, text=True, timeout=1.5)
+                        cmd_line = (ps_r.stdout or "").lower()
+                        if any(tok in cmd_line for tok in ("browser_sessions", "arc2zen_cookies", "chromium2firefox_sessions", "python")):
+                            os.kill(health_pid, signal.SIGTERM)
                             for _ in range(15):
                                 time.sleep(0.1)
                                 try:
@@ -19789,8 +20112,8 @@ def launch_local_gui(
                                     break
                                 except OSError:
                                     continue
-                        except Exception:
-                            rebound = False
+                    except Exception:
+                        rebound = False
                 if not rebound:
                     server, _ = create_gui_http_server(arc_path=arc_path, zen_path=zen_path, port=0)
             else:
@@ -19945,6 +20268,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return s, t
 
     try:
+        if args.from_bundle and args.command in (None, "scan", "rollback"):
+            raise MigrationError("`--from-bundle` 仅支持搭配 `sites`、`extensions`、`import` 或 `export` 子命令使用。", "invalid_args")
+
         if args.command is None:
             s_ep, t_ep = _resolve_cli_pair(args.arc, args.zen)
             if s_ep.engine == "chromium" and t_ep.engine == "gecko":
@@ -20242,21 +20568,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             excl_e = [x.strip() for item in args.exclude_domain for x in item.split(",") if x.strip()]
             ext_e = [x.strip() for item in args.extension for x in item.split(",") if x.strip()]
             inc_ext_e = bool(args.include_extensions or args.only_extensions or ext_e)
-            b_dict = export_sessions_to_bundle_dict(
-                source_selector=args.arc,
-                source_profile_filters=args.arc_profile,
-                domain_filters=domains_e,
-                exclude_domain_filters=excl_e,
-                only_auth_sites=args.only_auth_sites,
-                skip_tracker_domains=args.skip_trackers,
-                include_cookies=False if args.only_extensions else (not args.no_cookies),
-                include_session=not args.no_session,
-                include_local_storage=False if args.only_extensions else (not args.no_local_storage),
-                include_extensions=inc_ext_e,
-                selected_extension_ids=(ext_e if ext_e else None),
-                strip_waf_cookies=not args.keep_waf_cookies,
-                auto_link_sso=not args.no_sso_link,
-            )
+            if args.from_bundle:
+                b_in_exp = deserialize_session_bundle_bytes(Path(args.from_bundle).expanduser().read_bytes(), passphrase=args.bundle_passphrase)
+                sel_bds_e: Optional[List[str]] = None
+                if domains_e or excl_e or args.only_auth_sites or args.skip_trackers:
+                    cat_e = scan_any_site_catalog(None, source_profile_filters=args.arc_profile, bundle_data=b_in_exp)
+                    sel_bds_e = [
+                        e.base_domain
+                        for e in cat_e
+                        if (not args.only_auth_sites or e.has_auth_signal)
+                        and (not args.skip_trackers or not e.is_tracker_domain)
+                        and domain_matches_filter(e.base_domain, domains_e, excl_e)
+                    ]
+                b_dict = filter_bundle_dict_for_export(
+                    b_in_exp,
+                    source_profile_filters=args.arc_profile,
+                    selected_base_domains=sel_bds_e,
+                    include_cookies=False if args.only_extensions else (not args.no_cookies),
+                    include_session=not args.no_session,
+                    include_local_storage=False if args.only_extensions else (not args.no_local_storage),
+                    include_extensions=inc_ext_e,
+                    selected_extension_ids=(ext_e if ext_e else None),
+                    strip_waf_cookies=not args.keep_waf_cookies,
+                    auto_link_sso=not args.no_sso_link,
+                )
+            else:
+                b_dict = export_sessions_to_bundle_dict(
+                    source_selector=args.arc,
+                    source_profile_filters=args.arc_profile,
+                    domain_filters=domains_e,
+                    exclude_domain_filters=excl_e,
+                    only_auth_sites=args.only_auth_sites,
+                    skip_tracker_domains=args.skip_trackers,
+                    include_cookies=False if args.only_extensions else (not args.no_cookies),
+                    include_session=not args.no_session,
+                    include_local_storage=False if args.only_extensions else (not args.no_local_storage),
+                    include_extensions=inc_ext_e,
+                    selected_extension_ids=(ext_e if ext_e else None),
+                    strip_waf_cookies=not args.keep_waf_cookies,
+                    auto_link_sso=not args.no_sso_link,
+                )
             saved_p = write_session_bundle_file(Path(args.output), b_dict, passphrase=args.bundle_passphrase)
             p_cnt = len(b_dict.get("profiles") or [])
             ck_cnt = sum(len(p.get("cookies") or []) for p in (b_dict.get("profiles") or []))

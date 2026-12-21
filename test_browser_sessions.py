@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.11")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.11")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.12")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.12")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.11", html)
+            self.assertIn("v0.2.12", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.11")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.11")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.12")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.12")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -5038,6 +5038,385 @@ const hooks = fn({{ innerWidth: 1440, innerHeight: 900, location: {{ search: "",
         jsc_res = subprocess.run([str(jsc_bin), "-e", harness_v0211], capture_output=True, text=True, timeout=15)
         self.assertEqual(jsc_res.returncode, 0, f"JSC v0.2.11 failed: {jsc_res.stdout}\\n{jsc_res.stderr}")
         self.assertIn("JSC_V0211_INVERT_SSO_OK", jsc_res.stdout)
+
+    def test_20_v0212_rebinding_psb_dos_spidermonkey_sc_atomic_rollback_tracker_leak_and_ext_newer(self) -> None:
+        import os
+        import re
+        import subprocess
+        import threading
+        import urllib.error
+        import urllib.request
+        import zipfile
+
+        # 1. PSB PBKDF2 upper-bound DoS guard
+        valid_psb = mod.serialize_session_bundle_bytes({"format": "browser-sessions-bundle", "version": 2, "profiles": []}, passphrase="secret")
+        malicious_psb = mod.PSB_MAGIC + struct.pack(">I", 0xFFFFFFFF) + valid_psb[10:]
+        t0 = time.monotonic()
+        with self.assertRaises(mod.MigrationError) as psb_ctx:
+            mod.deserialize_session_bundle_bytes(malicious_psb, passphrase="secret")
+        self.assertEqual(psb_ctx.exception.code, "bundle_corrupt")
+        self.assertLess(time.monotonic() - t0, 0.2)
+
+        # 2. SpiderMonkey Structured Clone v9: ARRAY_OBJECT string key, DATE/MAP/BACKREF & BIGINT
+        def _sm_str(s: str) -> bytes:
+            b = s.encode("latin-1")
+            return struct.pack("<II", 0x80000000 | len(b), mod.SCTAG_STRING) + b + (b"\x00" * ((-len(b)) & 7))
+
+        sc_buf = bytearray()
+        sc_buf += struct.pack("<II", (9 << 16) | 1, mod.SCTAG_HEADER)
+        sc_buf += struct.pack("<II", 0, mod.SCTAG_OBJECT_OBJECT)
+        sc_buf += _sm_str("d") + struct.pack("<II", 0, 0xFFFF0005) + struct.pack("<d", 1700000000000.0)
+        sc_buf += _sm_str("arr") + struct.pack("<II", 1, mod.SCTAG_ARRAY_OBJECT)
+        sc_buf += _sm_str("meta") + struct.pack("<II", 99, mod.SCTAG_INT32)
+        sc_buf += struct.pack("<II", 0, mod.SCTAG_INT32) + _sm_str("ok_elem")
+        sc_buf += struct.pack("<II", 0, mod.SCTAG_END_OF_KEYS)
+        sc_buf += _sm_str("arr_ref") + struct.pack("<II", 2, 0xFFFF000D)
+        sc_buf += _sm_str("big") + struct.pack("<II", 0x80000000 | 2, 0xFFFF001D) + struct.pack("<QQ", 5, 1)
+        sc_buf += _sm_str("mp") + struct.pack("<II", 0, 0xFFFF0011) + _sm_str("k") + struct.pack("<II", 7, mod.SCTAG_INT32) + struct.pack("<II", 0, mod.SCTAG_END_OF_KEYS)
+        sc_buf += struct.pack("<II", 0, mod.SCTAG_END_OF_KEYS)
+
+        dec_sc = mod.decode_spidermonkey_structured_clone(bytes(sc_buf))
+        self.assertEqual(dec_sc["d"], 1700000000000)
+        self.assertEqual(dec_sc["arr"], ["ok_elem"])
+        self.assertEqual(dec_sc["arr_ref"], ["ok_elem"])
+        self.assertEqual(dec_sc["big"], -((1 << 64) + 5))
+        self.assertEqual(dec_sc["mp"], {"k": 7})
+
+        # 3. Snappy framed CRC-32C / magic + Gecko IDB NaN key guard + V8 truncation ValueError
+        with self.assertRaises(ValueError):
+            mod.decompress_snappy_framed(b"\xff\x06\x00\x00BADMAG")
+        raw_payload = b"hello snappy framed"
+        good_crc = mod.leveldb_masked_crc32c(raw_payload)
+        good_frame = b"\xff\x06\x00\x00sNaPpY" + bytes([0x01, (len(raw_payload) + 4) & 0xFF, 0, 0]) + struct.pack("<I", good_crc) + raw_payload
+        self.assertEqual(mod.decompress_snappy_framed(good_frame), raw_payload)
+        with self.assertRaises(ValueError):
+            mod.decompress_snappy_framed(good_frame[:14] + struct.pack("<I", good_crc ^ 0x12345678) + raw_payload)
+        nan_bits = struct.unpack(">Q", struct.pack(">d", float("nan")))[0] ^ 0x8000000000000000
+        self.assertIsNone(mod.decode_gecko_idb_key(b"\x10" + struct.pack(">Q", nan_bits)))
+        with self.assertRaises(ValueError):
+            mod.decode_blink_v8_serialized_value(b"\xff\x0fo")
+        with self.assertRaises(ValueError):
+            mod.decode_blink_v8_serialized_value(b"\xff\x0f^\x05")
+
+        # 4. Path traversal & symlink guards + per-row Gecko ext config + LSNG unknown compression_type skip
+        self.assertEqual(mod._norm_zip_rel_path("../../etc/passwd"), "")
+        self.assertEqual(mod._norm_zip_rel_path("./bg/sw.js"), "bg/sw.js")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            outside_secret = td_p / "outside_secret.txt"
+            outside_secret.write_text("TOP_SECRET", encoding="utf-8")
+            ext_src = td_p / "unpacked_ext"
+            ext_src.mkdir()
+            (ext_src / "manifest.json").write_text(
+                json.dumps({"manifest_version": 3, "name": "SymExt", "version": "1.0.0", "background": {"service_worker": "../outside_secret.txt"}}),
+                encoding="utf-8",
+            )
+            (ext_src / "ok.js").write_text("console.log(1);", encoding="utf-8")
+            os.symlink(outside_secret, ext_src / "leak.js")
+            out_xpi = td_p / "out.xpi"
+            self.assertTrue(mod._package_unpacked_dir_as_xpi(ext_src, "symext@test", out_xpi))
+            with zipfile.ZipFile(out_xpi, "r") as zf:
+                self.assertIn("ok.js", zf.namelist())
+                self.assertNotIn("leak.js", zf.namelist())
+            with self.assertRaises(mod.MigrationError):
+                mod._resolve_safe_subpath(ext_src, "../outside_secret.txt")
+            with self.assertRaises(mod.MigrationError):
+                mod._resolve_safe_subpath(ext_src, "leak.js")
+
+            gp_dir = td_p / "gprof"
+            gp_dir.mkdir()
+            uid_t = "11111111-2222-3333-4444-555555555555"
+            (gp_dir / "prefs.js").write_text(f'user_pref("extensions.webextensions.uuids", "{{\"addon@test\":\"{uid_t}\"}}");\n', encoding="utf-8")
+            idb_d = gp_dir / "storage" / "default" / f"moz-extension+++{uid_t}^userContextId=4294967295" / "idb"
+            idb_d.mkdir(parents=True)
+            c_sl = sqlite3.connect(str(idb_d / "3647222921wleabcEoxlt-eengsairo.sqlite"))
+            c_sl.executescript("CREATE TABLE object_data (object_store_id INTEGER, key BLOB, file_ids TEXT, data BLOB);")
+            c_sl.execute("INSERT INTO object_data VALUES (1, ?, NULL, ?)", (mod.encode_gecko_idb_key("a_corrupt"), b"NOT_SNAPPY_DATA"))
+            c_sl.execute("INSERT INTO object_data VALUES (1, ?, NULL, ?)", (mod.encode_gecko_idb_key("z_valid"), mod.snappy_compress(mod.encode_spidermonkey_structured_clone({"kept": True}))))
+            c_sl.commit()
+            c_sl.close()
+            cfg_res = mod.read_gecko_extension_config(gp_dir, "addon@test", uid_t)
+            self.assertEqual(cfg_res["storage_local"], {"z_valid": {"kept": True}})
+            self.assertGreater(cfg_res["config_mtime_us"], 0)
+
+            ls_dir = gp_dir / "storage" / "default" / "https+++example.com" / "ls"
+            ls_dir.mkdir(parents=True)
+            c_ls = sqlite3.connect(str(ls_dir / "data.sqlite"))
+            c_ls.executescript("CREATE TABLE data (key TEXT PRIMARY KEY, utf16_length INTEGER, conversion_type INTEGER, compression_type INTEGER, last_access_time INTEGER, value BLOB);")
+            c_ls.execute("INSERT INTO data VALUES ('good_k', 2, 1, 0, 0, ?)", (b"ok",))
+            c_ls.execute("INSERT INTO data VALUES ('zstd_k', 9, 1, 2, 0, ?)", (b"\x28\xb5\x2f\xfdGARBAGE",))
+            c_ls.commit()
+            c_ls.close()
+            ls_map, _ = mod.read_gecko_profile_local_storage(gp_dir, use_cache=False)
+            self.assertEqual(ls_map[0]["https://example.com"], {"good_k": "ok"})
+
+        # 4b. Chromium 7-tuple duplicate rowid dedup + Extension newer timestamp guard + Automatic rollback on mid-flight exception
+        with tempfile.TemporaryDirectory() as td_extra:
+            td_e = Path(td_extra)
+            # Chromium duplicate (host_key, top_frame_site_key, name, path) across different source_port rows
+            chr_p = td_e / "ChrProf"
+            (chr_p / "Network").mkdir(parents=True)
+            ck_db = chr_p / "Network" / "Cookies"
+            c_ck = sqlite3.connect(str(ck_db))
+            mod._ensure_chromium_cookies_initialized(c_ck)
+            c_ck.execute(
+                "INSERT INTO cookies (creation_utc, host_key, top_frame_site_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc, has_expires, is_persistent, priority, samesite, source_scheme, source_port, last_update_utc, source_type, has_cross_site_ancestor) VALUES (100, '.dup.example.com', '', 'sid', '', X'', '/', 0, 1, 1, 100, 0, 0, 1, -1, 2, 443, 100, 0, 0)"
+            )
+            c_ck.execute(
+                "INSERT INTO cookies (creation_utc, host_key, top_frame_site_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc, has_expires, is_persistent, priority, samesite, source_scheme, source_port, last_update_utc, source_type, has_cross_site_ancestor) VALUES (200, '.dup.example.com', '', 'sid', '', X'', '/', 0, 1, 1, 200, 0, 0, 1, -1, 2, 8443, 200, 0, 0)"
+            )
+            c_ck.commit()
+            c_ck.close()
+            vault_dummy = mod.EphemeralArcKeyVault(chr_p, explicit_passphrase="testpass")
+            inc_c = mod.ConvertedCookie(
+                origin_attributes="", name="sid", value="fresh", host=".dup.example.com", base_domain="example.com",
+                path="/", expiry_sec=int(time.time()) + 3600, expiry_ms=(int(time.time()) + 3600) * 1000,
+                last_accessed_us=int(time.time() * 1_000_000), creation_time_us=int(time.time() * 1_000_000),
+                update_time_us=int(time.time() * 1_000_000), is_secure=1, is_httponly=1,
+                same_site_modern=mod.GECKO_SAMESITE_UNSET, same_site_legacy=1, raw_same_site=0, scheme_map=2,
+                is_partitioned=0, source_profile="Default",
+            )
+            st_dup = mod.ProfileImportStats("Default", "Default", 0, "Default")
+            c_w = sqlite3.connect(str(ck_db))
+            mod._write_or_sim_chromium_cookies(c_w, [([inc_c], st_dup)], vault_dummy, conflict_policy="overwrite", db_version=24, write=True)
+            c_w.close()
+            c_chk = sqlite3.connect(str(ck_db))
+            rows_after = c_chk.execute("SELECT source_port FROM cookies WHERE host_key='.dup.example.com' AND name='sid'").fetchall()
+            c_chk.close()
+            self.assertEqual(rows_after, [(8443,)])
+
+            # Automatic rollback on mid-flight exception in run_universal_session_migration (Gecko target)
+            zen_root = td_e / "ZenRoot"
+            z_prof_d = zen_root / "Profiles" / "abc.Default"
+            z_prof_d.mkdir(parents=True)
+            (zen_root / "profiles.ini").write_text("[Profile0]\nName=Default\nIsRelative=1\nPath=Profiles/abc.Default\nDefault=1\n", encoding="utf-8")
+            z_ck = sqlite3.connect(str(z_prof_d / "cookies.sqlite"))
+            z_ck.executescript("PRAGMA user_version = 17; CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '', name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, lastAccessed INTEGER, creationTime INTEGER, isSecure INTEGER, isHttpOnly INTEGER, inBrowserElement INTEGER DEFAULT 0, sameSite INTEGER DEFAULT 0, rawSameSite INTEGER DEFAULT 0, schemeMap INTEGER DEFAULT 0, isPartitionedAttributeSet INTEGER DEFAULT 0, updateTime INTEGER DEFAULT 0, CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes));")
+            z_ck.execute("INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, updateTime) VALUES ('', 'keep_me', 'orig', '.keep.example', '/', 9999999999999, 1, 1, 1, 1, 1)")
+            z_ck.commit()
+            z_ck.close()
+            b_fail = {
+                "format": "browser-sessions-bundle", "version": 2, "source": {"browser_id": "chrome", "engine": "chromium"},
+                "exported_at": "2026-12-21T00:00:00Z",
+                "profiles": [{"id": "Default", "label": "Default", "cookies": [{"host": ".keep.example", "name": "keep_me", "value": "mutated", "path": "/", "expiry_ms": int(time.time() * 1000) + 3600_000, "is_secure": 1, "is_httponly": 1}], "local_storage": {}}],
+            }
+            orig_fn = mod.ensure_gecko_discord_persistent_permissions
+            def _boom(*a, **kw):
+                raise RuntimeError("simulated mid-flight crash")
+            mod.ensure_gecko_discord_persistent_permissions = _boom
+            try:
+                with self.assertRaises(RuntimeError):
+                    mod.run_universal_session_migration(source_selector=None, target_selector=str(zen_root), bundle_data=b_fail, dry_run=False, quit_target=False, relaunch_target=False)
+            finally:
+                mod.ensure_gecko_discord_persistent_permissions = orig_fn
+            z_chk = sqlite3.connect(str(z_prof_d / "cookies.sqlite"))
+            val_restored = z_chk.execute("SELECT value FROM moz_cookies WHERE name='keep_me'").fetchone()[0]
+            z_chk.close()
+            self.assertEqual(val_restored, "orig")
+
+        # 5. HTTP DNS Rebinding / Origin / Sec-Fetch-Site / strict Base64 / extensions-only export & CLI --from-bundle
+        srv, tok = mod.create_gui_http_server(port=0)
+        srv_port = int(srv.server_address[1])
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            base_u = f"http://127.0.0.1:{srv_port}"
+            for bad_req in [
+                urllib.request.Request(base_u + "/", headers={"Host": f"evil.rebind.tld:{srv_port}"}),
+                urllib.request.Request(base_u + "/api/decode_bundle", data=b"{}", method="POST", headers={"Content-Type": "application/json", "X-C2F-Token": tok, "Origin": "https://evil.example"}),
+                urllib.request.Request(base_u + "/api/decode_bundle", data=b"{}", method="POST", headers={"Content-Type": "application/json", "X-C2F-Token": tok, "Sec-Fetch-Site": "cross-site"}),
+            ]:
+                with self.assertRaises(urllib.error.HTTPError) as h_err:
+                    urllib.request.urlopen(bad_req, timeout=3)
+                self.assertEqual(h_err.exception.code, 403)
+
+            req_bad_b64 = urllib.request.Request(
+                base_u + "/api/decode_bundle",
+                data=json.dumps({"raw_b64": "%%%NOT_BASE64%%%"}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json", "X-C2F-Token": tok},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as b64_err:
+                urllib.request.urlopen(req_bad_b64, timeout=3)
+            self.assertEqual(b64_err.exception.code, 400)
+
+            sample_bundle = {
+                "format": "browser-sessions-bundle",
+                "version": 2,
+                "source": {"browser_id": "zen", "engine": "gecko"},
+                "exported_at": "2026-12-21T00:00:00Z",
+                "profiles": [{
+                    "id": "Default",
+                    "label": "Default",
+                    "cookies": [{"host": ".github.com", "name": "user_session", "value": "abc", "path": "/", "expiry_ms": int(time.time() * 1000) + 3600_000, "is_secure": 1, "is_httponly": 1}],
+                    "local_storage": {"https://app.example.com": {"auth_token": "jwt123"}},
+                }],
+                "extensions": [{"ext_key": "uBlock0@raymondhill.net", "source_id": "uBlock0@raymondhill.net", "source_engine": "gecko", "name": "uBlock", "version": "1.0", "storage_local": {"k": 1}}],
+            }
+            cat_b = mod.scan_any_site_catalog(None, bundle_data=sample_bundle)
+            ls_only_entry = next(e for e in cat_b if e.base_domain == "example.com")
+            self.assertGreater(ls_only_entry.last_active_ms, 0)
+
+            with tempfile.TemporaryDirectory() as td_cli:
+                in_b = Path(td_cli) / "in.json"
+                out_b = Path(td_cli) / "out.json"
+                in_b.write_text(json.dumps(sample_bundle), encoding="utf-8")
+                self.assertEqual(mod.main(["--from-bundle", str(in_b), "export", "-o", str(out_b), "--domain", "github.com"]), 0)
+                out_obj = json.loads(out_b.read_text(encoding="utf-8"))
+                self.assertEqual(len(out_obj["profiles"][0]["cookies"]), 1)
+                self.assertEqual(out_obj["profiles"][0]["local_storage"], {})
+                self.assertNotEqual(mod.main(["--from-bundle", str(in_b), "scan"]), 0)
+
+            req_exp_no_ck = urllib.request.Request(
+                base_u + "/api/export",
+                data=json.dumps({
+                    "bundle_data": sample_bundle,
+                    "selected_base_domains": [],
+                    "include_cookies": False,
+                    "include_local_storage": False,
+                    "include_extensions": True,
+                    "selected_extension_ids": ["uBlock0@raymondhill.net"],
+                }).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json", "X-C2F-Token": tok},
+            )
+            with urllib.request.urlopen(req_exp_no_ck, timeout=3) as exp_resp:
+                exp_obj = json.loads(exp_resp.read().decode("utf-8"))
+            self.assertEqual(exp_obj["bundle"]["profiles"], [])
+            self.assertEqual(len(exp_obj["bundle"]["extensions"]), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 6. Launcher .command port reuse & JSC hidden-tracker exclusion + ext-only export test
+        cmd_txt = (Path(__file__).resolve().parent / "启动可视化站点迁移面板.command").read_text(encoding="utf-8")
+        self.assertIn("--port 18924", cmd_txt)
+
+        jsc_bin = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+        if not jsc_bin.is_file():
+            return
+        rendered = mod.GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps("tok-v0212")).replace("__TOOL_VERSION__", mod.TOOL_VERSION)
+        scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", rendered, flags=re.S | re.I)
+        main_js = scripts[-1]
+        id_tags = re.findall(r"<([a-zA-Z0-9]+)\b[^>]*\bid=\"([^\"]+)\"[^>]*>", rendered)
+        harness_v0212 = f"""
+const __ID_TAGS__ = {json.dumps(id_tags)};
+const __MAIN_JS__ = {json.dumps(main_js)};
+function makeStorage() {{
+  const m = Object.create(null);
+  return {{
+    getItem: function(k) {{ return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; }},
+    setItem: function(k, v) {{ m[String(k)] = String(v); }},
+    removeItem: function(k) {{ delete m[String(k)]; }}
+  }};
+}}
+const byId = Object.create(null);
+function makeEl(tag, id) {{
+  const listeners = Object.create(null), attrs = Object.create(null), set = new Set();
+  const el = {{
+    tagName: String(tag || "DIV").toUpperCase(), id: id || "", hidden: false, disabled: false, checked: true,
+    textContent: "", title: "", dataset: Object.create(null), style: Object.create(null), children: [],
+    classList: {{
+      add: function() {{ for (let i = 0; i < arguments.length; i++) set.add(String(arguments[i])); }},
+      remove: function() {{ for (let i = 0; i < arguments.length; i++) set.delete(String(arguments[i])); }},
+      toggle: function(c, f) {{ const n = f === undefined ? !set.has(c) : Boolean(f); if (n) set.add(c); else set.delete(c); return n; }},
+      contains: function(c) {{ return set.has(c); }}
+    }},
+    _innerHTML: "", _value: "",
+    set innerHTML(v) {{
+      this._innerHTML = String(v == null ? "" : v);
+      this.children = [];
+      const cbM = /class="profCheck"\\s+value="([^"]*)"/.exec(this._innerHTML);
+      if (cbM) {{ const cb = makeEl("INPUT", ""); cb._value = cbM[1]; cb.checked = true; this._profCb = cb; this.children.push(cb); }}
+    }},
+    get innerHTML() {{ return this._innerHTML; }},
+    appendChild: function(c) {{ this.children.push(c); return c; }},
+    remove: function() {{}}, click: function() {{ this.dispatchEvent({{ type: "click", target: this }}); }},
+    focus: function() {{}}, blur: function() {{}}, scrollIntoView: function() {{}},
+    setAttribute: function(k, v) {{ attrs[k] = String(v); }}, getAttribute: function(k) {{ return attrs[k] || null; }},
+    addEventListener: function(t, f) {{ (listeners[t] = listeners[t] || []).push(f); }},
+    dispatchEvent: function(ev) {{ const e = ev || {{}}; if (!e.target) e.target = this; e.stopPropagation = function() {{}}; e.preventDefault = function() {{}}; (listeners[e.type] || []).forEach(function(fn) {{ fn.call(el, e); }}); }},
+    querySelector: function() {{ return this._profCb || null; }}, closest: function() {{ return null; }},
+    get options() {{ return this.tagName === "SELECT" ? this.children : undefined; }},
+    get selectedIndex() {{ return 0; }},
+    get value() {{ return this._value; }}, set value(v) {{ this._value = String(v == null ? "" : v); }}
+  }};
+  if (id) byId[id] = el;
+  return el;
+}}
+__ID_TAGS__.forEach(function(p) {{
+  const el = makeEl(p[0], p[1]);
+  if (p[1] === "siteSort" || p[1] === "extSort") el._value = "alpha";
+  if (p[1] === "siteSearch" || p[1] === "extSearch") el._value = "";
+}});
+const document = {{
+  documentElement: makeEl("HTML", ""), body: makeEl("BODY", ""), activeElement: makeEl("BODY", ""),
+  createElement: function(t) {{ return makeEl(t, ""); }},
+  getElementById: function(id) {{ return byId[id]; }},
+  querySelectorAll: function(sel) {{
+    if (sel.indexOf(".profCheck") >= 0) return (byId["profilesStrip"].children || []).map(function(c) {{ return c._profCb; }}).filter(Boolean);
+    return [];
+  }},
+  addEventListener: function() {{}}
+}};
+let lastExportBody = null;
+function fetch(url, opts) {{
+  if (url === "/api/scan") return Promise.resolve({{ ok: true, status: 200, text: function() {{ return Promise.resolve(JSON.stringify({{
+    viewer_browser_id: "zen",
+    source_browsers: [{{ id: "helium", name: "Helium", engine: "chromium" }}],
+    target_browsers: [{{ id: "zen", name: "Zen", engine: "gecko" }}],
+    selected_source_id: "helium", selected_source_name: "Helium",
+    selected_target_id: "zen", selected_target_name: "Zen",
+    selected_zen_path: "/z", zen_running: false,
+    zen_profiles: [{{ name: "Default", path: "/z", schema_version: 16, running: false }}],
+    rows: [{{ dir_name: "Default", display_name: "Default", spaces: [], total_rows: 3, encrypted_rows: 3, ls_origins_count: 0, ls_keys_count: 0, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }}]
+  }})); }} }});
+  if (url === "/api/sites") return Promise.resolve({{ ok: true, status: 200, text: function() {{ return Promise.resolve(JSON.stringify({{ sites: [
+    {{ base_domain: "github.com", has_auth_signal: true, is_tracker_domain: false, non_waf_unpart_persistent_count: 2, sso_linked_domains: ["doubleclick.net"] }},
+    {{ base_domain: "doubleclick.net", has_auth_signal: false, is_tracker_domain: true, non_waf_unpart_persistent_count: 1, sso_linked_domains: [] }}
+  ] }})); }} }});
+  if (url === "/api/extensions") return Promise.resolve({{ ok: true, status: 200, text: function() {{ return Promise.resolve(JSON.stringify({{ extensions: [
+    {{ ext_key: "ext1", name: "Ext1", version: "1.0", enabled: true, can_migrate: true }}
+  ] }})); }} }});
+  if (url === "/api/export") {{
+    lastExportBody = JSON.parse(opts.body);
+    return Promise.resolve({{ ok: true, status: 200, text: function() {{ return Promise.resolve(JSON.stringify({{ bundle: {{ profiles: [] }}, filename: "out.json" }})); }} }});
+  }}
+  return Promise.resolve({{ ok: true, status: 200, text: function() {{ return Promise.resolve("{{}}"); }} }});
+}}
+const fn = new Function(
+  "window", "document", "localStorage", "sessionStorage", "navigator", "fetch", "setTimeout", "clearTimeout", "URL", "Blob", "FileReader", "TextDecoder",
+  __MAIN_JS__ + "\\nreturn {{ setSel: function(a) {{ selectedDomains = new Set(a); updateSummaryBar(); }}, setExts: function(a) {{ selectedExtIds = new Set(a); }}, toggleSso: function(b, c) {{ toggleDomainWithSso(b, c); }}, getSel: function() {{ return Array.from(selectedDomains).sort(); }} }};"
+);
+const hooks = fn({{ innerWidth: 1440, innerHeight: 900, location: {{ search: "", pathname: "/", hash: "" }}, history: {{ replaceState: function() {{}} }} }}, document, makeStorage(), makeStorage(), {{}}, fetch, function() {{ return 1; }}, function() {{}}, {{ createObjectURL: function() {{ return "blob:1"; }}, revokeObjectURL: function() {{}} }}, function() {{}}, function() {{}}, function() {{}});
+(async function() {{
+  for (let i = 0; i < 80; i++) await Promise.resolve();
+  hooks.setSel([]);
+  byId["hideTrackers"].checked = true;
+  byId["autoLinkSso"].checked = true;
+  hooks.toggleSso("github.com", true);
+  if (JSON.stringify(hooks.getSel()) !== JSON.stringify(["github.com"])) {{
+    throw new Error("toggleDomainWithSso added hidden tracker: " + JSON.stringify(hooks.getSel()));
+  }}
+  hooks.setSel(["github.com", "doubleclick.net"]);
+  hooks.setExts(["ext1"]);
+  byId["includeExtensions"].checked = true;
+  byId["btnExport"].click();
+  for (let i = 0; i < 40; i++) await Promise.resolve();
+  if (!lastExportBody || JSON.stringify(lastExportBody.selected_base_domains) !== JSON.stringify(["github.com"])) {{
+    throw new Error("Hidden tracker leaked into export: " + JSON.stringify(lastExportBody));
+  }}
+  if (lastExportBody.include_cookies !== true) throw new Error("Expected include_cookies=true");
+  hooks.setSel([]);
+  byId["btnExport"].click();
+  for (let i = 0; i < 40; i++) await Promise.resolve();
+  if (lastExportBody.include_cookies !== false) throw new Error("Expected include_cookies=false for ext-only export");
+  print("JSC_V0212_TRACKER_AND_EXPORT_OK");
+}})().catch(function(e) {{ print("ERR: " + e); throw e; }});
+"""
+        jsc_r = subprocess.run([str(jsc_bin), "-e", harness_v0212], capture_output=True, text=True, timeout=15)
+        self.assertEqual(jsc_r.returncode, 0, f"JSC v0.2.12 failed: {{jsc_r.stdout}}\n{{jsc_r.stderr}}")
+        self.assertIn("JSC_V0212_TRACKER_AND_EXPORT_OK", jsc_r.stdout)
 
 
 if __name__ == "__main__":
