@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.10")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.10")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.11")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.11")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.10", html)
+            self.assertIn("v0.2.11", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.10")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.10")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.11")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.11")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -4615,6 +4615,429 @@ function tick() {{ return new Promise(function(r) {{ r(); }}); }}
         )
         self.assertEqual(jsc_run.returncode, 0, f"JSC v0.2.10 harness failed: {jsc_run.stdout}\\n{jsc_run.stderr}")
         self.assertIn("JSC_V0210_BLIND_SPOTS_OK", jsc_run.stdout)
+
+    def test_19_v0211_multi_container_roundtrip_partition_ports_sessionstore_idb_newer_and_gui_guards(self) -> None:
+        import os
+        import re
+
+        now_us = int(time.time() * 1_000_000)
+
+        # 1. CHIPS partitionKey custom port & IPv6 lossless round-trip (BS11-08)
+        pk_port = mod.format_gecko_partition_key("https://sub.example.com:8443")
+        self.assertEqual(
+            mod._decode_gecko_partition_key_to_top_site(f"^partitionKey={pk_port}", include_port=True),
+            "https://example.com:8443",
+        )
+        self.assertEqual(
+            mod._decode_gecko_partition_key_to_top_site(f"^partitionKey={pk_port}", include_port=False),
+            "https://example.com",
+        )
+        pk_v6 = mod.format_gecko_partition_key("https://[2001:db8::1]:9443")
+        self.assertEqual(
+            mod._decode_gecko_partition_key_to_top_site(f"^partitionKey={pk_v6}", include_port=True),
+            "https://[2001:db8::1]:9443",
+        )
+
+        # 2. _parse_gecko_storage_origin_dir_name rejects privateBrowsingId & userContextId >= 0x7FFFFFFF (BS11-04)
+        self.assertIsNone(mod._parse_gecko_storage_origin_dir_name("https+++github.com^privateBrowsingId=1"))
+        self.assertIsNone(mod._parse_gecko_storage_origin_dir_name("https+++github.com^userContextId=4294967295"))
+        self.assertIsNone(mod._parse_gecko_storage_origin_dir_name("https+++github.com^firstPartyDomain=github.com"))
+        self.assertEqual(
+            mod._parse_gecko_storage_origin_dir_name("https+++github.com^userContextId=2"),
+            ("https://github.com", 2),
+        )
+
+        # 3. sanitize_gecko_sessionstore_for_domains preserves active tab URL when target domain is only in back-history (BS11-02)
+        ss_prof = self.root / "zen_ss_v0211"
+        ss_prof.mkdir(parents=True, exist_ok=True)
+        raw_ss = {
+            "windows": [
+                {
+                    "tabs": [
+                        {
+                            "entries": [
+                                {"url": "https://discord.com/channels/@me", "title": "Discord"},
+                                {"url": "https://github.com/0-V-linuxdo/browser-sessions", "title": "Repo"},
+                            ],
+                            "index": 2,
+                            "scroll": {"scroll": "0,240"},
+                            "_zenPinnedInitialState": {
+                                "entries": [
+                                    {"url": "https://discord.com/login", "title": "Login"},
+                                    {"url": "https://github.com/", "title": "GitHub"},
+                                ],
+                                "index": 2,
+                            },
+                        }
+                    ]
+                }
+            ]
+        }
+        (ss_prof / "zen-sessions.jsonlz4").write_bytes(compress_mozlz4_literals(json.dumps(raw_ss).encode("utf-8")))
+        mod.sanitize_gecko_sessionstore_for_domains(ss_prof, target_base_domains={"discord.com"}, dry_run=False)
+        after_ss = json.loads(mod.decompress_mozlz4((ss_prof / "zen-sessions.jsonlz4").read_bytes()).decode("utf-8"))
+        t0 = after_ss["windows"][0]["tabs"][0]
+        self.assertEqual(len(t0["entries"]), 1)
+        self.assertEqual(t0["entries"][0]["url"], "https://github.com/0-V-linuxdo/browser-sessions")
+        self.assertEqual(t0["index"], 1)
+        self.assertIn("scroll", t0)
+        self.assertEqual(t0["_zenPinnedInitialState"]["entries"][0]["url"], "https://github.com/")
+
+        # 4. Multi-container Gecko -> Bundle -> Gecko isolation + Gecko -> Chromium cid=0 priority
+        #    + Firebase IDB conflict_policy="newer" right after LS write + private cookie cohort protection (BS11-05, 07, 09, 10, 14)
+        ff_src = self.root / "ff_multi_v0211"
+        ff_prof = ff_src / "Profiles" / "p1.default"
+        ff_prof.mkdir(parents=True, exist_ok=True)
+        (ff_src / "profiles.ini").write_text(
+            "[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/p1.default\nDefault=1\n",
+            encoding="utf-8",
+        )
+        (ff_prof / "containers.json").write_text(
+            json.dumps({
+                "version": 5,
+                "lastUserContextId": 2,
+                "identities": [
+                    {"userContextId": 2, "public": True, "icon": "briefcase", "color": "orange", "name": "Work"},
+                    {"userContextId": 4294967295, "public": False, "name": "userContextIdInternal.webextStorageLocal"},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        fconn = sqlite3.connect(str(ff_prof / "cookies.sqlite"))
+        mod._ensure_moz_cookies_initialized(fconn)
+        exp_ms = (int(time.time()) + 7200) * 1000
+        # Valid cid=0, valid cid=2, plus privateBrowsingId=1 and expired row (for /api/scan count check BS11-17)
+        fconn.execute(
+            "INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, inBrowserElement, sameSite, schemeMap, isPartitionedAttributeSet, updateTime) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("", "gh_sess", "personal_ck", ".github.com", "/", exp_ms, now_us, now_us, 1, 1, 0, 0, 2, 0, now_us),
+        )
+        fconn.execute(
+            "INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, inBrowserElement, sameSite, schemeMap, isPartitionedAttributeSet, updateTime) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("^userContextId=2", "gh_sess", "work_ck", ".github.com", "/", exp_ms, now_us + 1, now_us + 1, 1, 1, 0, 0, 2, 0, now_us + 1),
+        )
+        fconn.execute(
+            "INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, inBrowserElement, sameSite, schemeMap, isPartitionedAttributeSet, updateTime) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("^privateBrowsingId=1", "gh_priv", "secret_priv", ".github.com", "/", exp_ms, now_us + 2, now_us + 2, 1, 1, 0, 0, 2, 0, now_us + 2),
+        )
+        fconn.commit()
+        fconn.close()
+
+        ff_zp = mod.resolve_any_endpoint(str(ff_src), for_source=True).gecko_profiles[0]
+        spec_c0 = mod.build_gecko_origin_spec("https://github.com", 0)
+        spec_c2 = mod.build_gecko_origin_spec("https://github.com", 2)
+        assert spec_c0 and spec_c2
+        mod.apply_local_storage_to_zen(
+            ff_zp,
+            [
+                ([(spec_c0, {"acct": "personal_ls"}, now_us - 30_000_000)], mod.ProfileImportStats("d", "d", 0, "Default")),
+                ([(spec_c2, {"acct": "work_ls"}, now_us)], mod.ProfileImportStats("w", "w", 2, "Work")),
+            ],
+            conflict_policy="overwrite",
+            source_engine="gecko",
+            now_us=now_us,
+        )
+        # Also create a private-browsing LS dir that must be ignored!
+        priv_ls_dir = ff_prof / "storage" / "default" / "https+++github.com^privateBrowsingId=1" / "ls"
+        priv_ls_dir.mkdir(parents=True, exist_ok=True)
+
+        # Export multi-container Gecko to bundle: flat local_storage must keep cid=0 ("personal_ls"), while local_storage_by_container keeps both "0" and "2"!
+        b_multi = mod.export_sessions_to_bundle_dict(source_selector=str(ff_src))
+        self.assertEqual(b_multi["profiles"][0]["local_storage"]["https://github.com"]["acct"], "personal_ls")
+        self.assertEqual(b_multi["profiles"][0]["local_storage_by_container"]["0"]["https://github.com"]["acct"], "personal_ls")
+        self.assertEqual(b_multi["profiles"][0]["local_storage_by_container"]["2"]["https://github.com"]["acct"], "work_ls")
+
+        # Import bundle into fresh Zen target (with an existing privateBrowsingId=1 cookie that must NOT be purged!)
+        zen_tgt = self.root / "zen_multi_tgt_v0211"
+        zen_tgt_p = zen_tgt / "Profiles" / "z1.default"
+        zen_tgt_p.mkdir(parents=True, exist_ok=True)
+        (zen_tgt / "profiles.ini").write_text(
+            "[Profile0]\nName=Default\nIsRelative=1\nPath=Profiles/z1.default\nDefault=1\n",
+            encoding="utf-8",
+        )
+        zt_conn = sqlite3.connect(str(zen_tgt_p / "cookies.sqlite"))
+        mod._ensure_moz_cookies_initialized(zt_conn)
+        zt_conn.execute(
+            "INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, inBrowserElement, sameSite, schemeMap, isPartitionedAttributeSet, updateTime) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("^privateBrowsingId=1", "keep_priv", "still_here", ".github.com", "/", exp_ms, now_us + 99_000_000, now_us + 99_000_000, 1, 1, 0, 0, 2, 0, now_us + 99_000_000),
+        )
+        zt_conn.commit()
+        zt_conn.close()
+
+        rep_b2g = mod.run_universal_session_migration(bundle_data=b_multi, target_selector=str(zen_tgt))
+        self.assertEqual([c.name for c in rep_b2g.created_containers], ["Work"])
+        zt_ls, _ = mod.read_gecko_profile_local_storage(zen_tgt_p, use_cache=False)
+        self.assertEqual(zt_ls[0]["https://github.com"]["acct"], "personal_ls")
+        self.assertEqual(zt_ls[2]["https://github.com"]["acct"], "work_ls")
+        zt_conn2 = sqlite3.connect(str(zen_tgt_p / "cookies.sqlite"))
+        priv_kept = zt_conn2.execute("SELECT value FROM moz_cookies WHERE originAttributes='^privateBrowsingId=1' AND name='keep_priv'").fetchone()
+        zt_conn2.close()
+        self.assertIsNotNone(priv_kept)
+
+        # Direct Gecko -> Chromium: cid=0 ("personal_ls") must win over cid=2 ("work_ls")!
+        chr_tgt = self.root / "chr_tgt_v0211"
+        (chr_tgt / "Default" / "Network").mkdir(parents=True, exist_ok=True)
+        (chr_tgt / "Default" / "Preferences").write_text('{"profile":{"name":"Main"}}', encoding="utf-8")
+        # Seed custom-port localhost:3000 cookie + Discord dbind cookie on Chromium target (BS11-11, 12, 13)
+        cconn = sqlite3.connect(str(chr_tgt / "Default" / "Network" / "Cookies"))
+        mod._ensure_chromium_cookies_initialized(cconn)
+        c_chr = now_us + mod.CHROMIUM_EPOCH_OFFSET_US
+        e_chr = c_chr + 3600 * 1_000_000
+        with mod.EphemeralArcKeyVault(chr_tgt, explicit_passphrase=self.passphrase) as cv:
+            enc_p = mod.encrypt_chromium_cookie_value(cv, ".github.com", "old_port_3000", db_version=24)
+            enc_db = mod.encrypt_chromium_cookie_value(cv, ".discord.com", "stale_gecko_dbind", db_version=24)
+        cconn.execute(
+            "INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,?,?,?,1,1,1,1,2,3000,?,2,0)",
+            (c_chr, ".github.com", "", "gh_sess", "", enc_p, "/", e_chr, 1, 1, c_chr, c_chr),
+        )
+        cconn.execute(
+            "INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,?,?,?,1,1,1,1,2,443,?,2,0)",
+            (c_chr + 1, ".discord.com", "", "dbind", "", enc_db, "/", e_chr, 1, 1, c_chr, c_chr),
+        )
+        cconn.commit()
+        cconn.close()
+
+        mod.run_universal_session_migration(
+            source_selector=str(ff_src),
+            target_selector=str(chr_tgt),
+            conflict_policy="newer",
+            target_explicit_passphrase=self.passphrase,
+        )
+        chr_ls, _ = mod.read_arc_profile_local_storage(chr_tgt / "Default", use_cache=False)
+        self.assertEqual(chr_ls["https://github.com"]["acct"], "personal_ls")
+        cconn2 = sqlite3.connect(str(chr_tgt / "Default" / "Network" / "Cookies"))
+        port_row = cconn2.execute("SELECT source_port FROM cookies WHERE host_key='.github.com' AND name='gh_sess'").fetchone()
+        cconn2.close()
+        self.assertEqual(port_row[0], 3000)
+
+        # LS-only filtered cross-engine migration (--no-cookies --domain discord.com) must STILL purge target dbind (BS11-13)!
+        spec_dc = mod.build_gecko_origin_spec("https://discord.com", 0)
+        assert spec_dc is not None
+        mod.apply_local_storage_to_zen(
+            ff_zp,
+            [([(spec_dc, {"email_cache": '"u@example.com"'}, now_us)], mod.ProfileImportStats("d", "d", 0, "Default"))],
+            conflict_policy="overwrite",
+            source_engine="gecko",
+            now_us=now_us,
+        )
+        mod.run_universal_session_migration(
+            source_selector=str(ff_src),
+            target_selector=str(chr_tgt),
+            domain_filters=["discord.com"],
+            include_cookies=False,
+            include_local_storage=True,
+            target_explicit_passphrase=self.passphrase,
+        )
+        cconn3 = sqlite3.connect(str(chr_tgt / "Default" / "Network" / "Cookies"))
+        dbind_rem = cconn3.execute("SELECT COUNT(*) FROM cookies WHERE host_key='.discord.com' AND name='dbind'").fetchone()[0]
+        cconn3.close()
+        self.assertEqual(dbind_rem, 0)
+
+        # 5. Firebase IDB conflict_policy="newer" updates older sq_path even right after LS stamps .metadata-v2 (BS11-05)
+        zt_zp = mod.resolve_any_endpoint(str(zen_tgt), for_source=True).gecko_profiles[0]
+        spec_fb = mod.build_gecko_origin_spec("https://app.example.com", 0)
+        assert spec_fb is not None
+        old_fb_rec = {"fbase_key": "firebase:authUser:k1", "value": {"uid": "old_u"}}
+        new_fb_rec = {"fbase_key": "firebase:authUser:k1", "value": {"uid": "new_u"}}
+        mod.apply_firebase_idb_to_zen(
+            zt_zp,
+            [([(spec_fb, {"firebase:authUser:k1": old_fb_rec}, now_us - 600_000_000)], mod.ProfileImportStats("z", "z", 0, "Default"))],
+            conflict_policy="overwrite",
+            now_us=now_us - 600_000_000,
+        )
+        # Age the existing Firebase sqlite file mtime to now - 600s, then write LS (stamping .metadata-v2 = now_us), then write newer IDB (now - 60s)!
+        idb_files = list((zen_tgt_p / "storage" / "default" / spec_fb.dir_name / "idb").glob("*.sqlite"))
+        self.assertEqual(len(idb_files), 1)
+        old_sec = time.time() - 600
+        os.utime(idb_files[0], (old_sec, old_sec))
+        mod.apply_local_storage_to_zen(
+            zt_zp,
+            [([(spec_fb, {"k": "v"}, now_us - 60_000_000)], mod.ProfileImportStats("z", "z", 0, "Default"))],
+            conflict_policy="newer",
+            source_engine="chromium",
+            now_us=now_us,
+        )
+        mod.apply_firebase_idb_to_zen(
+            zt_zp,
+            [([(spec_fb, {"firebase:authUser:k1": new_fb_rec}, int((time.time() - 60) * 1_000_000))], mod.ProfileImportStats("z", "z", 0, "Default"))],
+            conflict_policy="newer",
+            now_us=now_us,
+        )
+        fb_after, _ = mod.read_gecko_profile_firebase_auth(zen_tgt_p)
+        self.assertEqual(fb_after[0]["https://app.example.com"]["firebase:authUser:k1"]["value"]["uid"], "new_u")
+
+        # 6. HTTP Server: query-string routing, filtered /api/export on loaded bundle, Gecko /api/scan counts, & universal stale zen_profile fallback (BS11-15, 17, 18)
+        srv, csrf_tok = mod.create_gui_http_server(arc_path=str(ff_src), zen_path=str(zen_tgt), port=0)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            u = f"http://127.0.0.1:{srv.server_address[1]}"
+            # /api/scan?cachebust=1 -> Gecko source ck_cnt must be 2 (excluding privateBrowsingId=1!)
+            sc_req = urllib.request.Request(
+                u + "/api/scan?cachebust=1",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "X-Arc2Zen-Token": csrf_tok},
+                method="POST",
+            )
+            sc_res = json.loads(urllib.request.urlopen(sc_req, timeout=5).read().decode("utf-8"))
+            self.assertEqual(sc_res["rows"][0]["total_rows"], 2)
+
+            # /api/sites?v=2 with deleted zen_profile -> falls back cleanly instead of HTTP 400!
+            st_req = urllib.request.Request(
+                u + "/api/sites?v=2",
+                data=json.dumps({"zen_profile": "/deleted/nonexistent/profile"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Arc2Zen-Token": csrf_tok},
+                method="POST",
+            )
+            st_res = json.loads(urllib.request.urlopen(st_req, timeout=5).read().decode("utf-8"))
+            self.assertTrue(len(st_res["sites"]) >= 1)
+
+            # /api/export on loaded bundle filters down to ONLY selected_base_domains & strips WAF!
+            loaded_bundle_in = {
+                "format": "browser-sessions-bundle",
+                "version": 1,
+                "source": {"engine": "chromium", "browser_id": "helium"},
+                "profiles": [
+                    {
+                        "id": "Default",
+                        "label": "Main",
+                        "cookies": [
+                            {"host": ".github.com", "name": "user_session", "value": "ok", "path": "/", "expiry_ms": exp_ms, "is_secure": 1},
+                            {"host": ".github.com", "name": "cf_clearance", "value": "waf", "path": "/", "expiry_ms": exp_ms, "is_secure": 1},
+                            {"host": ".reddit.com", "name": "reddit_session", "value": "drop_me", "path": "/", "expiry_ms": exp_ms, "is_secure": 1},
+                        ],
+                        "local_storage": {
+                            "https://github.com": {"gh": "1"},
+                            "https://reddit.com": {"rd": "1"},
+                        },
+                    }
+                ],
+                "extensions": [
+                    {"ext_key": "ext_keep", "name": "KeepExt", "source_profiles": ["Default"]},
+                    {"ext_key": "ext_drop", "name": "DropExt", "source_profiles": ["Default"]},
+                ],
+            }
+            exp_req = urllib.request.Request(
+                u + "/api/export",
+                data=json.dumps({
+                    "bundle_data": loaded_bundle_in,
+                    "selected_base_domains": ["github.com"],
+                    "strip_waf_cookies": True,
+                    "include_local_storage": True,
+                    "include_extensions": True,
+                    "selected_extension_ids": ["ext_keep"],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Arc2Zen-Token": csrf_tok},
+                method="POST",
+            )
+            exp_res = json.loads(urllib.request.urlopen(exp_req, timeout=5).read().decode("utf-8"))["bundle"]
+            p_exp = exp_res["profiles"][0]
+            self.assertEqual([c["name"] for c in p_exp["cookies"]], ["user_session"])
+            self.assertEqual(list(p_exp["local_storage"].keys()), ["https://github.com"])
+            self.assertEqual([e["ext_key"] for e in exp_res["extensions"]], ["ext_keep"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 7. Frontend JSC verification of #btnInvertVis with SSO (BS11-16)
+        jsc_bin = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+        if not jsc_bin.is_file():
+            return
+        rendered = mod.GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps("tok-v0211")).replace("__TOOL_VERSION__", mod.TOOL_VERSION)
+        scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", rendered, flags=re.S | re.I)
+        main_js = scripts[-1]
+        id_tags = re.findall(r"<([a-zA-Z0-9]+)\b[^>]*\bid=\"([^\"]+)\"[^>]*>", rendered)
+
+        harness_v0211 = f"""
+const __ID_TAGS__ = {json.dumps(id_tags)};
+const __MAIN_JS__ = {json.dumps(main_js)};
+function makeStorage() {{
+  const m = Object.create(null);
+  return {{
+    getItem: function(k) {{ return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; }},
+    setItem: function(k, v) {{ m[String(k)] = String(v); }},
+    removeItem: function(k) {{ delete m[String(k)]; }}
+  }};
+}}
+const byId = Object.create(null);
+function makeEl(tag, id) {{
+  const listeners = Object.create(null), attrs = Object.create(null), set = new Set();
+  const el = {{
+    tagName: String(tag || "DIV").toUpperCase(), id: id || "", hidden: false, disabled: false, checked: true,
+    textContent: "", title: "", dataset: Object.create(null), style: Object.create(null), children: [],
+    classList: {{
+      add: function() {{ for (let i = 0; i < arguments.length; i++) set.add(String(arguments[i])); }},
+      remove: function() {{ for (let i = 0; i < arguments.length; i++) set.delete(String(arguments[i])); }},
+      toggle: function(c, f) {{ const n = f === undefined ? !set.has(c) : Boolean(f); if (n) set.add(c); else set.delete(c); return n; }},
+      contains: function(c) {{ return set.has(c); }}
+    }},
+    _innerHTML: "", _value: "",
+    set innerHTML(v) {{
+      this._innerHTML = String(v == null ? "" : v);
+      this.children = [];
+      const cbM = /class="profCheck"\\s+value="([^"]*)"/.exec(this._innerHTML);
+      if (cbM) {{ const cb = makeEl("INPUT", ""); cb._value = cbM[1]; cb.checked = true; this._profCb = cb; this.children.push(cb); }}
+    }},
+    get innerHTML() {{ return this._innerHTML; }},
+    appendChild: function(c) {{ this.children.push(c); return c; }},
+    remove: function() {{}}, click: function() {{ this.dispatchEvent({{ type: "click", target: this }}); }},
+    focus: function() {{}}, blur: function() {{}}, scrollIntoView: function() {{}},
+    setAttribute: function(k, v) {{ attrs[k] = String(v); }}, getAttribute: function(k) {{ return attrs[k] || null; }},
+    addEventListener: function(t, f) {{ (listeners[t] = listeners[t] || []).push(f); }},
+    dispatchEvent: function(ev) {{ const e = ev || {{}}; if (!e.target) e.target = this; e.stopPropagation = function() {{}}; e.preventDefault = function() {{}}; (listeners[e.type] || []).forEach(function(fn) {{ fn.call(el, e); }}); }},
+    querySelector: function() {{ return this._profCb || null; }}, closest: function() {{ return null; }},
+    get options() {{ return this.tagName === "SELECT" ? this.children : undefined; }},
+    get selectedIndex() {{ return 0; }},
+    get value() {{ return this._value; }}, set value(v) {{ this._value = String(v == null ? "" : v); }}
+  }};
+  if (id) byId[id] = el;
+  return el;
+}}
+__ID_TAGS__.forEach(function(p) {{
+  const el = makeEl(p[0], p[1]);
+  if (p[1] === "siteSort" || p[1] === "extSort") el._value = "alpha";
+  if (p[1] === "siteSearch" || p[1] === "extSearch") el._value = "";
+}});
+const document = {{
+  documentElement: makeEl("HTML", ""), body: makeEl("BODY", ""), activeElement: makeEl("BODY", ""),
+  createElement: function(t) {{ return makeEl(t, ""); }},
+  getElementById: function(id) {{ return byId[id]; }},
+  querySelectorAll: function(sel) {{
+    if (sel === ".profCheck" || sel === ".profCheck:checked") {{
+      return (byId["profilesStrip"].children || []).map(function(c) {{ return c._profCb; }}).filter(Boolean);
+    }}
+    return [];
+  }},
+  addEventListener: function() {{}}
+}};
+function fetch(path) {{
+  if (path === "/api/scan") return Promise.resolve({{ ok: true, status: 200, text: function() {{ return Promise.resolve(JSON.stringify({{ viewer_browser_id: "zen", source_browsers: [{{ id: "helium", name: "Helium", engine: "chromium" }}], target_browsers: [{{ id: "zen", name: "Zen", engine: "gecko" }}], selected_source_id: "helium", selected_source_name: "Helium", selected_target_id: "zen", selected_target_name: "Zen", selected_zen_path: "/z", zen_running: false, zen_profiles: [{{ name: "Default", path: "/z", schema_version: 16, running: false }}], rows: [{{ dir_name: "Default", display_name: "Default", spaces: [], total_rows: 2, encrypted_rows: 2, ls_origins_count: 0, ls_keys_count: 0, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }}] }})); }} }});
+  if (path === "/api/sites") return Promise.resolve({{ ok: true, status: 200, text: function() {{ return Promise.resolve(JSON.stringify({{ sites: [
+    {{ base_domain: "google.com", has_auth_signal: true, is_tracker_domain: false, non_waf_unpart_persistent_count: 2, sso_linked_domains: ["youtube.com"] }},
+    {{ base_domain: "youtube.com", has_auth_signal: false, is_tracker_domain: false, non_waf_unpart_persistent_count: 1, sso_linked_domains: ["google.com"] }}
+  ] }})); }} }});
+  return Promise.resolve({{ ok: true, status: 200, text: function() {{ return Promise.resolve(JSON.stringify({{ extensions: [] }})); }} }});
+}}
+const fn = new Function(
+  "window", "document", "localStorage", "sessionStorage", "navigator", "fetch", "setTimeout", "clearTimeout", "URL", "Blob", "FileReader", "TextDecoder",
+  __MAIN_JS__ + "\\nreturn {{ setSel: function(arr) {{ selectedDomains = new Set(arr); renderSitesTable(); }}, getSel: function() {{ return Array.from(selectedDomains).sort(); }} }};"
+);
+const hooks = fn({{ innerWidth: 1440, innerHeight: 900, location: {{ search: "", pathname: "/", hash: "" }}, history: {{ replaceState: function() {{}} }} }}, document, makeStorage(), makeStorage(), {{}}, fetch, function() {{ return 1; }}, function() {{}}, {{}}, function() {{}}, function() {{}}, function() {{}});
+(async function() {{
+  for (let i = 0; i < 15; i++) await Promise.resolve();
+  // Select ONLY google.com (youtube.com unselected) while autoLinkSso is checked, then click #btnInvertVis!
+  hooks.setSel(["google.com"]);
+  byId["autoLinkSso"].checked = true;
+  byId["btnInvertVis"].click();
+  const res = hooks.getSel();
+  if (JSON.stringify(res) !== JSON.stringify(["youtube.com"])) {{
+    throw new Error("Expected ['youtube.com'] after invert, got " + JSON.stringify(res));
+  }}
+  print("JSC_V0211_INVERT_SSO_OK");
+}})().catch(function(e) {{ print("ERR: " + e); throw e; }});
+"""
+        jsc_res = subprocess.run([str(jsc_bin), "-e", harness_v0211], capture_output=True, text=True, timeout=15)
+        self.assertEqual(jsc_res.returncode, 0, f"JSC v0.2.11 failed: {jsc_res.stdout}\\n{jsc_res.stderr}")
+        self.assertIn("JSC_V0211_INVERT_SSO_OK", jsc_res.stdout)
 
 
 if __name__ == "__main__":

@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 
-TOOL_VERSION = "0.2.10"
+TOOL_VERSION = "0.2.11"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -1090,7 +1090,7 @@ def _resolve_leveldb_active_files(leveldb_dir: Path) -> Optional[Tuple[Set[int],
         if not saw_edit:
             return None
         valid_logs = {log_num}
-        if prev_log_num >= 0:
+        if prev_log_num > 0:
             valid_logs.add(prev_log_num)
         return live_sst, valid_logs
     except Exception:
@@ -1900,16 +1900,15 @@ def apply_local_storage_to_zen(
                         preserved_discord_bds.add(bd_keep)
                     stats.ls_keys_skipped += len(kv_items)
                     continue
+                if conflict_policy == "newer" and existing_keys and arc_origin_ts_us > 0 and zen_origin_ts_us > arc_origin_ts_us:
+                    _, dst_tok_chk, _, dst_out_chk = _extract_discord_effective_auth(existing_discord_auth)
+                    _, inc_tok_chk, _, _ = _extract_discord_effective_auth(kv_items)
+                    if dst_tok_chk and not dst_out_chk and inc_tok_chk == dst_tok_chk:
+                        stats.ls_keys_skipped += len(kv_items)
+                        continue
             elif conflict_policy == "newer" and existing_keys and arc_origin_ts_us > 0 and zen_origin_ts_us > arc_origin_ts_us:
                 stats.ls_keys_skipped += len(kv_items)
                 continue
-
-            if conflict_policy == "newer" and orig_host in _DISCORD_WEB_HOSTS and existing_keys and arc_origin_ts_us > 0 and zen_origin_ts_us > arc_origin_ts_us:
-                _, dst_tok_chk, _, dst_out_chk = _extract_discord_effective_auth(existing_discord_auth)
-                _, inc_tok_chk, _, _ = _extract_discord_effective_auth(kv_items)
-                if dst_tok_chk and not dst_out_chk and inc_tok_chk == dst_tok_chk:
-                    stats.ls_keys_skipped += len(kv_items)
-                    continue
 
             atomic_replace = conflict_policy in ("overwrite", "newer")
             if orig_host in _DISCORD_WEB_HOSTS:
@@ -2314,7 +2313,8 @@ def _dump_idb_leveldb_live_records(ldb_dir: Path) -> Dict[bytes, bytes]:
                 files.append(("ldb", num, f))
         elif f.suffix == ".log" and f.stem.isdigit():
             num = int(f.stem)
-            if not active or num in log_nums:
+            min_log_idb = min(log_nums) if log_nums else 0
+            if not active or num >= min_log_idb or num in log_nums:
                 files.append(("log", num, f))
 
     for ftype, _, fp in files:
@@ -3057,7 +3057,14 @@ def apply_firebase_idb_to_zen(
             mv2_path = origin_dir / ".metadata-v2"
 
             zen_ts_us = 0
-            if mv2_path.is_file():
+            if sq_path.is_file():
+                for idb_cand in (sq_path, Path(str(sq_path) + "-wal")):
+                    try:
+                        if idb_cand.is_file():
+                            zen_ts_us = max(zen_ts_us, int(idb_cand.stat().st_mtime * 1_000_000))
+                    except OSError:
+                        pass
+            elif mv2_path.is_file():
                 try:
                     raw_mv2 = mv2_path.read_bytes()
                     if len(raw_mv2) >= 8:
@@ -3091,7 +3098,7 @@ def apply_firebase_idb_to_zen(
             idb_dir.mkdir(parents=True, exist_ok=True)
             (idb_dir / files_dir_name).mkdir(parents=True, exist_ok=True)
 
-            for ext in ("", "-wal", "-shm"):
+            for ext in ("", "-wal", "-shm", "-journal"):
                 Path(str(sq_path) + ext).unlink(missing_ok=True)
 
             conn = sqlite3.connect(str(sq_path), timeout=15.0)
@@ -5274,12 +5281,25 @@ def create_zen_backup(
         "storage.sqlite",
         "storage.sqlite-wal",
         "storage.sqlite-shm",
+        "storage.sqlite-journal",
+        "permissions.sqlite",
+        "permissions.sqlite-wal",
+        "permissions.sqlite-shm",
+        "permissions.sqlite-journal",
+        "AlternateServices.txt",
         "prefs.js",
         "zen-sessions.jsonlz4",
+        "zen-sessions-backup/clean.jsonlz4",
         "sessionstore.jsonlz4",
         "sessionstore-backups/recovery.jsonlz4",
         "sessionstore-backups/recovery.baklz4",
+        "sessionstore-backups/previous.jsonlz4",
     ]
+    zsb_backup_dir = zen_profile.path / "zen-sessions-backup"
+    if zsb_backup_dir.is_dir():
+        for zsb_f in sorted(zsb_backup_dir.glob("*.jsonlz4")):
+            if zsb_f.is_file():
+                core_files.append(f"zen-sessions-backup/{zsb_f.name}")
     if include_extensions:
         core_files.extend([
             "extensions.json",
@@ -5307,10 +5327,26 @@ def create_zen_backup(
             backed_up_files.append({"name": rel, "existed": False})
 
     ls_backup_records: List[Dict[str, Any]] = []
-    if touched_ls_dir_names:
+    eff_ls_dir_names = set(touched_ls_dir_names)
+    default_root = zen_profile.path / "storage" / "default"
+    if default_root.is_dir():
+        try:
+            for d_cand in default_root.iterdir():
+                if not d_cand.is_dir() or not (d_cand / "cache").is_dir():
+                    continue
+                low_dc = d_cand.name.lower()
+                if (
+                    low_dc.startswith("https+++discord.com")
+                    or low_dc.startswith("https+++discordapp.com")
+                    or "+++ptb.discord.com" in low_dc
+                    or "+++canary.discord.com" in low_dc
+                ):
+                    eff_ls_dir_names.add(d_cand.name)
+        except OSError:
+            pass
+    if eff_ls_dir_names:
         ls_backup_root = backup_dir / "ls_origins"
-        default_root = zen_profile.path / "storage" / "default"
-        for dname in sorted(set(touched_ls_dir_names)):
+        for dname in sorted(eff_ls_dir_names):
             src_dir = default_root / dname
             if src_dir.is_dir():
                 dst_dir = ls_backup_root / dname
@@ -5548,6 +5584,9 @@ def purge_gecko_http_cache2(
                     name=zen_profile_dir.name,
                     path=zen_profile_dir,
                     is_default=True,
+                    cookies_db_path=zen_profile_dir / "cookies.sqlite",
+                    containers_path=zen_profile_dir / "containers.json",
+                    sessions_path=zen_profile_dir / "zen-sessions.jsonlz4",
                     schema_version=16,
                     containers=[],
                     workspaces=[],
@@ -5800,19 +5839,31 @@ def sanitize_gecko_sessionstore_for_domains(
             return False
         idx = max(0, min(int(tab.get("index", 1) or 1) - 1, len(entries) - 1))
         cur_entry = entries[idx] if isinstance(entries[idx], dict) else {}
-        if not _matches_url(cur_entry.get("url")) and not any(
+        cur_matches = bool(_matches_url(cur_entry.get("url")))
+        if not cur_matches and not any(
             isinstance(e, dict) and _matches_url(e.get("url")) for e in entries
         ):
             return False
 
-        target_entry = (
-            cur_entry
-            if _matches_url(cur_entry.get("url"))
-            else next((e for e in reversed(entries) if isinstance(e, dict) and _matches_url(e.get("url"))), cur_entry)
+        if cur_matches:
+            new_entries = [_sanitize_gecko_session_entry_dict(cur_entry)]
+            new_index = 1
+            drop_tab_transient = True
+        else:
+            new_entries = []
+            new_index = 1
+            for e_idx, e_item in enumerate(entries):
+                if e_idx == idx:
+                    new_entries.append(e_item)
+                    new_index = len(new_entries)
+                elif not (isinstance(e_item, dict) and _matches_url(e_item.get("url"))):
+                    new_entries.append(e_item)
+            drop_tab_transient = False
+
+        had_dirty_tab_fields = drop_tab_transient and any(
+            k in tab for k in ("storage", "wireframe", "formdata", "scroll", "presState")
         )
-        clean_entry = _sanitize_gecko_session_entry_dict(target_entry)
-        had_dirty_tab_fields = any(k in tab for k in ("storage", "wireframe", "formdata", "scroll", "presState"))
-        had_dirty_entry = (entries != [clean_entry]) or (tab.get("index") != 1)
+        had_dirty_entry = (entries != new_entries) or (tab.get("index") != new_index)
 
         init_state = tab.get("_zenPinnedInitialState")
         had_dirty_init = False
@@ -5826,23 +5877,43 @@ def sanitize_gecko_sessionstore_for_domains(
             if isinstance(init_state.get("entries"), list) and init_state["entries"]:
                 init_ents = init_state["entries"]
                 if any(isinstance(e, dict) and _matches_url(e.get("url")) for e in init_ents):
-                    last_ie = next((e for e in reversed(init_ents) if isinstance(e, dict) and _matches_url(e.get("url"))), init_ents[-1])
-                    clean_ie = _sanitize_gecko_session_entry_dict(last_ie)
-                    if init_ents != [clean_ie] or any(k in init_state for k in ("storage", "wireframe", "formdata", "scroll", "presState")):
+                    i_idx = max(0, min(int(init_state.get("index", len(init_ents)) or len(init_ents)) - 1, len(init_ents) - 1))
+                    cur_ie = init_ents[i_idx] if isinstance(init_ents[i_idx], dict) else {}
+                    if _matches_url(cur_ie.get("url")):
+                        new_init_ents = [_sanitize_gecko_session_entry_dict(cur_ie)]
+                        new_init_idx = 1
+                        drop_init_transient = True
+                    else:
+                        new_init_ents = []
+                        new_init_idx = 1
+                        for ie_i, ie_obj in enumerate(init_ents):
+                            if ie_i == i_idx:
+                                new_init_ents.append(ie_obj)
+                                new_init_idx = len(new_init_ents)
+                            elif not (isinstance(ie_obj, dict) and _matches_url(ie_obj.get("url"))):
+                                new_init_ents.append(ie_obj)
+                        drop_init_transient = False
+                    if (
+                        init_ents != new_init_ents
+                        or init_state.get("index") != new_init_idx
+                        or (drop_init_transient and any(k in init_state for k in ("storage", "wireframe", "formdata", "scroll", "presState")))
+                    ):
                         had_dirty_init = True
                         if not dry_run:
-                            init_state["entries"] = [clean_ie]
-                            init_state["index"] = 1
-                            for k_drop in ("storage", "wireframe", "formdata", "scroll", "presState"):
-                                init_state.pop(k_drop, None)
+                            init_state["entries"] = new_init_ents
+                            init_state["index"] = new_init_idx
+                            if drop_init_transient:
+                                for k_drop in ("storage", "wireframe", "formdata", "scroll", "presState"):
+                                    init_state.pop(k_drop, None)
 
         if not (had_dirty_tab_fields or had_dirty_entry or had_dirty_init):
             return False
         if not dry_run:
-            tab["entries"] = [clean_entry]
-            tab["index"] = 1
-            for k_drop in ("storage", "wireframe", "formdata", "scroll", "presState"):
-                tab.pop(k_drop, None)
+            tab["entries"] = new_entries
+            tab["index"] = new_index
+            if drop_tab_transient:
+                for k_drop in ("storage", "wireframe", "formdata", "scroll", "presState"):
+                    tab.pop(k_drop, None)
         return True
 
     sanitized_tabs = 0
@@ -5958,6 +6029,7 @@ def rollback_zen_backup(
         for extra_shm in (
             "cookies.sqlite-shm", "cookies.sqlite-journal", "cookies.sqlite-wal",
             "storage.sqlite-shm", "storage.sqlite-journal", "storage.sqlite-wal",
+            "permissions.sqlite-shm", "permissions.sqlite-journal", "permissions.sqlite-wal",
             "storage-sync-v2.sqlite-shm", "storage-sync-v2.sqlite-journal", "storage-sync-v2.sqlite-wal",
         ):
             if extra_shm not in restored_names:
@@ -6358,9 +6430,11 @@ def _simulate_or_write_batches(
         r_tup = (int(row_id), int(existing_ts or 0))
         existing_map[k] = r_tup
         bd = compute_base_domain(str(host or ""))
-        if bd:
-            cid = _extract_user_context_id_from_oa(str(oa or ""))
-            existing_by_cohort.setdefault((cid, bd), {})[k] = r_tup
+        oa_s = str(oa or "")
+        if bd and "privateBrowsingId=" not in oa_s and "firstPartyDomain=" not in oa_s:
+            cid = _extract_user_context_id_from_oa(oa_s)
+            if cid < 0x7FFFFFFF:
+                existing_by_cohort.setdefault((cid, bd), {})[k] = r_tup
         if c_time:
             used_creation_times.add(int(c_time))
 
@@ -7309,7 +7383,7 @@ def encode_blink_v8_firebase_value(obj: Any, record_version: int = 1) -> bytes:
     return bytes(out)
 
 
-def _decode_gecko_partition_key_to_top_site(oa: str) -> str:
+def _decode_gecko_partition_key_to_top_site(oa: str, *, include_port: bool = True) -> str:
     if "partitionKey=" not in oa:
         return ""
     for part in oa.lstrip("^").split("&"):
@@ -7318,7 +7392,18 @@ def _decode_gecko_partition_key_to_top_site(oa: str) -> str:
             if unq.startswith("(") and unq.endswith(")"):
                 items = [x.strip() for x in unq[1:-1].split(",") if x.strip()]
                 if len(items) >= 2 and items[0] in ("http", "https"):
-                    return f"{items[0]}://{items[1]}"
+                    scheme_s = items[0]
+                    host_s = items[1]
+                    if "+" in host_s and not host_s.startswith("["):
+                        host_s = f"[{host_s.replace('+', ':')}]"
+                    elif "+" in host_s:
+                        host_s = host_s.replace("+", ":")
+                    if include_port and len(items) >= 3 and items[2].isdigit():
+                        prt_i = int(items[2])
+                        def_p = 443 if scheme_s == "https" else 80
+                        if prt_i != def_p:
+                            return f"{scheme_s}://{host_s}:{prt_i}"
+                    return f"{scheme_s}://{host_s}"
     return ""
 
 
@@ -7328,7 +7413,12 @@ def _parse_gecko_storage_origin_dir_name(dir_name: str) -> Optional[Tuple[str, i
         return None
     raw_part, _, attr_part = dir_name.partition("^")
     cid = _extract_user_context_id_from_oa("^" + attr_part) if attr_part else 0
-    if "partitionKey=" in attr_part:
+    if (
+        "partitionKey=" in attr_part
+        or "privateBrowsingId=" in attr_part
+        or "firstPartyDomain=" in attr_part
+        or cid >= 0x7FFFFFFF
+    ):
         return None
     scheme, _, host_port = raw_part.partition("+++")
     if not host_port:
@@ -8605,7 +8695,7 @@ def _write_or_sim_chromium_cookies(
     cur.execute(
         f"SELECT rowid, host_key, {part_col}, {xsite_col}, name, path, {scheme_col}, {port_col}, creation_utc, {upd_col} FROM cookies"
     )
-    existing_map: Dict[Tuple[Any, ...], Tuple[int, int, int]] = {}
+    existing_map: Dict[Tuple[Any, ...], Tuple[int, int, int, int, int]] = {}
     existing_by_bd: Dict[str, Dict[Tuple[Any, ...], int]] = {}
     used_creation: Set[int] = set()
 
@@ -8614,12 +8704,14 @@ def _write_or_sim_chromium_cookies(
         tfk_s = str(tfk or "")
         nm_s = str(nm or "")
         pth_s = str(pth or "/")
-        ukey = (hk_s, tfk_s, int(xsite or 0), nm_s, pth_s, int(sch or 0), int(prt or 0)) if has_xsite else (hk_s, tfk_s, nm_s, pth_s)
+        ukey = (hk_s, tfk_s, nm_s, pth_s)
         ts_us = chromium_utc_to_unix_us(int(u_utc or c_utc or 0))
-        existing_map[ukey] = (int(rowid), ts_us, int(c_utc or 0))
-        bd = compute_base_domain(hk_s)
-        if bd:
-            existing_by_bd.setdefault(bd, {})[ukey] = int(rowid)
+        prev_ex = existing_map.get(ukey)
+        if prev_ex is None or ts_us >= prev_ex[1]:
+            existing_map[ukey] = (int(rowid), ts_us, int(c_utc or 0), int(xsite or 0), int(prt or 0))
+            bd = compute_base_domain(hk_s)
+            if bd:
+                existing_by_bd.setdefault(bd, {})[ukey] = int(rowid)
         if c_utc:
             used_creation.add(int(c_utc))
 
@@ -8631,7 +8723,7 @@ def _write_or_sim_chromium_cookies(
         return cand
 
     def _cookie_ukey_and_fields(c: ConvertedCookie) -> Tuple[Tuple[Any, ...], Dict[str, Any]]:
-        top_site = _decode_gecko_partition_key_to_top_site(c.origin_attributes)
+        top_site = _decode_gecko_partition_key_to_top_site(c.origin_attributes, include_port=False)
         top_bd = compute_base_domain(urllib.parse.urlsplit(top_site).hostname or "") if top_site else ""
         xsite_val = 1 if (top_site and top_bd and top_bd != c.base_domain) else 0
         src_scheme = 2 if (c.scheme_map & 2 or c.is_secure) else (1 if (c.scheme_map & 1) else 0)
@@ -8645,8 +8737,9 @@ def _write_or_sim_chromium_cookies(
         has_exp = 0 if is_sess else 1
         exp_chr = 0 if is_sess else (c.expiry_ms * 1000 + CHROMIUM_EPOCH_OFFSET_US)
         la_chr = max(1, c.last_accessed_us + CHROMIUM_EPOCH_OFFSET_US)
-        up_chr = max(1, c.update_time_us + CHROMIUM_EPOCH_OFFSET_US)
-        ukey = (c.host, top_site, xsite_val, c.name, c.path, src_scheme, src_port) if has_xsite else (c.host, top_site, c.name, c.path)
+        t_eff_us = c.update_time_us or c.creation_time_us
+        up_chr = max(1, t_eff_us + CHROMIUM_EPOCH_OFFSET_US)
+        ukey = (c.host, top_site, c.name, c.path)
         fields = {
             "host_key": c.host,
             "top_frame_site_key": top_site,
@@ -8691,7 +8784,7 @@ def _write_or_sim_chromium_cookies(
             bd_decision[bd] = False
         else:
             ex_max = max((existing_map[k][1] for k in ex_uks if k in existing_map), default=0)
-            bd_decision[bd] = inc_max > ex_max
+            bd_decision[bd] = inc_max >= ex_max
 
     quoted_cols = ", ".join(f'"{col}"' for col in col_names)
     placeholders = ", ".join("?" for _ in col_names)
@@ -8737,24 +8830,30 @@ def _write_or_sim_chromium_cookies(
                         new_rid = int(cur.lastrowid or 0)
                     else:
                         new_rid = -1
-                    existing_map[uk] = (new_rid, c.update_time_us, c_chr)
+                    t_store_us = c.update_time_us or c.creation_time_us
+                    existing_map[uk] = (new_rid, t_store_us, c_chr, int(fields["has_cross_site_ancestor"]), int(fields["source_port"]))
                     stats.added += 1
                     stats.domain_counts[bd] = stats.domain_counts.get(bd, 0) + 1
                 else:
-                    rid, _, orig_c_chr = existing
+                    rid, _, orig_c_chr, orig_xsite, orig_prt = existing
                     if conflict_policy == "skip" or (conflict_policy == "newer" and not bd_decision.get(bd, False)):
                         stats.skipped_existing += 1
                         continue
                     enc_blob = encrypt_chromium_cookie_value(target_vault, c.host, c.value, db_version=db_version) if write else b"v10sim"
                     fields["creation_utc"] = orig_c_chr
                     fields["encrypted_value"] = enc_blob
+                    if orig_prt not in (0, 80, 443):
+                        fields["source_port"] = orig_prt
+                    if orig_xsite and fields.get("top_frame_site_key"):
+                        fields["has_cross_site_ancestor"] = orig_xsite
                     if write and rid > 0:
                         upd_vals = [
                             fields[col] if col in fields else (0 if "INT" in str(next(ci[2] for ci in col_infos if ci[1] == col) or "").upper() else "")
                             for col in mut_cols
                         ] + [rid]
                         cur.execute(update_sql, upd_vals)
-                    existing_map[uk] = (rid, c.update_time_us, orig_c_chr)
+                    t_store_us = c.update_time_us or c.creation_time_us
+                    existing_map[uk] = (rid, t_store_us, orig_c_chr, int(fields["has_cross_site_ancestor"]), int(fields["source_port"]))
                     stats.updated += 1
                     stats.domain_counts[bd] = stats.domain_counts.get(bd, 0) + 1
         if write:
@@ -14175,20 +14274,24 @@ def export_sessions_to_bundle_dict(
                         include_session=include_session, strip_waf_cookies=strip_waf_cookies,
                     )
                 ls_out: Dict[str, Dict[str, str]] = {}
+                ls_ts_out: Dict[str, int] = {}
                 fb_out: Dict[str, Dict[str, Dict[str, Any]]] = {}
+                fb_ts_out: Dict[str, int] = {}
                 if include_local_storage:
-                    lsm, _ = read_arc_profile_local_storage(cp.profile_dir, use_cache=False)
+                    lsm, lsm_ts = read_arc_profile_local_storage(cp.profile_dir, use_cache=False)
                     for orig_u, kv in sorted(lsm.items()):
                         oh = (urllib.parse.urlsplit(orig_u).hostname or "").lower()
                         bd = compute_base_domain(oh)
                         if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
                             ls_out[orig_u] = normalize_telegram_web_local_storage(orig_u, kv)
-                    fbm, _ = read_arc_profile_firebase_auth(cp.profile_dir, use_cache=False)
+                            ls_ts_out[orig_u] = int(lsm_ts.get(orig_u, 0))
+                    fbm, fbm_ts = read_arc_profile_firebase_auth(cp.profile_dir, use_cache=False)
                     for orig_u, recs in sorted(fbm.items()):
                         oh = (urllib.parse.urlsplit(orig_u).hostname or "").lower()
                         bd = compute_base_domain(oh)
                         if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
                             fb_out[orig_u] = recs
+                            fb_ts_out[orig_u] = int(fbm_ts.get(orig_u, 0))
                 if cks or ls_out or fb_out:
                     bundle_profiles.append({
                         "id": cp.dir_name,
@@ -14196,7 +14299,9 @@ def export_sessions_to_bundle_dict(
                         "spaces": list(cp.space_names),
                         "cookies": [_serialize_cookie(c) for c in cks],
                         "local_storage": ls_out,
+                        "local_storage_timestamps": ls_ts_out,
                         "firebase_idb": fb_out,
+                        "firebase_idb_timestamps": fb_ts_out,
                     })
     else:
         g_profs = src_ep.gecko_profiles
@@ -14211,31 +14316,75 @@ def export_sessions_to_bundle_dict(
                     include_session=include_session, strip_waf_cookies=strip_waf_cookies,
                 )
             ls_out = {}
+            ls_ts_out = {}
+            ls_by_cid_out: Dict[str, Dict[str, Dict[str, str]]] = {}
+            ls_ts_by_cid_out: Dict[str, Dict[str, int]] = {}
             fb_out = {}
+            fb_ts_out = {}
+            fb_by_cid_out: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
+            fb_ts_by_cid_out: Dict[str, Dict[str, int]] = {}
             if include_local_storage:
-                ls_cid, _ = read_gecko_profile_local_storage(gp.path)
-                for orig_m in ls_cid.values():
+                ls_cid, ls_ts_cid = read_gecko_profile_local_storage(gp.path)
+                for cid in sorted(k for k in ls_cid.keys() if k < 0x7FFFFFFF):
+                    orig_m = ls_cid[cid]
+                    c_map: Dict[str, Dict[str, str]] = {}
+                    c_ts_map: Dict[str, int] = {}
                     for orig_u, kv in sorted(orig_m.items()):
                         oh = (urllib.parse.urlsplit(orig_u).hostname or "").lower()
                         bd = compute_base_domain(oh)
                         if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
-                            ls_out.setdefault(orig_u, {}).update(normalize_telegram_web_local_storage(orig_u, kv))
-                fb_cid, _ = read_gecko_profile_firebase_auth(gp.path)
-                for orig_m in fb_cid.values():
+                            norm_kv = normalize_telegram_web_local_storage(orig_u, kv)
+                            t_val = int((ls_ts_cid.get(cid) or {}).get(orig_u, 0))
+                            c_map[orig_u] = norm_kv
+                            c_ts_map[orig_u] = t_val
+                            if cid == 0 or (orig_u not in (ls_by_cid_out.get("0") or {}) and (orig_u not in ls_out or t_val > ls_ts_out.get(orig_u, -1))):
+                                ls_out[orig_u] = norm_kv
+                                ls_ts_out[orig_u] = t_val
+                    if c_map:
+                        ls_by_cid_out[str(cid)] = c_map
+                        ls_ts_by_cid_out[str(cid)] = c_ts_map
+                fb_cid, fb_ts_cid = read_gecko_profile_firebase_auth(gp.path)
+                for cid in sorted(k for k in fb_cid.keys() if k < 0x7FFFFFFF):
+                    orig_m = fb_cid[cid]
+                    fc_map: Dict[str, Dict[str, Dict[str, Any]]] = {}
+                    fc_ts_map: Dict[str, int] = {}
                     for orig_u, recs in sorted(orig_m.items()):
                         oh = (urllib.parse.urlsplit(orig_u).hostname or "").lower()
                         bd = compute_base_domain(oh)
                         if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
-                            fb_out.setdefault(orig_u, {}).update(recs)
-            if cks or ls_out or fb_out:
-                bundle_profiles.append({
+                            ft_val = int((fb_ts_cid.get(cid) or {}).get(orig_u, 0))
+                            fc_map[orig_u] = recs
+                            fc_ts_map[orig_u] = ft_val
+                            if cid == 0 or (orig_u not in (fb_by_cid_out.get("0") or {}) and (orig_u not in fb_out or ft_val > fb_ts_out.get(orig_u, -1))):
+                                fb_out[orig_u] = recs
+                                fb_ts_out[orig_u] = ft_val
+                    if fc_map:
+                        fb_by_cid_out[str(cid)] = fc_map
+                        fb_ts_by_cid_out[str(cid)] = fc_ts_map
+            if cks or ls_out or fb_out or ls_by_cid_out or fb_by_cid_out:
+                g_entry: Dict[str, Any] = {
                     "id": gp.name,
                     "label": gp.name,
                     "spaces": [w.name for w in gp.workspaces if w.name],
                     "cookies": [_serialize_cookie(c) for c in cks],
                     "local_storage": ls_out,
+                    "local_storage_timestamps": ls_ts_out,
                     "firebase_idb": fb_out,
-                })
+                    "firebase_idb_timestamps": fb_ts_out,
+                }
+                if ls_by_cid_out:
+                    g_entry["local_storage_by_container"] = ls_by_cid_out
+                    g_entry["local_storage_ts_by_container"] = ls_ts_by_cid_out
+                if fb_by_cid_out:
+                    g_entry["firebase_idb_by_container"] = fb_by_cid_out
+                    g_entry["firebase_idb_ts_by_container"] = fb_ts_by_cid_out
+                if gp.containers:
+                    g_entry["containers"] = [
+                        {"user_context_id": ci.user_context_id, "name": ci.name, "icon": ci.icon, "color": ci.color}
+                        for ci in gp.containers
+                        if ci.user_context_id < 0x7FFFFFFF
+                    ]
+                bundle_profiles.append(g_entry)
 
     exported_exts = (
         export_extensions_for_bundle(
@@ -14257,6 +14406,156 @@ def export_sessions_to_bundle_dict(
     if exported_exts:
         out_bundle["extensions"] = exported_exts
     return out_bundle
+
+
+def filter_bundle_dict_for_export(
+    bundle_dict: Dict[str, Any],
+    *,
+    source_profile_filters: Sequence[str] = (),
+    selected_base_domains: Optional[Sequence[str]] = None,
+    include_session: bool = True,
+    include_local_storage: bool = True,
+    include_extensions: bool = False,
+    selected_extension_ids: Optional[Sequence[str]] = None,
+    strip_waf_cookies: bool = True,
+    auto_link_sso: bool = True,
+) -> Dict[str, Any]:
+    low_pf = {str(x).strip().lower() for x in source_profile_filters if str(x).strip()}
+    allowed_bds: Optional[Set[str]] = None
+    if selected_base_domains is not None:
+        allowed_bds = {strip_brackets_and_dots(d) for d in selected_base_domains if strip_brackets_and_dots(d)}
+        if allowed_bds and auto_link_sso:
+            extra_sso: Set[str] = set()
+            for bd_i in list(allowed_bds):
+                extra_sso.update(get_sso_companion_domains(bd_i)[0])
+            allowed_bds.update(extra_sso)
+
+    now_ms = int(time.time() * 1000)
+    filtered_profiles: List[Dict[str, Any]] = []
+    for prof in (bundle_dict.get("profiles") or []):
+        if not isinstance(prof, dict):
+            continue
+        pid = str(prof.get("id") or "Default")
+        plabel = str(prof.get("label") or pid)
+        if low_pf and pid.lower() not in low_pf and plabel.lower() not in low_pf:
+            continue
+        out_cks: List[Dict[str, Any]] = []
+        if allowed_bds is None or len(allowed_bds) > 0:
+            for ck in (prof.get("cookies") or []):
+                if not isinstance(ck, dict):
+                    continue
+                host_s = str(ck.get("host") or "").strip().lower()
+                name_s = str(ck.get("name") or "")
+                bd = compute_base_domain(host_s)
+                if not bd or (allowed_bds is not None and bd not in allowed_bds):
+                    continue
+                if strip_waf_cookies and is_transient_waf_cookie(name_s):
+                    continue
+                exp_ms = int(ck.get("expiry_ms") or 0)
+                if exp_ms <= 0 and not include_session:
+                    continue
+                if exp_ms > 0 and exp_ms <= now_ms:
+                    continue
+                out_cks.append(dict(ck))
+
+        def _filter_origin_dict(orig_map: Any) -> Dict[str, Any]:
+            if not include_local_storage or not isinstance(orig_map, dict):
+                return {}
+            if allowed_bds is not None and len(allowed_bds) == 0:
+                return {}
+            kept: Dict[str, Any] = {}
+            for ou, payload in orig_map.items():
+                oh = (urllib.parse.urlsplit(str(ou)).hostname or "").lower()
+                bd = compute_base_domain(oh)
+                if allowed_bds is None or bd in allowed_bds:
+                    kept[str(ou)] = payload
+            return kept
+
+        out_ls = _filter_origin_dict(prof.get("local_storage"))
+        out_fb = _filter_origin_dict(prof.get("firebase_idb"))
+        raw_ls_ts = prof.get("local_storage_timestamps") or {}
+        raw_fb_ts = prof.get("firebase_idb_timestamps") or {}
+        out_ls_ts = {k: int(raw_ls_ts[k]) for k in out_ls if k in raw_ls_ts}
+        out_fb_ts = {k: int(raw_fb_ts[k]) for k in out_fb if k in raw_fb_ts}
+
+        out_ls_by_c: Dict[str, Any] = {}
+        out_ls_ts_by_c: Dict[str, Any] = {}
+        if include_local_storage and isinstance(prof.get("local_storage_by_container"), dict):
+            raw_ct = prof.get("local_storage_ts_by_container") or {}
+            for cid_k, cm in prof["local_storage_by_container"].items():
+                km = _filter_origin_dict(cm)
+                if km:
+                    out_ls_by_c[str(cid_k)] = km
+                    cts = raw_ct.get(str(cid_k)) or {}
+                    out_ls_ts_by_c[str(cid_k)] = {k: int(cts[k]) for k in km if k in cts}
+
+        out_fb_by_c: Dict[str, Any] = {}
+        out_fb_ts_by_c: Dict[str, Any] = {}
+        if include_local_storage and isinstance(prof.get("firebase_idb_by_container"), dict):
+            raw_fct = prof.get("firebase_idb_ts_by_container") or {}
+            for cid_k, cm in prof["firebase_idb_by_container"].items():
+                km = _filter_origin_dict(cm)
+                if km:
+                    out_fb_by_c[str(cid_k)] = km
+                    fcts = raw_fct.get(str(cid_k)) or {}
+                    out_fb_ts_by_c[str(cid_k)] = {k: int(fcts[k]) for k in km if k in fcts}
+
+        if out_cks or out_ls or out_fb or out_ls_by_c or out_fb_by_c:
+            np_entry: Dict[str, Any] = {
+                "id": pid,
+                "label": plabel,
+                "spaces": list(prof.get("spaces") or []),
+                "cookies": out_cks,
+                "local_storage": out_ls,
+                "firebase_idb": out_fb,
+            }
+            if out_ls_ts:
+                np_entry["local_storage_timestamps"] = out_ls_ts
+            if out_fb_ts:
+                np_entry["firebase_idb_timestamps"] = out_fb_ts
+            if out_ls_by_c:
+                np_entry["local_storage_by_container"] = out_ls_by_c
+                np_entry["local_storage_ts_by_container"] = out_ls_ts_by_c
+            if out_fb_by_c:
+                np_entry["firebase_idb_by_container"] = out_fb_by_c
+                np_entry["firebase_idb_ts_by_container"] = out_fb_ts_by_c
+            if prof.get("containers"):
+                np_entry["containers"] = list(prof["containers"])
+            filtered_profiles.append(np_entry)
+
+    out_b: Dict[str, Any] = {
+        "format": "browser-sessions-bundle",
+        "version": int(bundle_dict.get("version") or 1),
+        "tool_version": TOOL_VERSION,
+        "exported_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "source": dict(bundle_dict.get("source") or {"engine": "bundle", "browser_id": "bundle", "browser_name": "Bundle"}),
+        "profiles": filtered_profiles,
+    }
+    if include_extensions and isinstance(bundle_dict.get("extensions"), list):
+        sel_ext_low = (
+            {str(x).strip().lower() for x in selected_extension_ids if str(x).strip()}
+            if selected_extension_ids is not None
+            else None
+        )
+        kept_exts: List[Dict[str, Any]] = []
+        for b_ext in bundle_dict["extensions"]:
+            if not isinstance(b_ext, dict):
+                continue
+            e_profs = [str(x) for x in (b_ext.get("source_profiles") or ["Default"])]
+            if low_pf and not any(p.lower() in low_pf for p in e_profs):
+                continue
+            if sel_ext_low is not None:
+                cand_keys = {
+                    str(b_ext.get(k) or "").strip().lower()
+                    for k in ("ext_key", "source_id", "crx_id", "gecko_id", "amo_slug", "name")
+                    if b_ext.get(k)
+                }
+                if not (cand_keys & sel_ext_low):
+                    continue
+            kept_exts.append(dict(b_ext))
+        if kept_exts:
+            out_b["extensions"] = kept_exts
+    return out_b
 
 
 def write_session_bundle_file(output_path: Path, bundle_dict: Dict[str, Any], passphrase: Optional[str] = None) -> Path:
@@ -14505,6 +14804,9 @@ def run_universal_session_migration(
     low_pf = {str(x).strip().lower() for x in source_profile_filters if str(x).strip()}
 
     src_units: List[Tuple[str, str, Optional[Path], List[ConvertedCookie], ProfileImportStats, Dict[str, Dict[str, str]], Dict[str, int], Dict[str, Dict[str, Dict[str, Any]]], Dict[str, int]]] = []
+    src_unit_cid_ls: List[Tuple[Dict[int, Dict[str, Dict[str, str]]], Dict[int, Dict[str, int]]]] = []
+    src_unit_cid_fb: List[Tuple[Dict[int, Dict[str, Dict[str, Dict[str, Any]]]], Dict[int, Dict[str, int]]]] = []
+    src_container_names: Dict[int, str] = {}
 
     eff_source_engine: Optional[str] = None
     if bundle_data is not None:
@@ -14516,11 +14818,27 @@ def run_universal_session_migration(
     is_cross_engine_mig = bool(eff_source_engine and eff_source_engine != tgt_ep.engine)
 
     if bundle_data is not None:
+        bundle_default_ts_us = 0
+        raw_exp_at = str(bundle_data.get("exported_at") or "").strip()
+        if raw_exp_at:
+            try:
+                exp_dt = dt.datetime.fromisoformat(raw_exp_at.replace("Z", "+00:00"))
+                bundle_default_ts_us = max(0, int(exp_dt.timestamp() * 1_000_000))
+            except Exception:
+                bundle_default_ts_us = 0
         for prof in bundle_data.get("profiles", []):
             pid = str(prof.get("id") or "Default")
             plabel = str(prof.get("label") or pid)
             if low_pf and pid.lower() not in low_pf and plabel.lower() not in low_pf:
                 continue
+            for c_meta in (prof.get("containers") or []):
+                if isinstance(c_meta, dict):
+                    try:
+                        cm_id = int(c_meta.get("user_context_id") or 0)
+                        if 0 < cm_id < 0x7FFFFFFF and c_meta.get("name"):
+                            src_container_names.setdefault(cm_id, str(c_meta["name"]))
+                    except (TypeError, ValueError):
+                        pass
             st = ProfileImportStats(arc_profile=pid, arc_display_name=plabel, user_context_id=0, container_name="Default")
             cks: List[ConvertedCookie] = []
             raw_cks = prof.get("cookies") or []
@@ -14574,21 +14892,65 @@ def run_universal_session_migration(
                         is_partitioned=(1 if enc_pk else 0), source_profile=pid,
                     ))
             ls_m: Dict[str, Dict[str, str]] = {}
+            ls_t: Dict[str, int] = {}
             fb_m: Dict[str, Dict[str, Dict[str, Any]]] = {}
+            fb_t: Dict[str, int] = {}
+            b_ls_by_cid: Dict[int, Dict[str, Dict[str, str]]] = {}
+            b_ls_ts_by_cid: Dict[int, Dict[str, int]] = {}
+            b_fb_by_cid: Dict[int, Dict[str, Dict[str, Dict[str, Any]]]] = {}
+            b_fb_ts_by_cid: Dict[int, Dict[str, int]] = {}
             if include_local_storage:
+                raw_b_ls_ts = prof.get("local_storage_timestamps") if isinstance(prof.get("local_storage_timestamps"), dict) else {}
+                raw_b_fb_ts = prof.get("firebase_idb_timestamps") if isinstance(prof.get("firebase_idb_timestamps"), dict) else {}
                 for ou, kv in (prof.get("local_storage") or {}).items():
                     oh = (urllib.parse.urlsplit(ou).hostname or "").lower()
                     bd = compute_base_domain(oh)
                     if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
                         ls_m[ou] = normalize_telegram_web_local_storage(ou, dict(kv), st)
+                        ls_t[ou] = int(raw_b_ls_ts.get(ou, bundle_default_ts_us) or 0)
                 for ou, recs in (prof.get("firebase_idb") or {}).items():
                     oh = (urllib.parse.urlsplit(ou).hostname or "").lower()
                     bd = compute_base_domain(oh)
                     if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
                         fb_m[ou] = dict(recs)
-            src_units.append((pid, plabel, None, cks, st, ls_m, {}, fb_m, {}))
+                        fb_t[ou] = int(raw_b_fb_ts.get(ou, bundle_default_ts_us) or 0)
+                if isinstance(prof.get("local_storage_by_container"), dict):
+                    raw_ct_all = prof.get("local_storage_ts_by_container") if isinstance(prof.get("local_storage_ts_by_container"), dict) else {}
+                    for cid_str, cm in prof["local_storage_by_container"].items():
+                        if not str(cid_str).isdigit() or not isinstance(cm, dict):
+                            continue
+                        cid_i = int(cid_str)
+                        if cid_i >= 0x7FFFFFFF:
+                            continue
+                        ct_sub = raw_ct_all.get(str(cid_str)) if isinstance(raw_ct_all.get(str(cid_str)), dict) else {}
+                        for ou, kv in cm.items():
+                            oh = (urllib.parse.urlsplit(ou).hostname or "").lower()
+                            bd = compute_base_domain(oh)
+                            if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
+                                b_ls_by_cid.setdefault(cid_i, {})[ou] = normalize_telegram_web_local_storage(ou, dict(kv), st)
+                                b_ls_ts_by_cid.setdefault(cid_i, {})[ou] = int(ct_sub.get(ou, ls_t.get(ou, bundle_default_ts_us)) or 0)
+                if isinstance(prof.get("firebase_idb_by_container"), dict):
+                    raw_fct_all = prof.get("firebase_idb_ts_by_container") if isinstance(prof.get("firebase_idb_ts_by_container"), dict) else {}
+                    for cid_str, cm in prof["firebase_idb_by_container"].items():
+                        if not str(cid_str).isdigit() or not isinstance(cm, dict):
+                            continue
+                        cid_i = int(cid_str)
+                        if cid_i >= 0x7FFFFFFF:
+                            continue
+                        fct_sub = raw_fct_all.get(str(cid_str)) if isinstance(raw_fct_all.get(str(cid_str)), dict) else {}
+                        for ou, recs in cm.items():
+                            oh = (urllib.parse.urlsplit(ou).hostname or "").lower()
+                            bd = compute_base_domain(oh)
+                            if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
+                                b_fb_by_cid.setdefault(cid_i, {})[ou] = dict(recs)
+                                b_fb_ts_by_cid.setdefault(cid_i, {})[ou] = int(fct_sub.get(ou, fb_t.get(ou, bundle_default_ts_us)) or 0)
+            src_units.append((pid, plabel, None, cks, st, ls_m, ls_t, fb_m, fb_t))
+            src_unit_cid_ls.append((b_ls_by_cid, b_ls_ts_by_cid))
+            src_unit_cid_fb.append((b_fb_by_cid, b_fb_ts_by_cid))
         if not src_units:
             src_units.append(("Default", "Bundle", None, [], ProfileImportStats("Default", "Bundle", 0, "Default"), {}, {}, {}, {}))
+            src_unit_cid_ls.append(({}, {}))
+            src_unit_cid_fb.append(({}, {}))
 
     elif src_ep is not None and src_ep.engine == "chromium":
         c_profs = src_ep.chromium_profiles
@@ -14628,6 +14990,8 @@ def run_universal_session_migration(
                         if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
                             fb_m[ou] = recs
                 src_units.append((cp.dir_name, cp.display_name, cp.profile_dir, cks, st, ls_m, ls_t, fb_m, fb_t))
+                src_unit_cid_ls.append(({}, {}))
+                src_unit_cid_fb.append(({}, {}))
 
     elif src_ep is not None and src_ep.engine == "gecko":
         g_profs = src_ep.gecko_profiles
@@ -14636,6 +15000,9 @@ def run_universal_session_migration(
             if not g_profs:
                 raise MigrationError("未匹配到指定的来源 Firefox/Gecko Profile。", "zen_profile_not_found")
         for gp in g_profs:
+            for ci in gp.containers:
+                if 0 < ci.user_context_id < 0x7FFFFFFF and ci.name:
+                    src_container_names.setdefault(ci.user_context_id, ci.name)
             if include_cookies:
                 cks, st = read_and_convert_gecko_profile_cookies(
                     gp, now_us=now_us, domain_filters=domain_filters,
@@ -14648,27 +15015,46 @@ def run_universal_session_migration(
                 cks = []
                 st = ProfileImportStats(gp.name, gp.name, 0, "Default")
             ls_m, ls_t, fb_m, fb_t = {}, {}, {}, {}
+            g_ls_by_cid: Dict[int, Dict[str, Dict[str, str]]] = {}
+            g_ls_ts_by_cid: Dict[int, Dict[str, int]] = {}
+            g_fb_by_cid: Dict[int, Dict[str, Dict[str, Dict[str, Any]]]] = {}
+            g_fb_ts_by_cid: Dict[int, Dict[str, int]] = {}
             if include_local_storage:
                 ls_cid, ts_cid = read_gecko_profile_local_storage(gp.path)
-                for cid, om in ls_cid.items():
+                for cid in sorted(k for k in ls_cid.keys() if k < 0x7FFFFFFF):
+                    om = ls_cid[cid]
                     for ou, kv in sorted(om.items()):
                         oh = (urllib.parse.urlsplit(ou).hostname or "").lower()
                         bd = compute_base_domain(oh)
                         if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
-                            ls_m[ou] = normalize_telegram_web_local_storage(ou, kv, st)
-                            ls_t[ou] = max(ls_t.get(ou, 0), ts_cid.get(cid, {}).get(ou, 0))
+                            norm_kv = normalize_telegram_web_local_storage(ou, kv, st)
+                            t_val = int((ts_cid.get(cid) or {}).get(ou, 0))
+                            g_ls_by_cid.setdefault(cid, {})[ou] = norm_kv
+                            g_ls_ts_by_cid.setdefault(cid, {})[ou] = t_val
+                            if cid == 0 or (ou not in (g_ls_by_cid.get(0) or {}) and (ou not in ls_m or t_val > ls_t.get(ou, -1))):
+                                ls_m[ou] = norm_kv
+                                ls_t[ou] = t_val
                 fb_cid, fts_cid = read_gecko_profile_firebase_auth(gp.path)
-                for cid, om in fb_cid.items():
+                for cid in sorted(k for k in fb_cid.keys() if k < 0x7FFFFFFF):
+                    om = fb_cid[cid]
                     for ou, recs in sorted(om.items()):
                         oh = (urllib.parse.urlsplit(ou).hostname or "").lower()
                         bd = compute_base_domain(oh)
                         if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
-                            fb_m[ou] = recs
-                            fb_t[ou] = max(fb_t.get(ou, 0), fts_cid.get(cid, {}).get(ou, 0))
+                            ft_val = int((fts_cid.get(cid) or {}).get(ou, 0))
+                            g_fb_by_cid.setdefault(cid, {})[ou] = recs
+                            g_fb_ts_by_cid.setdefault(cid, {})[ou] = ft_val
+                            if cid == 0 or (ou not in (g_fb_by_cid.get(0) or {}) and (ou not in fb_m or ft_val > fb_t.get(ou, -1))):
+                                fb_m[ou] = recs
+                                fb_t[ou] = ft_val
             src_units.append((gp.name, gp.name, gp.path, cks, st, ls_m, ls_t, fb_m, fb_t))
+            src_unit_cid_ls.append((g_ls_by_cid, g_ls_ts_by_cid))
+            src_unit_cid_fb.append((g_fb_by_cid, g_fb_ts_by_cid))
 
     if not src_units and bundle_data is not None:
         src_units.append(("bundle", "会话包", None, [], ProfileImportStats("bundle", "会话包", 0, "Default"), {}, {}, {}, {}))
+        src_unit_cid_ls.append(({}, {}))
+        src_unit_cid_fb.append(({}, {}))
 
     if tgt_ep.engine == "chromium":
         tgt_cp = select_chromium_profile(tgt_ep.chromium_profiles, target_profile_selector)
@@ -14702,6 +15088,14 @@ def run_universal_session_migration(
             st.container_name = f"{tgt_spec.display_name} / {tgt_cp.display_name}"
             for c in cks:
                 waf_bds.add(c.base_domain)
+            for ou_ls in ls_m:
+                bd_ls = compute_base_domain((urllib.parse.urlsplit(ou_ls).hostname or "").lower())
+                if bd_ls:
+                    waf_bds.add(bd_ls)
+            for ou_fb in fb_m:
+                bd_fb = compute_base_domain((urllib.parse.urlsplit(ou_fb).hostname or "").lower())
+                if bd_fb:
+                    waf_bds.add(bd_fb)
             c_batches.append((cks, st))
             c_ls_batches.append(([(ou, kv, int(ls_t.get(ou, 0))) for ou, kv in sorted(ls_m.items())], st))
             fb_list: List[Tuple[str, Dict[str, Dict[str, Any]], int, Optional[Path]]] = []
@@ -14762,7 +15156,7 @@ def run_universal_session_migration(
                 with EphemeralArcKeyVault(tgt_ud, keychain_service=tkc[0], keychain_account=tkc[1], explicit_passphrase=eff_tgt_pw, keychain_candidates=tgt_spec.keychain_services) as tgt_vault:
                     db_ver, verified_tot = apply_cookies_to_chromium(tgt_cp, eff_c_batches, tgt_vault, conflict_policy=conflict_policy, dry_run=dry_run)
 
-            if (strip_waf_cookies or (is_cross_engine_mig and "discord.com" not in preserved_chr_disc_bds)) and (include_cookies or include_local_storage) and (c_batches or c_ls_batches):
+            if (strip_waf_cookies or (is_cross_engine_mig and "discord.com" not in preserved_chr_disc_bds)) and (include_cookies or include_local_storage) and (c_batches or c_ls_batches or c_fb_batches):
                 bds_f = waf_bds if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
                 if strip_waf_cookies:
                     pwaf = purge_chromium_waf_cookies(
@@ -14858,43 +15252,78 @@ def run_universal_session_migration(
     g_fb_batches: List[Tuple[List[Tuple[GeckoOriginSpec, Dict[str, Dict[str, Any]], int]], ProfileImportStats]] = []
     touched_ls: List[str] = []
     waf_cohorts: Set[Tuple[int, str]] = set()
+    used_target_cids: Set[int] = set()
 
-    for _, _, _, cks, st, ls_m, ls_t, fb_m, fb_t in src_units:
+    for unit_idx, (_, _, _, cks, st, ls_m, ls_t, fb_m, fb_t) in enumerate(src_units):
         cid = single_container if single_container is not None else 0
         st.user_context_id = cid
         re_cks: List[ConvertedCookie] = []
         for c in cks:
             eff_cid = single_container if single_container is not None else _extract_user_context_id_from_oa(c.origin_attributes)
+            if 0 < eff_cid < 0x7FFFFFFF:
+                used_target_cids.add(eff_cid)
             pk = format_gecko_partition_key(_decode_gecko_partition_key_to_top_site(c.origin_attributes)) if c.is_partitioned else None
             c2 = dataclasses.replace(c, origin_attributes=build_origin_attributes(eff_cid, pk))
             re_cks.append(c2)
             waf_cohorts.add((eff_cid, c2.base_domain))
         g_batches.append((re_cks, st))
 
+        unit_ls_by_c, unit_ls_ts_by_c = src_unit_cid_ls[unit_idx] if unit_idx < len(src_unit_cid_ls) else ({}, {})
         p_ls: List[Tuple[GeckoOriginSpec, Dict[str, str], int]] = []
-        for ou, kv in sorted(ls_m.items()):
-            spec = build_gecko_origin_spec(ou, cid)
-            if spec:
-                p_ls.append((spec, kv, int(ls_t.get(ou, 0))))
-                touched_ls.append(spec.dir_name)
-                ls_bd = compute_base_domain((urllib.parse.urlsplit(ou).hostname or "").lower())
-                if ls_bd:
-                    waf_cohorts.add((cid, ls_bd))
+        if single_container is None and unit_ls_by_c:
+            for scid, c_om in sorted(unit_ls_by_c.items()):
+                if 0 < scid < 0x7FFFFFFF:
+                    used_target_cids.add(scid)
+                c_ts = unit_ls_ts_by_c.get(scid) or {}
+                for ou, kv in sorted(c_om.items()):
+                    spec = build_gecko_origin_spec(ou, scid)
+                    if spec:
+                        p_ls.append((spec, kv, int(c_ts.get(ou, 0))))
+                        touched_ls.append(spec.dir_name)
+                        ls_bd = compute_base_domain((urllib.parse.urlsplit(ou).hostname or "").lower())
+                        if ls_bd:
+                            waf_cohorts.add((scid, ls_bd))
+        else:
+            for ou, kv in sorted(ls_m.items()):
+                spec = build_gecko_origin_spec(ou, cid)
+                if spec:
+                    p_ls.append((spec, kv, int(ls_t.get(ou, 0))))
+                    touched_ls.append(spec.dir_name)
+                    ls_bd = compute_base_domain((urllib.parse.urlsplit(ou).hostname or "").lower())
+                    if ls_bd:
+                        waf_cohorts.add((cid, ls_bd))
         g_ls_batches.append((p_ls, st))
 
+        unit_fb_by_c, unit_fb_ts_by_c = src_unit_cid_fb[unit_idx] if unit_idx < len(src_unit_cid_fb) else ({}, {})
         p_fb: List[Tuple[GeckoOriginSpec, Dict[str, Dict[str, Any]], int]] = []
-        for ou, recs in sorted(fb_m.items()):
-            spec = build_gecko_origin_spec(ou, cid)
-            if spec:
-                p_fb.append((spec, recs, int(fb_t.get(ou, 0))))
-                touched_ls.append(spec.dir_name)
-                fb_bd = compute_base_domain((urllib.parse.urlsplit(ou).hostname or "").lower())
-                if fb_bd:
-                    waf_cohorts.add((cid, fb_bd))
+        if single_container is None and unit_fb_by_c:
+            for scid, fc_om in sorted(unit_fb_by_c.items()):
+                if 0 < scid < 0x7FFFFFFF:
+                    used_target_cids.add(scid)
+                fc_ts = unit_fb_ts_by_c.get(scid) or {}
+                for ou, recs in sorted(fc_om.items()):
+                    spec = build_gecko_origin_spec(ou, scid)
+                    if spec:
+                        p_fb.append((spec, recs, int(fc_ts.get(ou, 0))))
+                        touched_ls.append(spec.dir_name)
+                        fb_bd = compute_base_domain((urllib.parse.urlsplit(ou).hostname or "").lower())
+                        if fb_bd:
+                            waf_cohorts.add((scid, fb_bd))
+        else:
+            for ou, recs in sorted(fb_m.items()):
+                spec = build_gecko_origin_spec(ou, cid)
+                if spec:
+                    p_fb.append((spec, recs, int(fb_t.get(ou, 0))))
+                    touched_ls.append(spec.dir_name)
+                    fb_bd = compute_base_domain((urllib.parse.urlsplit(ou).hostname or "").lower())
+                    if fb_bd:
+                        waf_cohorts.add((cid, fb_bd))
         g_fb_batches.append((p_fb, st))
         if allowed_bds is not None:
             for bd_item in allowed_bds:
                 waf_cohorts.add((cid, bd_item))
+                for ucid in used_target_cids:
+                    waf_cohorts.add((ucid, bd_item))
 
     g_ext_dirs: List[str] = []
     g_ext_xpis: List[str] = []
@@ -14909,6 +15338,7 @@ def run_universal_session_migration(
         touched_ls.extend(g_ext_dirs)
 
     bk_dir = None
+    g_created_containers: List[ZenContainerInfo] = []
     schema_ver, verified_tot = tgt_zp.schema_version, None
     g_ext_results: List[Dict[str, Any]] = []
     try:
@@ -14922,6 +15352,20 @@ def run_universal_session_migration(
             if not dry_run
             else None
         )
+        if not dry_run and auto_create_containers and used_target_cids and (include_cookies or include_local_storage):
+            synth_c_mappings = [
+                ProfileMapping(
+                    arc_dir_name=f"cid_{ucid}",
+                    arc_display_name=src_container_names.get(ucid, f"Container #{ucid}"),
+                    arc_spaces=[],
+                    user_context_id=ucid,
+                    container_name=src_container_names.get(ucid, f"Container #{ucid}"),
+                    match_reason="preserve_source_gecko_container",
+                    needs_container_creation=True,
+                )
+                for ucid in sorted(used_target_cids)
+            ]
+            g_created_containers = ensure_zen_containers_written(tgt_zp.containers_path, synth_c_mappings)
         preserved_g_disc_bds: Set[str] = set()
         if include_local_storage:
             preserved_g_disc_bds = apply_local_storage_to_zen(
@@ -15018,7 +15462,7 @@ def run_universal_session_migration(
         zen_schema_version=schema_ver,
         expiry_unit="milliseconds (Gecko Schema 16+)" if schema_ver >= 16 else "seconds (Legacy Schema <=15)",
         backup_dir=str(bk_dir) if bk_dir else None,
-        created_containers=[],
+        created_containers=g_created_containers,
         profile_stats=[st for _, st in g_batches],
         verified_target_total=verified_tot,
         target_was_running=was_running,
@@ -18109,8 +18553,20 @@ document.getElementById("btnInvertVis").addEventListener("click", function() {
     if (selectedDomains.has(s.base_domain)) toDisable.push(s.base_domain);
     else toEnable.push(s.base_domain);
   });
+  const disabledSet = new Set(toDisable);
   toDisable.forEach(function(bd) { selectedDomains.delete(bd); });
-  toEnable.forEach(function(bd) { toggleDomainWithSso(bd, true); });
+  const linkSso = document.getElementById("autoLinkSso").checked;
+  toEnable.forEach(function(bd) {
+    selectedDomains.add(bd);
+    if (linkSso) {
+      const entry = allSites.find(function(x) { return x.base_domain === bd; });
+      if (entry && (entry.sso_linked_domains || []).length) {
+        entry.sso_linked_domains.forEach(function(peer) {
+          if (!disabledSet.has(peer)) selectedDomains.add(peer);
+        });
+      }
+    }
+  });
   renderSitesTable();
 });
 document.getElementById("masterCheck").addEventListener("change", function(e) {
@@ -18748,15 +19204,16 @@ def create_gui_http_server(
                 bundle_in = _decode_bundle_obj(raw_bundle_in) if raw_bundle_in else None
                 raw_req_src = req.get("source_browser")
                 raw_req_tgt = req.get("target_browser")
-                if self.path == "/api/scan":
+                req_path = urllib.parse.urlsplit(self.path).path
+                if req_path == "/api/scan":
                     clear_runtime_caches(running_only=not bool(req.get("force_refresh")))
-                eff_source = arc_path if (self.path == "/api/scan" and arc_path) else (raw_req_src or arc_path)
-                eff_target = zen_path if (self.path == "/api/scan" and zen_path) else (raw_req_tgt or zen_path)
+                eff_source = arc_path if (req_path == "/api/scan" and arc_path) else (raw_req_src or arc_path)
+                eff_target = zen_path if (req_path == "/api/scan" and zen_path) else (raw_req_tgt or zen_path)
                 all_choices_cached = discover_all_browser_endpoints()
                 installed_ids = {c["id"] for c in all_choices_cached}
                 viewer_bid = self._resolve_viewer_browser_id(installed_ids)
 
-                if self.path == "/api/scan":
+                if req_path == "/api/scan":
                     if eff_source and not arc_path and not bundle_in:
                         try:
                             resolve_any_endpoint(eff_source, for_source=True, include_storage_counts=False)
@@ -18817,7 +19274,29 @@ def create_gui_http_server(
                     )
                     return s_res, t_res
 
-                if self.path == "/api/job_status":
+                def _safe_gui_zen_profile_arg(ep_obj: Optional[ResolvedEndpoint], raw_prof_sel: Any) -> Optional[str]:
+                    sel_s = str(raw_prof_sel).strip() if raw_prof_sel else ""
+                    if not sel_s:
+                        return None
+                    if ep_obj is not None and ep_obj.engine == "gecko":
+                        try:
+                            select_zen_profile(ep_obj.gecko_profiles, sel_s)
+                        except MigrationError as zp_err:
+                            if zp_err.code == "zen_profile_not_found":
+                                return None
+                            raise
+                    return sel_s
+
+                def _evict_completed_job_locked() -> None:
+                    if len(completed_jobs) < 16:
+                        return
+                    victim = next((k for k, v in completed_jobs.items() if v.get("status") != "running"), None)
+                    if victim is not None:
+                        completed_jobs.pop(victim, None)
+                    elif len(completed_jobs) >= 64:
+                        completed_jobs.pop(next(iter(completed_jobs)), None)
+
+                if req_path == "/api/job_status":
                     jid = str(req.get("job_id") or "")
                     with jobs_lock:
                         j_entry = dict(completed_jobs[jid]) if jid in completed_jobs else None
@@ -18825,7 +19304,7 @@ def create_gui_http_server(
                         self._send_json(200, {"status": "not_found"})
                     else:
                         self._send_json(200, j_entry)
-                elif self.path == "/api/scan":
+                elif req_path == "/api/scan":
                     src_ep, tgt_ep = _resolve_gui_endpoints()
                     all_choices = all_choices_cached
                     src_choices_ranked = discover_all_browser_endpoints(for_source=True)
@@ -18904,11 +19383,21 @@ def create_gui_http_server(
                                 "needs_creation": m.needs_container_creation if m else False,
                             })
                     elif src_ep and src_ep.engine == "gecko":
+                        scan_now_us = int(time.time() * 1_000_000)
                         for gp in src_ep.gecko_profiles:
                             ls_c, _ = read_gecko_profile_local_storage(gp.path)
                             ls_orig_cnt = sum(len(om) for om in ls_c.values())
                             ls_key_cnt = sum(len(kv) for om in ls_c.values() for kv in om.values())
-                            ck_cnt = _quick_sqlite_row_count(gp.cookies_db_path, "moz_cookies") if gp.cookies_db_path.is_file() else 0
+                            if gp.cookies_db_path.is_file():
+                                g_cks_scan, _ = read_and_convert_gecko_profile_cookies(
+                                    gp,
+                                    now_us=scan_now_us,
+                                    include_session=True,
+                                    strip_waf_cookies=False,
+                                )
+                                ck_cnt = len(g_cks_scan)
+                            else:
+                                ck_cnt = 0
                             rows.append({
                                 "dir_name": gp.name, "display_name": gp.name,
                                 "spaces": [w.name for w in gp.workspaces if w.name],
@@ -18936,29 +19425,41 @@ def create_gui_http_server(
                             "rows": rows,
                         },
                     )
-                elif self.path == "/api/sites":
+                elif req_path == "/api/sites":
                     src_ep, tgt_ep = _resolve_gui_endpoints()
+                    eff_zp_arg = _safe_gui_zen_profile_arg(tgt_ep, req.get("zen_profile"))
                     catalog = scan_any_site_catalog(
                         src_ep,
                         source_profile_filters=req.get("arc_profiles") or (),
                         target_ep=tgt_ep,
-                        target_profile_selector=req.get("zen_profile"),
+                        target_profile_selector=eff_zp_arg,
                         bundle_data=bundle_in,
                     )
                     self._send_json(200, {"sites": [dataclasses.asdict(s) for s in catalog]})
-                elif self.path == "/api/extensions":
+                elif req_path == "/api/extensions":
                     src_ep, tgt_ep = _resolve_gui_endpoints()
+                    eff_zp_arg = _safe_gui_zen_profile_arg(tgt_ep, req.get("zen_profile"))
                     ext_cat = scan_any_extension_catalog(
                         src_ep,
                         source_profile_filters=req.get("arc_profiles") or (),
                         target_ep=tgt_ep,
-                        target_profile_selector=req.get("zen_profile"),
+                        target_profile_selector=eff_zp_arg,
                         bundle_data=bundle_in,
                     )
                     self._send_json(200, {"extensions": [dataclasses.asdict(e) for e in ext_cat]})
-                elif self.path == "/api/export":
+                elif req_path == "/api/export":
                     if bundle_in:
-                        b_dict = bundle_in
+                        b_dict = filter_bundle_dict_for_export(
+                            bundle_in,
+                            source_profile_filters=req.get("arc_profiles") or (),
+                            selected_base_domains=req.get("selected_base_domains"),
+                            include_session=bool(req.get("include_session", True)),
+                            include_local_storage=bool(req.get("include_local_storage", True)),
+                            include_extensions=bool(req.get("include_extensions", False)),
+                            selected_extension_ids=req.get("selected_extension_ids"),
+                            strip_waf_cookies=bool(req.get("strip_waf_cookies", True)),
+                            auto_link_sso=bool(req.get("auto_link_sso", True)),
+                        )
                     else:
                         exp_src_ep, _ = _resolve_gui_endpoints()
                         exp_src_sel = eff_source or (exp_src_ep.browser_id if exp_src_ep else None)
@@ -18989,7 +19490,7 @@ def create_gui_http_server(
                     else:
                         safe_b = _encode_bundle_obj(b_dict)
                         self._send_json(200, {"bundle": safe_b, "filename": f"sessions-{bname}-{stamp}.json"})
-                elif self.path == "/api/decode_bundle":
+                elif req_path == "/api/decode_bundle":
                     raw_b64 = str(req.get("raw_b64") or "")
                     if not raw_b64:
                         raise MigrationError("缺少会话包文件数据。", "bundle_invalid")
@@ -19000,7 +19501,7 @@ def create_gui_http_server(
                         passphrase=(str(pw_arg) if pw_arg is not None else None),
                     )
                     self._send_json(200, {"bundle": _encode_bundle_obj(decoded_b)})
-                elif self.path == "/api/import":
+                elif req_path == "/api/import":
                     sel_bds = req.get("selected_base_domains")
                     sel_exts = req.get("selected_extension_ids")
                     inc_ck = req.get("include_cookies")
@@ -19014,6 +19515,7 @@ def create_gui_http_server(
                     do_quit = bool(req.get("quit_zen"))
                     do_relaunch = True if relaunch_flag is None else bool(relaunch_flag)
                     src_ep_pre, tgt_ep_pre = _resolve_gui_endpoints()
+                    eff_zp_imp = _safe_gui_zen_profile_arg(tgt_ep_pre, req.get("zen_profile"))
                     resolved_src_sel = None if bundle_in else (eff_source or (src_ep_pre.browser_id if src_ep_pre else None))
                     resolved_tgt_sel = eff_target or tgt_ep_pre.browser_id
 
@@ -19024,15 +19526,14 @@ def create_gui_http_server(
                         site_cnt = len(sel_bds) if isinstance(sel_bds, list) else 0
                         ext_cnt = len(sel_exts) if (inc_ext and isinstance(sel_exts, list)) else 0
                         with jobs_lock:
-                            if len(completed_jobs) >= 16:
-                                completed_jobs.pop(next(iter(completed_jobs)), None)
+                            _evict_completed_job_locked()
                             completed_jobs[job_id] = {
                                 "status": "running",
                                 "kind": "import",
                                 "target_name": tgt_ep_pre.display_name,
                                 "source_browser": resolved_src_sel,
                                 "target_browser": tgt_ep_pre.browser_id,
-                                "target_profile": req.get("zen_profile"),
+                                "target_profile": eff_zp_imp,
                                 "site_count": site_cnt,
                                 "ext_count": ext_cnt,
                             }
@@ -19043,7 +19544,7 @@ def create_gui_http_server(
                                 r_bg = run_universal_session_migration(
                                     source_selector=resolved_src_sel,
                                     target_selector=resolved_tgt_sel,
-                                    target_profile_selector=req.get("zen_profile"),
+                                    target_profile_selector=eff_zp_imp,
                                     source_profile_filters=req.get("arc_profiles") or (),
                                     bundle_data=bundle_in,
                                     domain_filters=req.get("domains") or (),
@@ -19108,7 +19609,7 @@ def create_gui_http_server(
                     rep = run_universal_session_migration(
                         source_selector=resolved_src_sel,
                         target_selector=resolved_tgt_sel,
-                        target_profile_selector=req.get("zen_profile"),
+                        target_profile_selector=eff_zp_imp,
                         source_profile_filters=req.get("arc_profiles") or (),
                         bundle_data=bundle_in,
                         domain_filters=req.get("domains") or (),
@@ -19147,25 +19648,25 @@ def create_gui_http_server(
                             "has_extension_guide": bool(rep.pending_extension_guide),
                         },
                     )
-                elif self.path == "/api/rollback":
+                elif req_path == "/api/rollback":
                     relaunch_flag = req.get("relaunch_target")
                     do_quit = bool(req.get("quit_zen"))
                     do_relaunch = True if relaunch_flag is None else bool(relaunch_flag)
                     tgt_ep_pre = resolve_any_endpoint(eff_target, prefer_engine=("gecko" if not eff_target else None))
+                    eff_zp_rb = _safe_gui_zen_profile_arg(tgt_ep_pre, req.get("zen_profile"))
 
                     if do_quit and do_relaunch and viewer_bid and tgt_ep_pre.browser_id == viewer_bid:
                         job_id = secrets.token_urlsafe(12)
                         srv_port = int(self.server.server_address[1])
                         reopen_url = f"http://127.0.0.1:{srv_port}/?job={job_id}"
                         with jobs_lock:
-                            if len(completed_jobs) >= 16:
-                                completed_jobs.pop(next(iter(completed_jobs)), None)
+                            _evict_completed_job_locked()
                             completed_jobs[job_id] = {
                                 "status": "running",
                                 "kind": "rollback",
                                 "target_name": tgt_ep_pre.display_name,
                                 "target_browser": tgt_ep_pre.browser_id,
-                                "target_profile": req.get("zen_profile"),
+                                "target_profile": eff_zp_rb,
                             }
 
                         def _bg_rollback() -> None:
@@ -19173,7 +19674,7 @@ def create_gui_http_server(
                             try:
                                 rb_path, rb_rel = rollback_any_target_with_status(
                                     eff_target or tgt_ep_pre.browser_id,
-                                    target_profile_selector=req.get("zen_profile"),
+                                    target_profile_selector=eff_zp_rb,
                                     quit_target=True,
                                     relaunch_target=True,
                                     target_reopen_url=reopen_url,
@@ -19184,7 +19685,7 @@ def create_gui_http_server(
                                         "kind": "rollback",
                                         "target_name": tgt_ep_pre.display_name,
                                         "target_browser": tgt_ep_pre.browser_id,
-                                        "target_profile": req.get("zen_profile"),
+                                        "target_profile": eff_zp_rb,
                                         "restored_from": str(rb_path),
                                         "target_relaunched": rb_rel,
                                     }
@@ -19194,7 +19695,7 @@ def create_gui_http_server(
                                         "status": "error",
                                         "kind": "rollback",
                                         "target_browser": tgt_ep_pre.browser_id,
-                                        "target_profile": req.get("zen_profile"),
+                                        "target_profile": eff_zp_rb,
                                         "error": str(bg_exc),
                                     }
 
@@ -19204,16 +19705,18 @@ def create_gui_http_server(
 
                     restored, did_relaunch = rollback_any_target_with_status(
                         eff_target,
-                        target_profile_selector=req.get("zen_profile"),
+                        target_profile_selector=eff_zp_rb,
                         quit_target=do_quit,
                         relaunch_target=do_relaunch,
                     )
                     clear_runtime_caches()
                     self._send_json(200, {"restored_from": str(restored), "target_relaunched": did_relaunch})
-                elif self.path == "/api/open_target":
+                elif req_path == "/api/open_target":
+                    tgt_ep_open = resolve_any_endpoint(eff_target, prefer_engine=("gecko" if not eff_target else None))
+                    eff_zp_open = _safe_gui_zen_profile_arg(tgt_ep_open, req.get("zen_profile"))
                     bname, ok = open_any_target_browser(
                         eff_target,
-                        target_profile_selector=req.get("zen_profile"),
+                        target_profile_selector=eff_zp_open,
                         launch_hint=req.get("launch_hint"),
                     )
                     if not ok:
