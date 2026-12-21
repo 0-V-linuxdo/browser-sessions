@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 
-TOOL_VERSION = "0.2.14"
+TOOL_VERSION = "0.2.15"
 
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
@@ -3391,17 +3391,22 @@ def normalize_telegram_web_local_storage(
     return out
 
 
-def _expand_waf_cohorts_with_sso(target_cohorts: Optional[Set[Tuple[int, str]]]) -> Optional[Set[Tuple[int, str]]]:
+def _expand_waf_cohorts_with_sso(
+    target_cohorts: Optional[Set[Tuple[int, str]]],
+    exclude_domain_filters: Sequence[str] = (),
+) -> Optional[Set[Tuple[int, str]]]:
     if target_cohorts is None:
         return None
     expanded: Set[Tuple[int, str]] = set()
     for cid, bd in target_cohorts:
-        if not bd:
+        if not bd or (exclude_domain_filters and not domain_matches_filter(bd, (), exclude_domain_filters)):
             continue
         expanded.add((cid, bd))
         expanded.add((0, bd))
         t1, _ = get_sso_companion_domains(bd)
         for peer in t1:
+            if exclude_domain_filters and not domain_matches_filter(peer, (), exclude_domain_filters):
+                continue
             expanded.add((cid, peer))
             expanded.add((0, peer))
     return expanded
@@ -3425,12 +3430,13 @@ def purge_zen_waf_cookies(
     zen_profile: ZenProfileInfo,
     *,
     target_cohorts: Optional[Set[Tuple[int, str]]] = None,
+    exclude_domain_filters: Sequence[str] = (),
     purge_cross_engine_dbind: bool = False,
     dry_run: bool = False,
 ) -> int:
     if not zen_profile.cookies_db_path.is_file():
         return 0
-    expanded_cohorts = _expand_waf_cohorts_with_sso(target_cohorts)
+    expanded_cohorts = _expand_waf_cohorts_with_sso(target_cohorts, exclude_domain_filters=exclude_domain_filters)
     if dry_run:
         with SQLiteSnapshot(zen_profile.cookies_db_path) as snap_db:
             conn = SQLiteSnapshot.connect_readonly(snap_db)
@@ -3446,6 +3452,8 @@ def purge_zen_waf_cookies(
                 continue
             if expanded_cohorts is not None and not _moz_cookie_matches_waf_cohorts(host_s, str(oa or ""), expanded_cohorts):
                 continue
+            if exclude_domain_filters and not domain_matches_filter(host_s, (), exclude_domain_filters):
+                continue
             cnt += 1
         return cnt
 
@@ -3459,6 +3467,8 @@ def purge_zen_waf_cookies(
             if not (is_transient_waf_cookie(nm_s) or (purge_cross_engine_dbind and is_cross_engine_bound_cookie(host_s, nm_s))):
                 continue
             if expanded_cohorts is not None and not _moz_cookie_matches_waf_cohorts(host_s, str(oa or ""), expanded_cohorts):
+                continue
+            if exclude_domain_filters and not domain_matches_filter(host_s, (), exclude_domain_filters):
                 continue
             del_ids.append((int(row_id),))
         if del_ids:
@@ -4598,7 +4608,9 @@ def discover_arc_profiles(arc_root: Path, *, include_storage_counts: bool = True
     if local_state.is_file() and local_state.stat().st_size <= 16 * 1024 * 1024:
         try:
             ls_data = json.loads(local_state.read_text(encoding="utf-8"))
-            info_cache = ls_data.get("profile", {}).get("info_cache", {}) or {}
+            prof_node = ls_data.get("profile") if isinstance(ls_data, dict) else None
+            raw_ic = prof_node.get("info_cache") if isinstance(prof_node, dict) else None
+            info_cache = raw_ic if isinstance(raw_ic, dict) else {}
         except Exception:
             info_cache = {}
 
@@ -4607,8 +4619,17 @@ def discover_arc_profiles(arc_root: Path, *, include_storage_counts: bool = True
     if _is_safe_child_dir(user_data, user_data / "Default"):
         candidates.append(user_data / "Default")
     seen_cands = {c.name for c in candidates}
+    try:
+        raw_children = list(user_data.iterdir())
+    except PermissionError as exc:
+        raise MigrationError(
+            f"系统隐私权限拒绝读取浏览器目录 {user_data}，请在系统隐私设置中授予磁盘访问权限。",
+            "permission_denied",
+        ) from exc
+    except OSError:
+        raw_children = []
     for child in sorted(
-        user_data.iterdir(),
+        raw_children,
         key=lambda p: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", p.name)],
     ):
         if (child.name.startswith("Profile ") or child.name in info_cache) and child.name not in seen_cands and _is_safe_child_dir(user_data, child):
@@ -4795,6 +4816,8 @@ def read_zen_containers_detail(containers_path: Path) -> Tuple[List[ZenContainer
         data = json.loads(containers_path.read_text(encoding="utf-8"))
     except Exception:
         return [], set(), 0
+    if not isinstance(data, dict):
+        return [], set(), 0
 
     out: List[ZenContainerInfo] = []
     reserved_ids: Set[int] = set()
@@ -4804,10 +4827,14 @@ def read_zen_containers_detail(containers_path: Path) -> Tuple[List[ZenContainer
         "user-context-banking": "Banking",
         "user-context-shopping": "Shopping",
     }
-    for ident in data.get("identities", []):
+    raw_idents = data.get("identities")
+    for ident in (raw_idents if isinstance(raw_idents, list) else []):
         if not isinstance(ident, dict):
             continue
-        cid = int(ident.get("userContextId") or 0)
+        try:
+            cid = int(ident.get("userContextId") or 0)
+        except (TypeError, ValueError):
+            continue
         if cid <= 0:
             continue
         reserved_ids.add(cid)
@@ -4829,7 +4856,10 @@ def read_zen_containers_detail(containers_path: Path) -> Tuple[List[ZenContainer
         )
 
     bounded_existing = [cid for cid in reserved_ids if cid < 0x7FFFFFFF]
-    raw_last = int(data.get("lastUserContextId") or 0)
+    try:
+        raw_last = int(data.get("lastUserContextId") or 0)
+    except (TypeError, ValueError):
+        raw_last = 0
     if raw_last >= 0x7FFFFFFF:
         raw_last = 0
     last_id = max([raw_last, 0, *bounded_existing])
@@ -4976,17 +5006,22 @@ def _parse_zen_root(zen_root: Path) -> List[ZenProfileInfo]:
     install_defaults: List[Path] = []
     profiles: List[ZenProfileInfo] = []
 
+    def _resolve_confined_rel_profile(raw_rel: str) -> Optional[Path]:
+        norm = raw_rel.strip().replace("\\", "/")
+        if not norm or norm.startswith("/") or Path(norm).is_absolute():
+            return None
+        cand = zen_root / norm
+        return cand.resolve() if _is_safe_child_dir(zen_root, cand) else None
+
     if installs_ini.is_file():
         icp = configparser.RawConfigParser()
         try:
             icp.read(installs_ini, encoding="utf-8")
             for sec in icp.sections():
                 if icp.has_option(sec, "Default"):
-                    rel = icp.get(sec, "Default").strip().replace("\\", "/")
-                    if rel:
-                        p = (zen_root / rel).resolve()
-                        if p not in install_defaults:
-                            install_defaults.append(p)
+                    p = _resolve_confined_rel_profile(icp.get(sec, "Default"))
+                    if p is not None and p not in install_defaults:
+                        install_defaults.append(p)
         except (configparser.Error, UnicodeDecodeError, OSError):
             pass
 
@@ -4996,21 +5031,26 @@ def _parse_zen_root(zen_root: Path) -> List[ZenProfileInfo]:
             cp.read(ini_path, encoding="utf-8")
             for sec in cp.sections():
                 if sec.startswith("Install") and cp.has_option(sec, "Default"):
-                    rel = cp.get(sec, "Default").strip().replace("\\", "/")
-                    if rel:
-                        p = (zen_root / rel).resolve()
-                        if p not in install_defaults:
-                            install_defaults.append(p)
+                    p = _resolve_confined_rel_profile(cp.get(sec, "Default"))
+                    if p is not None and p not in install_defaults:
+                        install_defaults.append(p)
 
             for sec in cp.sections():
                 if not sec.startswith("Profile") or not cp.has_option(sec, "Path"):
                     continue
                 raw_path = cp.get(sec, "Path").strip()
-                is_rel = cp.get(sec, "IsRelative", fallback="1").strip() == "1"
-                norm_rel = raw_path.replace("\\", "/") if is_rel else raw_path
-                prof_path = (zen_root / norm_rel).resolve() if is_rel else Path(raw_path).expanduser().resolve()
-                if not prof_path.is_dir():
+                if not raw_path:
                     continue
+                is_rel = cp.get(sec, "IsRelative", fallback="1").strip() == "1"
+                if is_rel:
+                    prof_opt = _resolve_confined_rel_profile(raw_path)
+                    if prof_opt is None:
+                        continue
+                    prof_path = prof_opt
+                else:
+                    prof_path = Path(raw_path).expanduser().resolve()
+                    if not prof_path.is_dir():
+                        continue
                 name = cp.get(sec, "Name", fallback=prof_path.name).strip()
                 is_def = (prof_path in install_defaults) or (
                     not install_defaults and cp.get(sec, "Default", fallback="0").strip() == "1"
@@ -5090,6 +5130,7 @@ def build_profile_mappings(
     reserved_ids = set(zen_profile.all_reserved_context_ids)
     next_new_cid = max(zen_profile.last_user_context_id, 0) + 1
     used_cids: Set[int] = set()
+    used_lower_names: Set[str] = {c.name.lower() for c in zen_profile.containers if c.name}
     mappings: List[ProfileMapping] = []
 
     for arc_prof in arc_profiles:
@@ -5151,7 +5192,7 @@ def build_profile_mappings(
         ws_cid_counts: Dict[int, int] = {}
         for sp_name in arc_prof.space_names:
             for ws in workspaces_by_lower_name.get(sp_name.lower(), []):
-                if ws.container_tab_id > 0:
+                if 0 < ws.container_tab_id < 0x7FFFFFFF and ws.container_tab_id not in used_cids:
                     ws_cid_counts[ws.container_tab_id] = ws_cid_counts.get(ws.container_tab_id, 0) + 1
         if ws_cid_counts:
             best_cid = max(ws_cid_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
@@ -5174,7 +5215,7 @@ def build_profile_mappings(
             containers_by_lower_name.get(arc_prof.display_name.lower())
             or containers_by_lower_name.get(arc_prof.dir_name.lower())
         )
-        if matched_container and matched_container.user_context_id not in used_cids:
+        if matched_container and 0 < matched_container.user_context_id < 0x7FFFFFFF and matched_container.user_context_id not in used_cids:
             mappings.append(
                 ProfileMapping(
                     arc_dir_name=arc_prof.dir_name,
@@ -5189,15 +5230,27 @@ def build_profile_mappings(
             continue
 
         if auto_create_containers:
-            while next_new_cid in reserved_ids or next_new_cid in used_cids:
+            while next_new_cid < 0x7FFFFFFF and (next_new_cid in reserved_ids or next_new_cid in used_cids):
                 next_new_cid += 1
-            cid = next_new_cid
-            next_new_cid += 1
+            if next_new_cid >= 0x7FFFFFFF:
+                wrap_cand = next(
+                    (cand for cand in range(1, min(len(reserved_ids) + len(used_cids) + 4, 0x7FFFFFFF)) if cand not in reserved_ids and cand not in used_cids),
+                    0,
+                )
+                if wrap_cand <= 0 or wrap_cand >= 0x7FFFFFFF:
+                    raise MigrationError("目标 Gecko 容器 userContextId 空间已耗尽（上限 2147483646）。", "container_id_overflow")
+                cid = wrap_cand
+            else:
+                cid = next_new_cid
+                next_new_cid += 1
             cname = (
                 arc_prof.display_name
                 if arc_prof.display_name and arc_prof.display_name != arc_prof.dir_name
                 else f"Arc {arc_prof.dir_name}"
             )
+            if cname.lower() in used_lower_names:
+                cname = f"{cname} ({cid})"
+            used_lower_names.add(cname.lower())
             mappings.append(
                 ProfileMapping(
                     arc_dir_name=arc_prof.dir_name,
@@ -5226,23 +5279,41 @@ def build_profile_mappings(
 
 
 def ensure_zen_containers_written(containers_path: Path, mappings: Sequence[ProfileMapping]) -> List[ZenContainerInfo]:
-    needed = [m for m in mappings if m.needs_container_creation and m.user_context_id > 0]
+    needed = [m for m in mappings if m.needs_container_creation and 0 < m.user_context_id < 0x7FFFFFFF]
     if not needed:
         return []
 
+    data: Any = None
     if containers_path.is_file():
-        data = json.loads(containers_path.read_text(encoding="utf-8"))
-    else:
+        try:
+            data = json.loads(containers_path.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
+    if not isinstance(data, dict):
         data = {"version": 5, "lastUserContextId": 0, "identities": []}
 
-    identities = data.setdefault("identities", [])
-    existing_all_ids = {int(i.get("userContextId") or 0) for i in identities if isinstance(i, dict)}
+    raw_idents = data.get("identities")
+    if not isinstance(raw_idents, list):
+        raw_idents = []
+        data["identities"] = raw_idents
+    identities = raw_idents
+
+    def _safe_cid(obj: Dict[str, Any]) -> int:
+        try:
+            return int(obj.get("userContextId") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    existing_all_ids = {_safe_cid(i) for i in identities if isinstance(i, dict) and _safe_cid(i) > 0}
     existing_public_ids = {
-        int(i.get("userContextId") or 0) for i in identities if isinstance(i, dict) and bool(i.get("public", True))
+        _safe_cid(i) for i in identities if isinstance(i, dict) and _safe_cid(i) > 0 and bool(i.get("public", True))
     }
     bounded_existing = [cid for cid in existing_all_ids if cid < 0x7FFFFFFF]
-    raw_last = int(data.get("lastUserContextId") or 0)
-    if raw_last >= 0x7FFFFFFF:
+    try:
+        raw_last = int(data.get("lastUserContextId") or 0)
+    except (TypeError, ValueError):
+        raw_last = 0
+    if raw_last < 0 or raw_last >= 0x7FFFFFFF:
         raw_last = 0
     last_id = max([raw_last, 0, *bounded_existing])
 
@@ -5253,7 +5324,7 @@ def ensure_zen_containers_written(containers_path: Path, mappings: Sequence[Prof
         icon, color = CONTAINER_PALETTE[(m.user_context_id + idx) % len(CONTAINER_PALETTE)]
         if m.user_context_id in existing_all_ids:
             for ident in identities:
-                if isinstance(ident, dict) and int(ident.get("userContextId") or 0) == m.user_context_id:
+                if isinstance(ident, dict) and _safe_cid(ident) == m.user_context_id:
                     ident.update({"public": True, "icon": icon, "color": color, "name": m.container_name})
                     break
         else:
@@ -5267,8 +5338,11 @@ def ensure_zen_containers_written(containers_path: Path, mappings: Sequence[Prof
         created.append(ZenContainerInfo(user_context_id=m.user_context_id, name=m.container_name, icon=icon, color=color, public=True))
 
     data["lastUserContextId"] = last_id
-    tmp_path = containers_path.with_suffix(".json.tmp")
+    containers_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = containers_path.parent / f".{containers_path.name}.tmp-{os.getpid()}"
     tmp_path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    if os.name != "nt":
+        tmp_path.chmod(0o600)
     os.replace(tmp_path, containers_path)
     return created
 
@@ -5303,17 +5377,65 @@ def _find_zen_main_pids() -> List[int]:
     return _find_gecko_main_pids(GECKO_SPECS_BY_ID["zen"])
 
 
+def _parse_gecko_lock_symlink_pid(
+    lock_target: str,
+    spec: Optional[GeckoBrowserSpec] = None,
+    *,
+    verify_comm: bool = False,
+) -> Optional[int]:
+    if ":+" not in lock_target:
+        return None
+    host_part, pid_part = lock_target.rsplit(":+", 1)
+    if not pid_part.isdigit():
+        return None
+    pid_val = int(pid_part)
+    if pid_val <= 1:
+        return None
+    hp_low = host_part.strip().lower()
+    if hp_low and hp_low not in ("127.0.0.1", "::1", "[::1]", "0.0.0.0", "localhost"):
+        try:
+            import socket as _sock
+            local_h = _sock.gethostname().lower()
+            lh_stem = local_h.split(".", 1)[0]
+            local_ips: Set[str] = set()
+            try:
+                local_ips.update(_sock.gethostbyname_ex(local_h)[2])
+            except Exception:
+                pass
+            if hp_low != local_h and hp_low.split(".", 1)[0] != lh_stem and hp_low not in local_ips:
+                return None
+        except Exception:
+            pass
+    if not _is_pid_alive_not_zombie(pid_val):
+        return None
+    if verify_comm and spec is not None and os.name != "nt":
+        try:
+            pr = subprocess.run(["/bin/ps", "-p", str(pid_val), "-o", "comm="], capture_output=True, text=True, timeout=1.5)
+            comm_low = (pr.stdout or "").strip().lower()
+            if comm_low:
+                sfxs = tuple(s.lower() for s in spec.macos_app_suffixes)
+                lprocs = tuple(s.lower() for s in spec.linux_proc_names)
+                gecko_tokens = ("firefox", "zen", "floorp", "librewolf", "waterfox", "gecko", "plugin-container")
+                if not (
+                    any(comm_low.endswith(s) for s in sfxs)
+                    or Path(comm_low).name in lprocs
+                    or any(t in comm_low for t in gecko_tokens)
+                ):
+                    return None
+        except Exception:
+            pass
+    return pid_val
+
+
 def _is_gecko_profile_locked(zen_profile_path: Optional[Path]) -> bool:
     if zen_profile_path is None:
         return False
     lock_symlink = zen_profile_path / "lock"
     if lock_symlink.is_symlink():
         try:
-            target = os.readlink(lock_symlink)
-            if ":+" in target:
-                if _is_pid_alive_not_zombie(int(target.split(":+", 1)[1])):
-                    return True
-        except (ValueError, OSError):
+            if _parse_gecko_lock_symlink_pid(os.readlink(lock_symlink)) is not None:
+                return True
+        except OSError:
             pass
     parentlock = zen_profile_path / ".parentlock"
     if os.name != "nt" and parentlock.is_file():
@@ -5321,15 +5443,87 @@ def _is_gecko_profile_locked(zen_profile_path: Optional[Path]) -> bool:
             import fcntl
             fd = os.open(str(parentlock), os.O_RDWR)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except BlockingIOError:
-                return True
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    return True
+                if sys.platform.startswith("linux"):
+                    try:
+                        lk_probe = struct.pack("hhllh", fcntl.F_WRLCK, 0, 0, 0, 0)
+                        lk_res = fcntl.fcntl(fd, fcntl.F_GETLK, lk_probe)
+                        if struct.unpack("hhllh", lk_res)[0] != fcntl.F_UNLCK:
+                            return True
+                    except Exception:
+                        pass
             finally:
                 os.close(fd)
         except OSError:
             pass
     return False
+
+
+def _gecko_cmdline_has_conflicting_profile(cmd_line: str, resolved_prof: Path) -> bool:
+    m = re.search(r"""(?:^|\s)--?profile(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))""", cmd_line)
+    if not m:
+        return False
+    raw_p = m.group(1) or m.group(2) or m.group(3) or ""
+    if not raw_p:
+        return False
+    try:
+        return Path(raw_p).expanduser().resolve() != resolved_prof
+    except OSError:
+        return False
+
+
+def _find_gecko_pids_for_profile(spec: GeckoBrowserSpec, zen_profile_path: Optional[Path]) -> List[int]:
+    main_pids = _find_gecko_main_pids(spec)
+    if not main_pids or zen_profile_path is None:
+        return main_pids
+    try:
+        resolved_prof = zen_profile_path.expanduser().resolve()
+    except OSError:
+        return main_pids
+    if (resolved_prof / "profiles.ini").is_file() or (resolved_prof / "installs.ini").is_file() or (resolved_prof / "Profiles").is_dir():
+        return main_pids
+    own_lpid: Optional[int] = None
+    own_sym = resolved_prof / "lock"
+    if own_sym.is_symlink():
+        try:
+            own_lpid = _parse_gecko_lock_symlink_pid(os.readlink(own_sym))
+        except OSError:
+            own_lpid = None
+    other_locked_pids: Set[int] = set()
+    try:
+        if resolved_prof.parent.is_dir():
+            for sib in resolved_prof.parent.iterdir():
+                if not sib.is_dir():
+                    continue
+                try:
+                    if sib.resolve() == resolved_prof:
+                        continue
+                    sib_sym = sib / "lock"
+                    if sib_sym.is_symlink():
+                        spid = _parse_gecko_lock_symlink_pid(os.readlink(sib_sym))
+                        if spid is not None:
+                            other_locked_pids.add(spid)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    filtered: List[int] = []
+    for mpid in main_pids:
+        if mpid != own_lpid and mpid in other_locked_pids:
+            continue
+        if os.name != "nt":
+            try:
+                cr = subprocess.run(["/bin/ps", "-p", str(mpid), "-o", "command="], capture_output=True, text=True, timeout=1.5)
+                if _gecko_cmdline_has_conflicting_profile(cr.stdout or "", resolved_prof):
+                    continue
+            except Exception:
+                pass
+        filtered.append(mpid)
+    return filtered
 
 
 def is_zen_running(zen_profile_path: Optional[Path] = None) -> bool:
@@ -5359,7 +5553,7 @@ def is_zen_running(zen_profile_path: Optional[Path] = None) -> bool:
         except Exception:
             return False
 
-    return bool(_find_gecko_main_pids(spec))
+    return bool(_find_gecko_pids_for_profile(spec, zen_profile_path))
 
 
 def _is_pid_alive_not_zombie(pid: int) -> bool:
@@ -5427,12 +5621,11 @@ def _cleanup_dead_gecko_locks(zen_profile_path: Optional[Path]) -> None:
     if lock_sym.is_symlink():
         try:
             target = os.readlink(lock_sym)
+            if _parse_gecko_lock_symlink_pid(target) is not None:
+                return
             if ":+" in target:
-                pid_val = int(target.split(":+", 1)[1])
-                if _is_pid_alive_not_zombie(pid_val):
-                    return
                 lock_sym.unlink(missing_ok=True)
-        except (ValueError, OSError):
+        except OSError:
             pass
 
 
@@ -5444,22 +5637,24 @@ def quit_zen_gracefully(zen_profile_path: Optional[Path] = None, timeout_sec: fl
         else _is_path_under_known_browser_roots("gecko", spec.browser_id, zen_profile_path)
     )
     launch_hint = _capture_running_gecko_launch_hint(spec) if in_known_root else None
+    self_pid = os.getpid()
     if zen_profile_path is not None:
         lock_sym = zen_profile_path / "lock"
         if lock_sym.is_symlink():
             try:
-                target = os.readlink(lock_sym)
-                if ":+" in target:
-                    lpid = int(target.split(":+", 1)[1])
+                lpid = _parse_gecko_lock_symlink_pid(os.readlink(lock_sym), spec, verify_comm=in_known_root)
+                if lpid is not None and lpid > 1 and lpid != self_pid:
                     os.kill(lpid, signal.SIGTERM)
-            except (ValueError, OSError):
+            except OSError:
                 pass
     if in_known_root:
         if os.name == "nt":
             for exe in spec.win_exe_names:
                 subprocess.run(["taskkill", "/IM", exe], capture_output=True, timeout=5)
         else:
-            for pid in _find_gecko_main_pids(spec):
+            for pid in _find_gecko_pids_for_profile(spec, zen_profile_path):
+                if pid <= 1 or pid == self_pid:
+                    continue
                 try:
                     os.kill(pid, signal.SIGTERM)
                 except OSError:
@@ -5476,6 +5671,15 @@ def quit_zen_gracefully(zen_profile_path: Optional[Path] = None, timeout_sec: fl
 
 
 quit_gecko_gracefully = quit_zen_gracefully
+
+
+def _is_discord_gecko_origin_dir_name(dir_name: str) -> bool:
+    base_part = dir_name.lower().split("^", 1)[0]
+    parts = base_part.split("+++", 1)
+    if len(parts) != 2 or parts[0] not in ("http", "https"):
+        return False
+    host_only = parts[1].split("+", 1)[0]
+    return host_only in ("discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com")
 
 
 def create_zen_backup(
@@ -5561,13 +5765,7 @@ def create_zen_backup(
             for d_cand in default_root.iterdir():
                 if not d_cand.is_dir() or not (d_cand / "cache").is_dir():
                     continue
-                low_dc = d_cand.name.lower()
-                if (
-                    low_dc.startswith("https+++discord.com")
-                    or low_dc.startswith("https+++discordapp.com")
-                    or "+++ptb.discord.com" in low_dc
-                    or "+++canary.discord.com" in low_dc
-                ):
+                if _is_discord_gecko_origin_dir_name(d_cand.name):
                     eff_ls_dir_names.add(d_cand.name)
         except OSError:
             pass
@@ -5800,13 +5998,7 @@ def purge_gecko_http_cache2(
             for odir in list(default_storage.iterdir()):
                 if not odir.is_dir():
                     continue
-                low_nm = odir.name.lower()
-                if not (
-                    low_nm.startswith("https+++discord.com")
-                    or low_nm.startswith("https+++discordapp.com")
-                    or "+++ptb.discord.com" in low_nm
-                    or "+++canary.discord.com" in low_nm
-                ):
+                if not _is_discord_gecko_origin_dir_name(odir.name):
                     continue
                 c_sub = odir / "cache"
                 if c_sub.is_dir():
@@ -6082,7 +6274,11 @@ def sanitize_gecko_sessionstore_for_domains(
         entries = tab.get("entries")
         if not isinstance(entries, list) or not entries:
             return False
-        idx = max(0, min(int(tab.get("index", 1) or 1) - 1, len(entries) - 1))
+        try:
+            raw_t_idx = int(tab.get("index", 1) or 1)
+        except (TypeError, ValueError):
+            raw_t_idx = 1
+        idx = max(0, min(raw_t_idx - 1, len(entries) - 1))
         cur_entry = entries[idx] if isinstance(entries[idx], dict) else {}
         cur_matches = bool(_matches_url(cur_entry.get("url")))
         if not cur_matches and not any(
@@ -6128,7 +6324,11 @@ def sanitize_gecko_sessionstore_for_domains(
             if isinstance(init_state.get("entries"), list) and init_state["entries"]:
                 init_ents = init_state["entries"]
                 if any(isinstance(e, dict) and _matches_url(e.get("url")) for e in init_ents):
-                    i_idx = max(0, min(int(init_state.get("index", len(init_ents)) or len(init_ents)) - 1, len(init_ents) - 1))
+                    try:
+                        raw_i_idx = int(init_state.get("index", len(init_ents)) or len(init_ents))
+                    except (TypeError, ValueError):
+                        raw_i_idx = len(init_ents)
+                    i_idx = max(0, min(raw_i_idx - 1, len(init_ents) - 1))
                     cur_ie = init_ents[i_idx] if isinstance(init_ents[i_idx], dict) else {}
                     if _matches_url(cur_ie.get("url")):
                         new_init_ents = [_sanitize_gecko_session_entry_dict(cur_ie)]
@@ -6372,12 +6572,12 @@ def rollback_zen_backup(
                 else:
                     if target_dir.exists():
                         shutil.rmtree(target_dir)
-            for empty_cand in (zen_profile.path / "extensions", default_root, zen_profile.path / "storage"):
-                try:
-                    if empty_cand.is_dir():
-                        empty_cand.rmdir()
-                except OSError:
-                    pass
+        for empty_cand in (zen_profile.path / "extensions", zen_profile.path / "storage" / "default", zen_profile.path / "storage"):
+            try:
+                if empty_cand.is_dir():
+                    empty_cand.rmdir()
+            except OSError:
+                pass
         _cleanup_dead_gecko_locks(zen_profile.path)
         clear_runtime_caches()
         return backup_dir
@@ -7021,6 +7221,8 @@ def _run_chromium_to_gecko_migration(
             t1_peers, _ = get_sso_companion_domains(bd_item)
             sso_extra.update(t1_peers)
         allowed_bds.update(sso_extra)
+    if allowed_bds is not None and exclude_domain_filters:
+        allowed_bds = {bd for bd in allowed_bds if domain_matches_filter(bd, (), exclude_domain_filters)}
 
     mappings = build_profile_mappings(
         arc_profiles,
@@ -7209,14 +7411,17 @@ def _run_chromium_to_gecko_migration(
                 active_cids = {0} | {int(st_b.user_context_id) for _, st_b in batches if 0 <= int(st_b.user_context_id) < 0x7FFFFFFF}
                 for raw_df in expand_domain_filters_with_sso(domain_filters):
                     bd_df = compute_base_domain(raw_df.lstrip("*."))
-                    if bd_df:
+                    if bd_df and domain_matches_filter(bd_df, (), exclude_domain_filters):
                         for ac_id in active_cids:
                             waf_target_cohorts.add((ac_id, bd_df))
+            if exclude_domain_filters:
+                waf_target_cohorts = {(c_i, bd_i) for c_i, bd_i in waf_target_cohorts if domain_matches_filter(bd_i, (), exclude_domain_filters)}
             cohorts_filter = waf_target_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
             if strip_waf_cookies:
                 purged_waf_cnt = purge_zen_waf_cookies(
                     zen_prof,
                     target_cohorts=cohorts_filter,
+                    exclude_domain_filters=exclude_domain_filters,
                     purge_cross_engine_dbind=("discord.com" not in preserved_disc_bds),
                     dry_run=dry_run,
                 )
@@ -7250,11 +7455,12 @@ def _run_chromium_to_gecko_migration(
                 if (allowed_bds is not None or domain_filters or exclude_domain_filters)
                 else None
             )
-            purge_gecko_http_cache2(zen_prof.path, target_base_domains=cache_bds, exclude_base_domains=preserved_disc_bds, dry_run=False)
+            eff_excl_bds = preserved_disc_bds | {compute_base_domain(d.lstrip("*.")) for d in exclude_domain_filters if compute_base_domain(d.lstrip("*."))}
+            purge_gecko_http_cache2(zen_prof.path, target_base_domains=cache_bds, exclude_base_domains=eff_excl_bds, dry_run=False)
             sanitize_gecko_sessionstore_for_domains(
                 zen_prof.path,
                 target_base_domains=cache_bds,
-                exclude_base_domains=preserved_disc_bds,
+                exclude_base_domains=eff_excl_bds,
                 dry_run=False,
             )
             ensure_gecko_proxy_websocket_prefs(zen_prof.path, dry_run=False)
@@ -8897,6 +9103,12 @@ def rollback_chromium_backup(
             for sidecar in (cookie_rel + "-shm", cookie_rel + "-journal", cookie_rel + "-wal"):
                 if cookie_rel in restored_rels and sidecar not in restored_rels:
                     (profile_dir / sidecar).unlink(missing_ok=True)
+        net_dir = profile_dir / "Network"
+        if net_dir.is_dir():
+            try:
+                net_dir.rmdir()
+            except OSError:
+                pass
 
         def _atomic_swap_dir(staged_d: Path, dest_d: Path) -> None:
             dest_d.parent.mkdir(parents=True, exist_ok=True)
@@ -9007,21 +9219,35 @@ def rollback_chromium_backup(
             if drec.get("existed"):
                 sb = _resolve_safe_subpath(backup_dir, str(drec["backup_rel"]), err_label="外部拓展备份源")
                 if drec.get("is_dir"):
-                    if ap.exists():
-                        shutil.rmtree(ap)
-                    if sb.is_dir():
-                        ap.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copytree(sb, ap)
-                elif sb.is_file():
+                    if not sb.is_dir():
+                        raise MigrationError(f"外部拓展目录备份缺失: {sb}", "backup_corrupt")
+                    ap.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_ed_dir = ap.parent / f".{ap.name}.restore-tmp-{os.getpid()}"
+                    if tmp_ed_dir.exists():
+                        shutil.rmtree(tmp_ed_dir)
+                    shutil.copytree(sb, tmp_ed_dir, symlinks=False)
+                    _atomic_swap_dir(tmp_ed_dir, ap)
+                else:
+                    if not sb.is_file():
+                        raise MigrationError(f"外部拓展描述文件备份缺失: {sb}", "backup_corrupt")
                     if hashlib.sha256(sb.read_bytes()).hexdigest() != drec.get("sha256"):
                         raise MigrationError(f"外部拓展描述文件备份校验失败: {sb}", "backup_corrupt")
                     ap.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(sb, ap)
+                    tmp_ed_f = ap.parent / f".{ap.name}.restore-tmp-{os.getpid()}"
+                    shutil.copy2(sb, tmp_ed_f)
+                    if os.name != "nt":
+                        tmp_ed_f.chmod(0o644)
+                    os.replace(tmp_ed_f, ap)
             else:
                 if ap.is_dir():
                     shutil.rmtree(ap, ignore_errors=True)
                 else:
                     ap.unlink(missing_ok=True)
+                if ap.parent.is_dir() and ap.parent.name in ("External Extensions", "Migrated Unpacked Extensions"):
+                    try:
+                        ap.parent.rmdir()
+                    except OSError:
+                        pass
 
         _cleanup_dead_chromium_locks(profile_dir)
         clear_runtime_caches()
@@ -9323,6 +9549,7 @@ def purge_chromium_waf_cookies(
     target_profile: ArcProfileInfo,
     target_domains: Optional[Set[str]] = None,
     *,
+    exclude_domain_filters: Sequence[str] = (),
     purge_cross_engine_dbind: bool = False,
     dry_run: bool = False,
 ) -> int:
@@ -9344,6 +9571,8 @@ def purge_chromium_waf_cookies(
                 continue
             if target_domains is not None and compute_base_domain(hk_s) not in target_domains:
                 continue
+            if exclude_domain_filters and not domain_matches_filter(hk_s, (), exclude_domain_filters):
+                continue
             cnt += 1
         return cnt
 
@@ -9355,6 +9584,7 @@ def purge_chromium_waf_cookies(
             for rid, hk, nm in rows
             if (is_transient_waf_cookie(str(nm or "")) or (purge_cross_engine_dbind and is_cross_engine_bound_cookie(str(hk or ""), str(nm or ""))))
             and (target_domains is None or compute_base_domain(str(hk or "")) in target_domains)
+            and (not exclude_domain_filters or domain_matches_filter(str(hk or ""), (), exclude_domain_filters))
         ]
         if del_ids:
             conn.executemany("DELETE FROM cookies WHERE rowid = ?", [(rid,) for rid in del_ids])
@@ -10713,6 +10943,8 @@ def _chromium_profile_activity_mtime(prof: ArcProfileInfo) -> float:
 
 
 def select_chromium_profile(profiles: Sequence[ArcProfileInfo], selector: Optional[str] = None) -> ArcProfileInfo:
+    if not profiles:
+        raise MigrationError("未找到任何可用的目标 Chromium Profile。", "chromium_profile_not_found")
     if not selector:
         if len(profiles) <= 1:
             return profiles[0]
@@ -10745,7 +10977,8 @@ def select_chromium_profile(profiles: Sequence[ArcProfileInfo], selector: Option
     for p in profiles:
         if needle in p.dir_name.lower() or needle in p.display_name.lower():
             return p
-    return next((p for p in profiles if p.dir_name == "Default"), profiles[0])
+    avail = ", ".join(f"{p.display_name} ({p.dir_name})" for p in profiles)
+    raise MigrationError(f"未找到匹配的 Chromium Profile '{selector}'。可用列表: {avail}", "chromium_profile_not_found")
 
 
 def _collect_target_domain_stats(
@@ -10791,11 +11024,16 @@ def _collect_target_domain_stats(
             except Exception:
                 pass
         ls_by_cid, _ = read_gecko_profile_local_storage(zp.path)
+        t_seen_ls: Dict[str, Set[Tuple[str, str]]] = {}
         for orig_map in ls_by_cid.values():
             for orig_url, kv in orig_map.items():
                 bd = compute_base_domain(urllib.parse.urlsplit(orig_url).hostname or "")
-                if bd:
-                    ls_counts[bd] = ls_counts.get(bd, 0) + len(kv)
+                if bd and isinstance(kv, dict):
+                    s_set = t_seen_ls.setdefault(bd, set())
+                    for k_nm in kv:
+                        s_set.add((orig_url, str(k_nm)))
+        for bd_k, s_set in t_seen_ls.items():
+            ls_counts[bd_k] = len(s_set)
         fb_by_cid, _ = read_gecko_profile_firebase_auth(zp.path)
         for orig_map in fb_by_cid.values():
             for orig_url in orig_map:
@@ -10803,7 +11041,13 @@ def _collect_target_domain_stats(
                 if bd:
                     fb_bds.add(bd)
     else:
-        cp = select_chromium_profile(target_ep.chromium_profiles, target_profile_selector)
+        try:
+            cp = select_chromium_profile(target_ep.chromium_profiles, target_profile_selector)
+        except MigrationError as cp_err:
+            if cp_err.code == "chromium_profile_not_found" and target_profile_selector:
+                cp = select_chromium_profile(target_ep.chromium_profiles, None)
+            else:
+                raise
         if cp.cookies_db_path.is_file():
             try:
                 with SQLiteSnapshot(cp.cookies_db_path) as snap:
@@ -10859,7 +11103,7 @@ def scan_any_site_catalog(
             b = {
                 "hosts": set(), "profiles": set(), "persistent": 0, "session": 0,
                 "partitioned": 0, "expired": 0, "names": set(), "auth_names": set(),
-                "ls_origins": set(), "ls_keys_total": 0, "ls_auth_keys": set(),
+                "ls_origins": set(), "ls_seen_keys": set(), "ls_keys_total": 0, "ls_auth_keys": set(),
                 "max_active_us": 0, "max_update_us": 0, "has_psidts": False,
                 "waf_count": 0, "idb_auth_keys": set(),
                 "nw_up_p": 0, "nw_up_s": 0, "nw_pt_p": 0, "nw_pt_s": 0,
@@ -10935,40 +11179,62 @@ def scan_any_site_catalog(
                         b["auth_names"].add(nm)
                 b[f"{'wf' if is_waf else 'nw'}_{'pt' if is_part else 'up'}_{'s' if is_sess else 'p'}"] += 1
                 up_us = int(ck.get("update_us") or ck.get("creation_us") or 0)
-                b["max_active_us"] = max(b["max_active_us"], up_us)
+                la_us = int(ck.get("last_accessed_us") or 0)
+                b["max_active_us"] = max(b["max_active_us"], up_us, la_us)
                 b["max_update_us"] = max(b["max_update_us"], up_us)
             raw_p_ls_ts = prof.get("local_storage_timestamps") if isinstance(prof.get("local_storage_timestamps"), dict) else {}
             raw_p_fb_ts = prof.get("firebase_idb_timestamps") if isinstance(prof.get("firebase_idb_timestamps"), dict) else {}
-            for orig_url, kv in (prof.get("local_storage") or {}).items():
-                ohost = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
-                bd = compute_base_domain(ohost)
-                if not bd or not isinstance(kv, dict):
-                    continue
-                b = _bucket(bd)
-                b["hosts"].add(ohost)
-                b["profiles"].add(pid)
-                b["ls_origins"].add(orig_url)
-                b["ls_keys_total"] += len(kv)
-                orig_ts_us = int(raw_p_ls_ts.get(orig_url, bundle_exp_us) or 0)
-                b["max_active_us"] = max(b["max_active_us"], orig_ts_us)
-                b["max_update_us"] = max(b["max_update_us"], orig_ts_us)
-                for k_name in kv:
-                    if is_likely_auth_local_storage_key(k_name):
-                        b["ls_auth_keys"].add(k_name)
-            for orig_url, recs in (prof.get("firebase_idb") or {}).items():
-                ohost = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
-                bd = compute_base_domain(ohost)
-                if not bd or not isinstance(recs, dict):
-                    continue
-                b = _bucket(bd)
-                b["hosts"].add(ohost)
-                b["profiles"].add(pid)
-                fb_ts_us = int(raw_p_fb_ts.get(orig_url, bundle_exp_us) or 0)
-                b["max_active_us"] = max(b["max_active_us"], fb_ts_us)
-                b["max_update_us"] = max(b["max_update_us"], fb_ts_us)
-                for fk in recs:
-                    if str(fk).startswith("firebase:authUser:"):
-                        b["idb_auth_keys"].add("firebase:authUser")
+            ls_maps_to_scan: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+            if isinstance(prof.get("local_storage"), dict):
+                ls_maps_to_scan.append((prof["local_storage"], raw_p_ls_ts))
+            if isinstance(prof.get("local_storage_by_container"), dict):
+                raw_lsc_ts = prof.get("local_storage_ts_by_container") if isinstance(prof.get("local_storage_ts_by_container"), dict) else {}
+                for cid_s, cm_d in prof["local_storage_by_container"].items():
+                    if str(cid_s).isdigit() and int(cid_s) < 0x7FFFFFFF and isinstance(cm_d, dict):
+                        ct_d = raw_lsc_ts.get(str(cid_s)) if isinstance(raw_lsc_ts.get(str(cid_s)), dict) else raw_p_ls_ts
+                        ls_maps_to_scan.append((cm_d, ct_d))
+            for ls_src_map, ls_ts_map in ls_maps_to_scan:
+                for orig_url, kv in ls_src_map.items():
+                    ohost = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
+                    bd = compute_base_domain(ohost)
+                    if not bd or not isinstance(kv, dict):
+                        continue
+                    b = _bucket(bd)
+                    b["hosts"].add(ohost)
+                    b["profiles"].add(pid)
+                    b["ls_origins"].add(orig_url)
+                    for k_name in kv:
+                        b["ls_seen_keys"].add((orig_url, str(k_name)))
+                        if is_likely_auth_local_storage_key(k_name):
+                            b["ls_auth_keys"].add(k_name)
+                    b["ls_keys_total"] = len(b["ls_seen_keys"])
+                    orig_ts_us = int(ls_ts_map.get(orig_url, raw_p_ls_ts.get(orig_url, bundle_exp_us)) or 0)
+                    b["max_active_us"] = max(b["max_active_us"], orig_ts_us)
+                    b["max_update_us"] = max(b["max_update_us"], orig_ts_us)
+            fb_maps_to_scan: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+            if isinstance(prof.get("firebase_idb"), dict):
+                fb_maps_to_scan.append((prof["firebase_idb"], raw_p_fb_ts))
+            if isinstance(prof.get("firebase_idb_by_container"), dict):
+                raw_fbc_ts = prof.get("firebase_idb_ts_by_container") if isinstance(prof.get("firebase_idb_ts_by_container"), dict) else {}
+                for cid_s, cm_d in prof["firebase_idb_by_container"].items():
+                    if str(cid_s).isdigit() and int(cid_s) < 0x7FFFFFFF and isinstance(cm_d, dict):
+                        ft_d = raw_fbc_ts.get(str(cid_s)) if isinstance(raw_fbc_ts.get(str(cid_s)), dict) else raw_p_fb_ts
+                        fb_maps_to_scan.append((cm_d, ft_d))
+            for fb_src_map, fb_ts_map in fb_maps_to_scan:
+                for orig_url, recs in fb_src_map.items():
+                    ohost = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
+                    bd = compute_base_domain(ohost)
+                    if not bd or not isinstance(recs, dict):
+                        continue
+                    b = _bucket(bd)
+                    b["hosts"].add(ohost)
+                    b["profiles"].add(pid)
+                    fb_ts_us = int(fb_ts_map.get(orig_url, raw_p_fb_ts.get(orig_url, bundle_exp_us)) or 0)
+                    b["max_active_us"] = max(b["max_active_us"], fb_ts_us)
+                    b["max_update_us"] = max(b["max_update_us"], fb_ts_us)
+                    for fk in recs:
+                        if str(fk).startswith("firebase:authUser:"):
+                            b["idb_auth_keys"].add("firebase:authUser")
 
     elif source_ep is not None and source_ep.engine == "chromium":
         c_profs = source_ep.chromium_profiles
@@ -11066,10 +11332,11 @@ def scan_any_site_catalog(
                     b["hosts"].add(ohost)
                     b["profiles"].add(gp.name)
                     b["ls_origins"].add(orig_url)
-                    b["ls_keys_total"] += len(kv)
                     for k_name in kv:
+                        b["ls_seen_keys"].add((orig_url, str(k_name)))
                         if is_likely_auth_local_storage_key(k_name):
                             b["ls_auth_keys"].add(k_name)
+                    b["ls_keys_total"] = len(b["ls_seen_keys"])
                     ots = ts_by_cid.get(cid, {}).get(orig_url, 0)
                     b["max_active_us"] = max(b["max_active_us"], ots)
                     b["max_update_us"] = max(b["max_update_us"], ots)
@@ -12303,7 +12570,25 @@ def _merge_ext_profile_item(
         1 if prev.get("is_unpacked") else 0,
         _parse_ext_semver_tuple(str(prev.get("version") or "")),
     )
-    winner = dict(item) if item_score > prev_score else dict(prev)
+    if item_score > prev_score:
+        winner, loser = dict(item), prev
+    else:
+        winner, loser = dict(prev), item
+    extra_srcs: List[Dict[str, Any]] = list(winner.get("extra_sources") or [])
+    loser_desc = {
+        "source_engine": loser.get("source_engine"),
+        "source_id": loser.get("source_id"),
+        "profile_dir": loser.get("profile_dir"),
+        "gecko_uuid": loser.get("gecko_uuid"),
+        "bundle_payload": loser.get("bundle_payload"),
+    }
+    if any(loser_desc.get(k) for k in ("profile_dir", "bundle_payload")) and loser_desc not in extra_srcs:
+        extra_srcs.append(loser_desc)
+    for l_ex in (loser.get("extra_sources") or []):
+        if isinstance(l_ex, dict) and l_ex not in extra_srcs:
+            extra_srcs.append(l_ex)
+    if extra_srcs:
+        winner["extra_sources"] = extra_srcs
     winner["source_profiles"] = combined_profs
     winner["enabled"] = comb_en
     winner["allow_incognito"] = comb_inc
@@ -12725,8 +13010,10 @@ def read_gecko_extension_config(
                         ks = str(decode_gecko_idb_key(bytes(k_b)))
                         if fids:
                             fid = str(fids).lstrip(".").split(",")[0].strip()
+                            if not fid:
+                                continue
                             fp = fdir / fid
-                            if not fp.is_file() or fp.is_symlink():
+                            if not fp.is_file() or fp.is_symlink() or not fp.resolve().is_relative_to(fdir.resolve()):
                                 continue
                             if strip_rebuildable_caches and _is_rebuildable_ext_cache_key(addon_id, ks, fp.stat().st_size):
                                 continue
@@ -12757,12 +13044,27 @@ def read_gecko_extension_config(
                         finally:
                             conn.close()
                     for k_b, fids, d_b in s_rows:
-                        raw_sc = (
-                            decompress_snappy_framed((fdir_s / str(fids).lstrip(".").split(",")[0].strip()).read_bytes())
-                            if fids
-                            else snappy_decompress(bytes(d_b))
-                        )
-                        st_obj = decode_spidermonkey_structured_clone(raw_sc)
+                        try:
+                            if fids:
+                                s_fid = str(fids).lstrip(".").split(",")[0].strip()
+                                if not s_fid:
+                                    continue
+                                s_fp = fdir_s / s_fid
+                                if not s_fp.is_file() or s_fp.is_symlink() or not s_fp.resolve().is_relative_to(fdir_s.resolve()):
+                                    continue
+                                raw_sc = decompress_snappy_framed(s_fp.read_bytes())
+                            else:
+                                raw_sdb = bytes(d_b) if d_b is not None else b""
+                                if not raw_sdb:
+                                    continue
+                                raw_sc = (
+                                    raw_sdb
+                                    if (len(raw_sdb) >= 8 and struct.unpack_from("<II", raw_sdb, 0)[1] == SCTAG_HEADER)
+                                    else snappy_decompress(raw_sdb)
+                                )
+                            st_obj = decode_spidermonkey_structured_clone(raw_sc)
+                        except Exception:
+                            continue
                         if isinstance(st_obj, dict):
                             if "id" not in st_obj:
                                 kid = decode_gecko_idb_key(bytes(k_b))
@@ -12790,6 +13092,104 @@ def read_gecko_extension_config(
         "stylus_styles": stylus_styles,
         "config_mtime_us": _path_tree_max_mtime_us(sl_cand, Path(str(sl_cand) + "-wal"), profile_dir / "browser-extension-data" / addon_id / "storage.js"),
     }
+
+
+def _collect_extra_sources_backfill_cfg(
+    item: Dict[str, Any],
+    *,
+    target_origin_pfx: Optional[str] = None,
+    strip_rebuildable_caches: bool = True,
+) -> Dict[str, Any]:
+    out_loc: Dict[str, Any] = {}
+    out_syn: Dict[str, Any] = {}
+    out_els: Dict[str, str] = {}
+    out_sty: List[Dict[str, Any]] = []
+    seen_sty_ids: Set[Any] = set()
+    max_mt = 0
+    for ex in (item.get("extra_sources") or []):
+        if not isinstance(ex, dict):
+            continue
+        ex_eng = str(ex.get("source_engine") or "")
+        ex_sid = str(ex.get("source_id") or item.get("source_id") or "")
+        ex_pfx: Optional[str] = None
+        if isinstance(ex.get("bundle_payload"), dict):
+            bp = ex["bundle_payload"]
+            ecfg = {
+                "storage_local": dict(bp.get("storage_local") or {}),
+                "storage_sync": dict(bp.get("storage_sync") or {}),
+                "ext_local_storage": dict(bp.get("ext_local_storage") or {}),
+                "stylus_styles": list(bp.get("stylus_styles") or []),
+                "config_mtime_us": int(bp.get("config_mtime_us") or 0),
+            }
+            ex_pfx = bp.get("origin_prefix")
+        elif ex_eng == "chromium" and ex.get("profile_dir") and ex_sid:
+            ecfg = read_chromium_extension_config(Path(ex["profile_dir"]), ex_sid, strip_rebuildable_caches=strip_rebuildable_caches)
+            ex_pfx = f"chrome-extension://{ex_sid}/"
+        elif ex_eng == "gecko" and ex.get("profile_dir") and ex_sid:
+            ecfg = read_gecko_extension_config(Path(ex["profile_dir"]), ex_sid, ex.get("gecko_uuid"), strip_rebuildable_caches=strip_rebuildable_caches)
+            ex_pfx = f"moz-extension://{ex['gecko_uuid']}/" if ex.get("gecko_uuid") else None
+        else:
+            continue
+        if target_origin_pfx and ex_pfx and ex_pfx != target_origin_pfx:
+            ecfg["storage_local"] = _rewrite_ext_origin_refs(ecfg["storage_local"], ex_pfx, target_origin_pfx)
+            ecfg["storage_sync"] = _rewrite_ext_origin_refs(ecfg["storage_sync"], ex_pfx, target_origin_pfx)
+            ecfg["stylus_styles"] = _rewrite_ext_origin_refs(ecfg["stylus_styles"], ex_pfx, target_origin_pfx)
+        for k, v in (ecfg.get("storage_local") or {}).items():
+            out_loc.setdefault(k, v)
+        for k, v in (ecfg.get("storage_sync") or {}).items():
+            out_syn.setdefault(k, v)
+        for k, v in (ecfg.get("ext_local_storage") or {}).items():
+            out_els.setdefault(str(k), str(v))
+        for st_o in (ecfg.get("stylus_styles") or []):
+            if isinstance(st_o, dict):
+                sid_v = st_o.get("id")
+                if sid_v is None or sid_v not in seen_sty_ids:
+                    if sid_v is not None:
+                        seen_sty_ids.add(sid_v)
+                    out_sty.append(st_o)
+        max_mt = max(max_mt, int(ecfg.get("config_mtime_us") or 0))
+    return {
+        "storage_local": out_loc,
+        "storage_sync": out_syn,
+        "ext_local_storage": out_els,
+        "stylus_styles": out_sty,
+        "config_mtime_us": max_mt,
+    }
+
+
+def _merge_extra_sources_into_cfg(
+    cfg: Dict[str, Any],
+    item: Dict[str, Any],
+    *,
+    primary_origin_pfx: Optional[str] = None,
+    strip_rebuildable_caches: bool = True,
+) -> None:
+    if not item.get("extra_sources"):
+        return
+    extra = _collect_extra_sources_backfill_cfg(
+        item,
+        target_origin_pfx=primary_origin_pfx,
+        strip_rebuildable_caches=strip_rebuildable_caches,
+    )
+    loc = cfg.setdefault("storage_local", {})
+    for k, v in extra["storage_local"].items():
+        loc.setdefault(k, v)
+    syn = cfg.setdefault("storage_sync", {})
+    for k, v in extra["storage_sync"].items():
+        syn.setdefault(k, v)
+    if "ext_local_storage" in cfg:
+        els = cfg.setdefault("ext_local_storage", {})
+        for k, v in extra["ext_local_storage"].items():
+            els.setdefault(k, v)
+    sty = cfg.setdefault("stylus_styles", [])
+    existing_ids = {s.get("id") for s in sty if isinstance(s, dict) and s.get("id") is not None}
+    for s_o in extra["stylus_styles"]:
+        sid_v = s_o.get("id")
+        if sid_v is None or sid_v not in existing_ids:
+            if sid_v is not None:
+                existing_ids.add(sid_v)
+            sty.append(s_o)
+    cfg["config_mtime_us"] = max(int(cfg.get("config_mtime_us") or 0), int(extra["config_mtime_us"] or 0))
 
 
 def _rewrite_ext_origin_refs(obj: Any, src_origin: Optional[str], dst_origin: Optional[str]) -> Any:
@@ -12859,9 +13259,6 @@ def _sanitize_cross_browser_ext_storage_dict(
 def _bridge_stylus_styles_into_storage_local(storage_local: Dict[str, Any], stylus_styles: Sequence[Dict[str, Any]]) -> int:
     if not stylus_styles:
         return 0
-    existing_style_keys = [k for k in storage_local.keys() if k.startswith("style-")]
-    if existing_style_keys:
-        return 0
     bridged = 0
     for idx, st_obj in enumerate(stylus_styles, 1):
         if not isinstance(st_obj, dict):
@@ -12869,9 +13266,12 @@ def _bridge_stylus_styles_into_storage_local(storage_local: Dict[str, Any], styl
         sid = st_obj.get("id")
         if not isinstance(sid, int) or sid <= 0:
             sid = idx
+        s_key = f"style-{sid}"
+        if s_key in storage_local:
+            continue
         cp = dict(st_obj)
         cp["id"] = sid
-        storage_local[f"style-{sid}"] = cp
+        storage_local[s_key] = cp
         bridged += 1
     if bridged > 0:
         storage_local["dbInChromeStorage"] = True
@@ -13049,7 +13449,7 @@ def _is_safe_gecko_addon_id(gid: Any) -> bool:
         return False
     if not gid or len(gid) > 255 or gid != gid.strip() or gid in (".", ".."):
         return False
-    if any(ch in gid for ch in ("/", "\\", "\x00", "\r", "\n")) or ".." in gid:
+    if any(ch in gid for ch in ("/", "\\", "\x00", "\r", "\n", '"', "'", ";")) or ".." in gid:
         return False
     return True
 
@@ -13360,6 +13760,28 @@ def _transcode_chromium_manifest_for_gecko(
             cur_dl = str(mf.get("default_locale") or "").strip()
             if not cur_dl or cur_dl not in valid_locs:
                 mf["default_locale"] = "en" if "en" in valid_locs else ("zh_CN" if "zh_CN" in valid_locs else valid_locs[0])
+
+    mv_num = int(mf.get("manifest_version") or 2)
+    raw_csp = mf.get("content_security_policy")
+    if mv_num >= 3 and isinstance(raw_csp, str):
+        mf["content_security_policy"] = {"extension_pages": raw_csp}
+    elif mv_num < 3 and isinstance(raw_csp, dict):
+        ep_csp = raw_csp.get("extension_pages")
+        if isinstance(ep_csp, str) and ep_csp.strip():
+            mf["content_security_policy"] = ep_csp
+        else:
+            mf.pop("content_security_policy", None)
+
+    raw_cmds = mf.get("commands")
+    if isinstance(raw_cmds, dict):
+        cmds_c = dict(raw_cmds)
+        if mv_num >= 3 and "_execute_browser_action" in cmds_c:
+            eba = cmds_c.pop("_execute_browser_action")
+            cmds_c.setdefault("_execute_action", eba)
+        elif mv_num < 3 and "_execute_action" in cmds_c:
+            ea = cmds_c.pop("_execute_action")
+            cmds_c.setdefault("_execute_browser_action", ea)
+        mf["commands"] = cmds_c
 
     bss = dict(mf.get("browser_specific_settings") or {})
     g_sub = dict(bss.get("gecko") or {})
@@ -14131,6 +14553,23 @@ def apply_extensions_to_gecko(
             stats.extensions_installed += 1
         else:
             if not dry_run and conflict_policy != "skip":
+                src_ver_t = _parse_ext_semver_tuple(str(item.get("version") or ""))
+                dst_ver_s = str((already_rec or {}).get("version") or (_read_xpi_manifest_dict(xpi_dst).get("version") if xpi_dst.is_file() else "") or "")
+                dst_ver_t = _parse_ext_semver_tuple(dst_ver_s)
+                src_xpi_u = item.get("xpi_path") or local_xpi
+                updated_pkg = False
+                if can_local_repack and item.get("is_unpacked") and (conflict_policy == "overwrite" or src_ver_t >= dst_ver_t):
+                    updated_pkg = _package_unpacked_dir_as_xpi(Path(item["ext_dir"]), gid, xpi_dst)
+                elif src_xpi_u and Path(src_xpi_u).is_file() and src_ver_t > dst_ver_t:
+                    xpi_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_xpi_u, xpi_dst)
+                    if os.name != "nt":
+                        xpi_dst.chmod(0o644)
+                    updated_pkg = True
+                if updated_pkg:
+                    did_touch_xpis_or_state = True
+                    if already_rec is not None and item.get("version"):
+                        already_rec["version"] = str(item["version"])
                 if already_rec is not None:
                     if src_enabled and already_rec.get("userDisabled") and not already_rec.get("appDisabled"):
                         already_rec["userDisabled"] = False
@@ -14264,6 +14703,19 @@ def apply_extensions_to_gecko(
                 d_sy_mt = _path_tree_max_mtime_us(zen_prof.path / "storage-sync-v2.sqlite", zen_prof.path / "storage-sync-v2.sqlite-wal")
                 if d_sy_mt > 0 and s_sy_mt > 0 and s_sy_mt < d_sy_mt:
                     skip_sync_newer = True
+            if item.get("extra_sources"):
+                ex_g = _collect_extra_sources_backfill_cfg(item, target_origin_pfx=f"moz-extension://{uid}/")
+                if not dry_run and ex_g["storage_local"]:
+                    bf_cnt = _write_gecko_webext_storage_local_sqlite(
+                        zen_prof, uid, ex_g["storage_local"], conflict_policy="skip", now_us=now_us, idb_user_ver=idb_ver
+                    )
+                    if bf_cnt > 0:
+                        keys_written_this += bf_cnt
+                        did_touch_storage = True
+                if ex_g["storage_sync"]:
+                    s_sync = dict(s_sync)
+                    for ek_s, ev_s in ex_g["storage_sync"].items():
+                        s_sync.setdefault(ek_s, ev_s)
             if not skip_sync_newer:
                 if s_sync:
                     sync_batch[gid] = _rewrite_ext_origin_refs(s_sync, f"moz-extension://{src_uid}/", f"moz-extension://{uid}/")
@@ -14295,6 +14747,7 @@ def apply_extensions_to_gecko(
             else:
                 cfg = {"storage_local": {}, "storage_sync": {}, "stylus_styles": []}
                 src_origin_pfx = None
+            _merge_extra_sources_into_cfg(cfg, item, primary_origin_pfx=src_origin_pfx)
 
             dst_origin_pfx = f"moz-extension://{uid}/"
             src_is_gecko_cfg = bool(
@@ -14430,7 +14883,7 @@ def apply_extensions_to_gecko(
             pin_widget_ids=pin_widget_ids,
             unpin_widget_ids=unpin_widget_ids,
         )
-        mig_pref_keys = {f'extensions.webextensions.ExtensionStorageIDB.migrated.{gid}' for gid in migrated_Ids}
+        mig_pref_lits = {json.dumps(f"extensions.webextensions.ExtensionStorageIDB.migrated.{gid}", ensure_ascii=False) for gid in migrated_Ids}
         kept_lines: List[str] = []
         for ln in existing_lines:
             if 'user_pref("extensions.webextensions.uuids",' in ln:
@@ -14439,7 +14892,7 @@ def apply_extensions_to_gecko(
                 k in ln for k in ('"extensions.autoDisableScopes"', '"extensions.enabledScopes"', '"extensions.lastAppBuildId"', '"extensions.lastAppVersion"')
             ):
                 continue
-            if any(f'"{mk}"' in ln for mk in mig_pref_keys):
+            if any(ml in ln for ml in mig_pref_lits):
                 continue
             kept_lines.append(ln)
         if did_touch_xpis_or_state:
@@ -14447,7 +14900,8 @@ def apply_extensions_to_gecko(
             kept_lines.append('user_pref("extensions.enabledScopes", 15);')
         kept_lines.append(f'user_pref("extensions.webextensions.uuids", {json.dumps(json.dumps(uuids_map, ensure_ascii=False))});')
         for gid in sorted(set(migrated_Ids)):
-            kept_lines.append(f'user_pref("extensions.webextensions.ExtensionStorageIDB.migrated.{gid}", true);')
+            pref_k_lit = json.dumps(f"extensions.webextensions.ExtensionStorageIDB.migrated.{gid}", ensure_ascii=False)
+            kept_lines.append(f"user_pref({pref_k_lit}, true);")
         tmp_pf = zen_prof.path / f".prefs.js.tmp-{os.getpid()}"
         tmp_pf.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
         if os.name != "nt":
@@ -14691,6 +15145,12 @@ def apply_extensions_to_chromium(
                     keys_w += int(item.get("storage_sync_count") or 0)
                 elif conflict_policy == "overwrite" and d_ses.is_dir():
                     shutil.rmtree(d_ses)
+                if item.get("extra_sources") and not (conflict_policy == "newer" and d_mt_c > 0 and s_mt_c > 0 and s_mt_c < d_mt_c):
+                    ex_c = _collect_extra_sources_backfill_cfg(item, target_origin_pfx=f"chrome-extension://{cid}/")
+                    if ex_c["storage_local"]:
+                        keys_w += _write_chromium_json_leveldb_dir(d_les, ex_c["storage_local"], conflict_policy="skip")
+                    if ex_c["storage_sync"]:
+                        keys_w += _write_chromium_json_leveldb_dir(d_ses, ex_c["storage_sync"], conflict_policy="skip")
                 s_idb_mt = _path_tree_max_mtime_us(
                     src_pdir / "IndexedDB" / f"chrome-extension_{cid}_0.indexeddb.leveldb",
                     src_pdir / "IndexedDB" / f"chrome-extension_{cid}_0.indexeddb.blob",
@@ -14735,6 +15195,7 @@ def apply_extensions_to_chromium(
             else:
                 cfg = {"storage_local": {}, "storage_sync": {}, "ext_local_storage": {}, "stylus_styles": []}
                 src_pfx = None
+            _merge_extra_sources_into_cfg(cfg, item, primary_origin_pfx=src_pfx)
 
             dst_pfx = f"chrome-extension://{cid}/"
             src_is_gecko_chr = bool(
@@ -14962,6 +15423,7 @@ def export_extensions_for_bundle(
             cid, slug, _, _ = _match_extension_to_target(item, "chromium", peer_idx)
             gid = sid
             orig_pfx = f"moz-extension://{item['gecko_uuid']}/" if item.get("gecko_uuid") else None
+        _merge_extra_sources_into_cfg(cfg, item, primary_origin_pfx=orig_pfx, strip_rebuildable_caches=strip_rebuildable_caches)
 
         exported.append({
             "ext_key": sid,
@@ -15630,6 +16092,8 @@ def run_universal_session_migration(
         for bd in list(allowed_bds):
             extra_s.update(get_sso_companion_domains(bd)[0])
         allowed_bds.update(extra_s)
+    if allowed_bds is not None and exclude_domain_filters:
+        allowed_bds = {bd for bd in allowed_bds if domain_matches_filter(bd, (), exclude_domain_filters)}
 
     now_us = int(time.time() * 1_000_000)
     now_ms = now_us // 1000
@@ -16000,11 +16464,14 @@ def run_universal_session_migration(
                     db_ver, verified_tot = apply_cookies_to_chromium(tgt_cp, eff_c_batches, tgt_vault, conflict_policy=conflict_policy, dry_run=dry_run)
 
             if (strip_waf_cookies or (is_cross_engine_mig and "discord.com" not in preserved_chr_disc_bds)) and (include_cookies or include_local_storage) and (c_batches or c_ls_batches or c_fb_batches):
+                if exclude_domain_filters:
+                    waf_bds = {bd for bd in waf_bds if domain_matches_filter(bd, (), exclude_domain_filters)}
                 bds_f = waf_bds if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
                 if strip_waf_cookies:
                     pwaf = purge_chromium_waf_cookies(
                         tgt_cp,
                         target_domains=bds_f,
+                        exclude_domain_filters=exclude_domain_filters,
                         purge_cross_engine_dbind=(is_cross_engine_mig and "discord.com" not in preserved_chr_disc_bds),
                         dry_run=dry_run,
                     )
@@ -16110,12 +16577,33 @@ def run_universal_session_migration(
     waf_cohorts: Set[Tuple[int, str]] = set()
     used_target_cids: Set[int] = set()
 
-    for unit_idx, (_, _, _, cks, st, ls_m, ls_t, fb_m, fb_t) in enumerate(src_units):
-        cid = single_container if single_container is not None else 0
+    low_cmap: Dict[str, int] = {}
+    for cm_k, cm_v in (container_map or {}).items():
+        try:
+            cm_iv = int(cm_v)
+            if 0 <= cm_iv < 0x7FFFFFFF and str(cm_k).strip():
+                low_cmap[str(cm_k).strip().lower()] = cm_iv
+        except (TypeError, ValueError):
+            continue
+
+    def _resolve_mapped_cid(u_pid: str, u_label: str, orig_cid: int) -> int:
+        if single_container is not None:
+            return single_container
+        if low_cmap:
+            sc_name = (src_container_names.get(orig_cid) or "").strip().lower()
+            for cand_k in (f"{u_pid}:{orig_cid}".lower(), str(orig_cid), sc_name, u_pid.strip().lower(), u_label.strip().lower()):
+                if cand_k and cand_k in low_cmap:
+                    return low_cmap[cand_k]
+        return orig_cid
+
+    for unit_idx, (u_pid, u_label, _, cks, st, ls_m, ls_t, fb_m, fb_t) in enumerate(src_units):
+        cid = _resolve_mapped_cid(u_pid, u_label, 0)
+        if 0 < cid < 0x7FFFFFFF:
+            used_target_cids.add(cid)
         st.user_context_id = cid
         re_cks: List[ConvertedCookie] = []
         for c in cks:
-            eff_cid = single_container if single_container is not None else _extract_user_context_id_from_oa(c.origin_attributes)
+            eff_cid = _resolve_mapped_cid(u_pid, u_label, _extract_user_context_id_from_oa(c.origin_attributes))
             if 0 < eff_cid < 0x7FFFFFFF:
                 used_target_cids.add(eff_cid)
             pk = format_gecko_partition_key(_decode_gecko_partition_key_to_top_site(c.origin_attributes)) if c.is_partitioned else None
@@ -16128,17 +16616,18 @@ def run_universal_session_migration(
         p_ls: List[Tuple[GeckoOriginSpec, Dict[str, str], int]] = []
         if single_container is None and unit_ls_by_c:
             for scid, c_om in sorted(unit_ls_by_c.items()):
-                if 0 < scid < 0x7FFFFFFF:
-                    used_target_cids.add(scid)
+                dst_scid = _resolve_mapped_cid(u_pid, u_label, scid)
+                if 0 < dst_scid < 0x7FFFFFFF:
+                    used_target_cids.add(dst_scid)
                 c_ts = unit_ls_ts_by_c.get(scid) or {}
                 for ou, kv in sorted(c_om.items()):
-                    spec = build_gecko_origin_spec(ou, scid)
+                    spec = build_gecko_origin_spec(ou, dst_scid)
                     if spec:
                         p_ls.append((spec, kv, int(c_ts.get(ou, 0))))
                         touched_ls.append(spec.dir_name)
                         ls_bd = compute_base_domain((urllib.parse.urlsplit(ou).hostname or "").lower())
                         if ls_bd:
-                            waf_cohorts.add((scid, ls_bd))
+                            waf_cohorts.add((dst_scid, ls_bd))
         else:
             for ou, kv in sorted(ls_m.items()):
                 spec = build_gecko_origin_spec(ou, cid)
@@ -16154,17 +16643,18 @@ def run_universal_session_migration(
         p_fb: List[Tuple[GeckoOriginSpec, Dict[str, Dict[str, Any]], int]] = []
         if single_container is None and unit_fb_by_c:
             for scid, fc_om in sorted(unit_fb_by_c.items()):
-                if 0 < scid < 0x7FFFFFFF:
-                    used_target_cids.add(scid)
+                dst_fcid = _resolve_mapped_cid(u_pid, u_label, scid)
+                if 0 < dst_fcid < 0x7FFFFFFF:
+                    used_target_cids.add(dst_fcid)
                 fc_ts = unit_fb_ts_by_c.get(scid) or {}
                 for ou, recs in sorted(fc_om.items()):
-                    spec = build_gecko_origin_spec(ou, scid)
+                    spec = build_gecko_origin_spec(ou, dst_fcid)
                     if spec:
                         p_fb.append((spec, recs, int(fc_ts.get(ou, 0))))
                         touched_ls.append(spec.dir_name)
                         fb_bd = compute_base_domain((urllib.parse.urlsplit(ou).hostname or "").lower())
                         if fb_bd:
-                            waf_cohorts.add((scid, fb_bd))
+                            waf_cohorts.add((dst_fcid, fb_bd))
         else:
             for ou, recs in sorted(fb_m.items()):
                 spec = build_gecko_origin_spec(ou, cid)
@@ -16242,14 +16732,17 @@ def run_universal_session_migration(
             if domain_filters and not waf_cohorts:
                 for raw_df in expand_domain_filters_with_sso(domain_filters):
                     bd_df = compute_base_domain(raw_df.lstrip("*."))
-                    if bd_df:
+                    if bd_df and domain_matches_filter(bd_df, (), exclude_domain_filters):
                         for active_cid in ({0} | used_target_cids):
                             waf_cohorts.add((active_cid, bd_df))
+            if exclude_domain_filters:
+                waf_cohorts = {(c_i, bd_i) for c_i, bd_i in waf_cohorts if domain_matches_filter(bd_i, (), exclude_domain_filters)}
             cf = waf_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
             if strip_waf_cookies:
                 pw = purge_zen_waf_cookies(
                     tgt_zp,
                     target_cohorts=cf,
+                    exclude_domain_filters=exclude_domain_filters,
                     purge_cross_engine_dbind=(is_cross_engine_mig and "discord.com" not in preserved_g_disc_bds),
                     dry_run=dry_run,
                 )
@@ -16282,16 +16775,17 @@ def run_universal_session_migration(
                 if (allowed_bds is not None or domain_filters or exclude_domain_filters)
                 else None
             )
+            eff_u_excl_bds = preserved_g_disc_bds | {compute_base_domain(d.lstrip("*.")) for d in exclude_domain_filters if compute_base_domain(d.lstrip("*."))}
             purge_gecko_http_cache2(
                 tgt_zp.path,
                 target_base_domains=u_cache_bds,
-                exclude_base_domains=preserved_g_disc_bds,
+                exclude_base_domains=eff_u_excl_bds,
                 dry_run=False,
             )
             sanitize_gecko_sessionstore_for_domains(
                 tgt_zp.path,
                 target_base_domains=u_cache_bds,
-                exclude_base_domains=preserved_g_disc_bds,
+                exclude_base_domains=eff_u_excl_bds,
                 dry_run=False,
             )
             ensure_gecko_proxy_websocket_prefs(tgt_zp.path, dry_run=False)
@@ -18184,8 +18678,8 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts)
       tr.innerHTML =
         '<td class="mono">' + esc(r.display_name) + " (" + esc(r.dir_name) + ")</td>" +
         "<td>" + esc((r.spaces || []).join(", ") || "—") + "</td>" +
-        '<td class="mono">' + r.total_rows + " (加密 " + r.encrypted_rows + ")</td>" +
-        '<td class="mono">' + (r.ls_origins_count || 0) + " 源 / " + lsCnt + " 键</td>" +
+        '<td class="mono">' + (Number(r.total_rows) || 0) + " (加密 " + (Number(r.encrypted_rows) || 0) + ")</td>" +
+        '<td class="mono">' + (Number(r.ls_origins_count) || 0) + " 源 / " + (Number(lsCnt) || 0) + " 键</td>" +
         '<td class="mono">' + esc(cidLabel) + (r.needs_creation ? " (新建)" : "") + "</td>" +
         "<td>" + esc(r.match_reason) + "</td>";
       mbody.appendChild(tr);
@@ -19168,7 +19662,7 @@ function renderReportPanel(rep, siteCount, extCount) {
       '<div class="metric-box"><div class="metric-label">Local Storage 写入源</div><div class="metric-val mono">' + (t.ls_origins_written || 0) + ' 个源</div></div>' +
       '<div class="metric-box"><div class="metric-label">Firebase IDB 鉴权写入</div><div class="metric-val mono">' + (t.idb_origins_written || 0) + ' 源 (' + (t.idb_records_written || 0) + ' 项)</div></div>' +
       extBoxesHtml +
-      '<div class="metric-box"><div class="metric-label">目标库当前有效 Cookie</div><div class="metric-val mono">' + (rep.verified_target_total != null ? rep.verified_target_total : "未改动/预演") + '</div></div>' +
+      '<div class="metric-box"><div class="metric-label">目标库当前有效 Cookie</div><div class="metric-val mono">' + (rep.verified_target_total != null ? esc(String(rep.verified_target_total)) : "未改动/预演") + '</div></div>' +
     '</div>' +
     extChipsHtml +
     (rep.backup_dir ? ('<div class="cell-sub mono" style="margin-left:0;overflow-wrap:anywhere;word-break:break-all;">备份位置: ' + esc(rep.backup_dir) + '</div>') : '');
@@ -19656,8 +20150,9 @@ document.getElementById("loadBundleBtn").addEventListener("click", function() {
   if (busy || catalogLoading) return;
   document.getElementById("bundleFileInput").click();
 });
-document.getElementById("clearBundleBtn").addEventListener("click", function() {
+document.getElementById("clearBundleBtn").addEventListener("click", async function() {
   if (busy || catalogLoading) return;
+  const prevSnap = [loadedBundleData, loadedBundleName, currentSourceId, currentSourceName, desiredSourceId, initializedSelection, initializedExtSelection, (document.getElementById("sourceBrowser") || {}).value || "", (document.getElementById("clearBundleBtn") || {}).hidden];
   loadedBundleData = null;
   loadedBundleName = "";
   const keepTgt = desiredTargetId || currentTargetId || null;
@@ -19668,10 +20163,7 @@ document.getElementById("clearBundleBtn").addEventListener("click", function() {
   initializedSelection = false;
   initializedExtSelection = false;
   const restoredLabel = lookupBrowserLabelById(restoredSrc, "本地浏览器");
-  if ((restoredSrc && isPersistableBrowserId(restoredSrc)) || (keepTgt && isPersistableBrowserId(keepTgt))) {
-    writeSavedBrowserRoute(restoredSrc || "", keepTgt || "", restoredSrc ? restoredLabel : "", currentTargetName);
-  }
-  refreshAll(keepTgt ? document.getElementById("zenProfile").value : null, restoredSrc, keepTgt, {
+  const ok = await refreshAll(keepTgt ? document.getElementById("zenProfile").value : null, restoredSrc, keepTgt, {
     reason: "正在切回本地来源浏览器" + (restoredSrc ? (" (" + restoredLabel + ")") : "") + "并重新扫描…",
     badgeText: "正在切回本地…",
     dismissReport: true,
@@ -19681,6 +20173,18 @@ document.getElementById("clearBundleBtn").addEventListener("click", function() {
     profilesPlaceholder: "正在读取本地浏览器配置…",
     clearOnFailure: true
   });
+  if (ok) {
+    if ((restoredSrc && isPersistableBrowserId(restoredSrc)) || (keepTgt && isPersistableBrowserId(keepTgt))) {
+      writeSavedBrowserRoute(restoredSrc || "", keepTgt || "", restoredSrc ? restoredLabel : "", currentTargetName);
+    }
+  } else {
+    loadedBundleData = prevSnap[0]; loadedBundleName = prevSnap[1];
+    currentSourceId = prevSnap[2]; currentSourceName = prevSnap[3];
+    desiredSourceId = prevSnap[4]; initializedSelection = prevSnap[5]; initializedExtSelection = prevSnap[6];
+    if (prevSnap[7]) setSelectValueIfPresent("sourceBrowser", prevSnap[7]);
+    const cbEl = document.getElementById("clearBundleBtn");
+    if (cbEl) cbEl.hidden = Boolean(prevSnap[8]);
+  }
 });
 function arrayBufferToBase64(buf) {
   const bytes = new Uint8Array(buf);
@@ -19737,9 +20241,13 @@ document.getElementById("bundleFileInput").addEventListener("change", function(e
       }
       const prevBundleData = loadedBundleData;
       const prevBundleName = loadedBundleName;
+      const prevCurSrc = currentSourceId;
+      const prevCurSrcName = currentSourceName;
       const prevDesiredSrc = desiredSourceId;
       const prevInitSel = initializedSelection;
       const prevInitExt = initializedExtSelection;
+      const prevSrcSelVal = (document.getElementById("sourceBrowser") || {}).value || "";
+      const prevClearHide = Boolean((document.getElementById("clearBundleBtn") || {}).hidden);
       loadedBundleData = parsed;
       loadedBundleName = f.name;
       desiredSourceId = "__bundle__";
@@ -19760,9 +20268,14 @@ document.getElementById("bundleFileInput").addEventListener("change", function(e
       } else {
         loadedBundleData = prevBundleData;
         loadedBundleName = prevBundleName;
+        currentSourceId = prevCurSrc;
+        currentSourceName = prevCurSrcName;
         desiredSourceId = prevDesiredSrc;
         initializedSelection = prevInitSel;
         initializedExtSelection = prevInitExt;
+        if (prevSrcSelVal) setSelectValueIfPresent("sourceBrowser", prevSrcSelVal);
+        const cbEl = document.getElementById("clearBundleBtn");
+        if (cbEl) cbEl.hidden = prevClearHide;
       }
     } catch (err) {
       showNotice("error", "读取会话文件失败: " + err.message);
@@ -20267,6 +20780,13 @@ def create_gui_http_server(
                             if zp_err.code == "zen_profile_not_found":
                                 return None
                             raise
+                    elif ep_obj is not None and ep_obj.engine == "chromium":
+                        try:
+                            select_chromium_profile(ep_obj.chromium_profiles, sel_s)
+                        except MigrationError as cp_err:
+                            if cp_err.code == "chromium_profile_not_found":
+                                return None
+                            raise
                     return sel_s
 
                 def _evict_completed_job_locked() -> None:
@@ -20321,7 +20841,13 @@ def create_gui_http_server(
                             for zp in tgt_ep.gecko_profiles
                         ]
                     else:
-                        sel_cp = select_chromium_profile(tgt_ep.chromium_profiles, req.get("zen_profile"))
+                        try:
+                            sel_cp = select_chromium_profile(tgt_ep.chromium_profiles, req.get("zen_profile"))
+                        except MigrationError as cp_exc:
+                            if cp_exc.code == "chromium_profile_not_found" and req.get("zen_profile"):
+                                sel_cp = select_chromium_profile(tgt_ep.chromium_profiles, None)
+                            else:
+                                raise
                         sel_tgt_path = str(sel_cp.profile_dir)
                         tgt_running = is_chromium_running(tgt_ep.root_path, tgt_ep.chromium_spec)
                         tgt_prof_list = [
@@ -20341,8 +20867,26 @@ def create_gui_http_server(
                             rows.append({
                                 "dir_name": pid, "display_name": str(bp.get("label") or pid),
                                 "spaces": bp.get("spaces") or [], "total_rows": len(bp.get("cookies") or []),
-                                "encrypted_rows": 0, "ls_origins_count": len(bp.get("local_storage") or {}),
-                                "ls_keys_count": sum(len(v) for v in (bp.get("local_storage") or {}).values()),
+                                "encrypted_rows": 0,
+                                "ls_origins_count": len(
+                                    set((bp.get("local_storage") or {}).keys())
+                                    | {
+                                        str(ou_c)
+                                        for ck_s, cm_d in ((bp.get("local_storage_by_container") or {}).items() if isinstance(bp.get("local_storage_by_container"), dict) else ())
+                                        if str(ck_s).isdigit() and int(ck_s) < 0x7FFFFFFF and isinstance(cm_d, dict)
+                                        for ou_c in cm_d
+                                    }
+                                ),
+                                "ls_keys_count": len(
+                                    {(str(ou_b), str(kn_b)) for ou_b, kv_b in (bp.get("local_storage") or {}).items() if isinstance(kv_b, dict) for kn_b in kv_b}
+                                    | {
+                                        (str(ou_c), str(kn_c))
+                                        for ck_s, cm_d in ((bp.get("local_storage_by_container") or {}).items() if isinstance(bp.get("local_storage_by_container"), dict) else ())
+                                        if str(ck_s).isdigit() and int(ck_s) < 0x7FFFFFFF and isinstance(cm_d, dict)
+                                        for ou_c, kv_c in cm_d.items() if isinstance(kv_c, dict)
+                                        for kn_c in kv_c
+                                    }
+                                ),
                                 "user_context_id": 0, "container_name": tgt_ep.display_name,
                                 "match_reason": "从便携会话文件导入", "needs_creation": False,
                             })
@@ -20476,17 +21020,22 @@ def create_gui_http_server(
                         safe_b = _encode_bundle_obj(b_dict)
                         self._send_json(200, {"bundle": safe_b, "filename": f"sessions-{bname}-{stamp}.json"})
                 elif req_path == "/api/decode_bundle":
-                    raw_b64 = re.sub(r"\s+", "", str(req.get("raw_b64") or ""))
+                    raw_b64_in = req.get("raw_b64")
+                    if raw_b64_in is not None and not isinstance(raw_b64_in, str):
+                        raise MigrationError("参数 raw_b64 必须为字符串。", "invalid_args")
+                    raw_b64 = re.sub(r"\s+", "", raw_b64_in or "")
                     if not raw_b64:
                         raise MigrationError("缺少会话包文件数据。", "bundle_invalid")
+                    pw_arg = req.get("passphrase")
+                    if pw_arg is not None and not isinstance(pw_arg, str):
+                        raise MigrationError("参数 passphrase 必须为字符串或 null。", "invalid_args")
                     try:
                         raw_bytes = base64.b64decode(raw_b64, validate=True)
                     except Exception:
                         raise MigrationError("会话包 Base64 数据格式无效或已损坏。", "bundle_invalid")
-                    pw_arg = req.get("passphrase")
                     decoded_b = deserialize_session_bundle_bytes(
                         raw_bytes,
-                        passphrase=(str(pw_arg) if pw_arg is not None else None),
+                        passphrase=pw_arg,
                     )
                     self._send_json(200, {"bundle": _encode_bundle_obj(decoded_b)})
                 elif req_path == "/api/import":
@@ -20548,7 +21097,7 @@ def create_gui_http_server(
                                         bundle_data=bundle_in,
                                         domain_filters=req_domains,
                                         selected_base_domains=sel_bds if sel_bds is not None else None,
-                                        conflict_policy=req.get("conflict_policy") or "overwrite",
+                                        conflict_policy=cp_arg,
                                         include_cookies=True if inc_ck is None else bool(inc_ck),
                                         include_session=bool(req.get("include_session")),
                                         include_local_storage=True if inc_ls is None else bool(inc_ls),
@@ -20557,7 +21106,7 @@ def create_gui_http_server(
                                         install_missing_extensions=inst_miss_ext,
                                         strip_waf_cookies=True if st_waf is None else bool(st_waf),
                                         auto_link_sso=True if lnk_sso is None else bool(lnk_sso),
-                                        partitioned_mode=req.get("partitioned_mode") or "convert",
+                                        partitioned_mode=pm_arg,
                                         dry_run=False,
                                         quit_target=True,
                                         relaunch_target=True,
@@ -20618,7 +21167,7 @@ def create_gui_http_server(
                             bundle_data=bundle_in,
                             domain_filters=req_domains,
                             selected_base_domains=sel_bds if sel_bds is not None else None,
-                            conflict_policy=req.get("conflict_policy") or "overwrite",
+                            conflict_policy=cp_arg,
                             include_cookies=True if inc_ck is None else bool(inc_ck),
                             include_session=bool(req.get("include_session")),
                             include_local_storage=True if inc_ls is None else bool(inc_ls),
@@ -20627,7 +21176,7 @@ def create_gui_http_server(
                             install_missing_extensions=inst_miss_ext,
                             strip_waf_cookies=True if st_waf is None else bool(st_waf),
                             auto_link_sso=True if lnk_sso is None else bool(lnk_sso),
-                            partitioned_mode=req.get("partitioned_mode") or "convert",
+                            partitioned_mode=pm_arg,
                             dry_run=is_dry,
                             quit_target=do_quit,
                             relaunch_target=do_relaunch,

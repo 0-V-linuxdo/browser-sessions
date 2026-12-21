@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.14")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.14")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.15")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.15")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.14", html)
+            self.assertIn("v0.2.15", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.14")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.14")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.15")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.15")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -5967,6 +5967,196 @@ const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_24_v0215_wave7_gecko_lock_isolation_bundle_containers_chromium_scan_and_ext_backfill(self) -> None:
+        import http.client
+        import os
+        import unittest.mock
+
+        # 1. Gecko lock PID/host/comm validation & multi-profile isolation
+        ff_spec = mod.GECKO_SPECS_BY_ID["firefox"]
+        self.assertIsNone(mod._parse_gecko_lock_symlink_pid("127.0.0.1:+-1", ff_spec))
+        self.assertIsNone(mod._parse_gecko_lock_symlink_pid("127.0.0.1:+0", ff_spec))
+        self.assertIsNone(mod._parse_gecko_lock_symlink_pid("127.0.0.1:+1", ff_spec))
+        self.assertIsNone(mod._parse_gecko_lock_symlink_pid(f"remote-nfs-host.example:+{os.getpid()}", ff_spec))
+        if os.name != "nt":
+            self.assertIsNone(mod._parse_gecko_lock_symlink_pid(f"127.0.0.1:+{os.getpid()}", ff_spec, verify_comm=True))
+
+        with tempfile.TemporaryDirectory() as td:
+            g_root = Path(td) / "ff_root"
+            pa = (g_root / "Profiles" / "prof_a").resolve()
+            pb = (g_root / "Profiles" / "prof_b").resolve()
+            outside = (Path(td) / "outside_prof").resolve()
+            pa.mkdir(parents=True)
+            pb.mkdir(parents=True)
+            outside.mkdir(parents=True)
+            (pa / "prefs.js").write_text("", encoding="utf-8")
+            (pb / "prefs.js").write_text("", encoding="utf-8")
+            (outside / "prefs.js").write_text("", encoding="utf-8")
+            (g_root / "profiles.ini").write_text(
+                f"[Profile0]\nName=Escaped\nIsRelative=1\nPath=../../outside_prof\n\n"
+                f"[Profile1]\nName=AbsInRel\nIsRelative=1\nPath={outside}\n\n"
+                f"[Profile2]\nName=SafeA\nIsRelative=1\nPath=Profiles/prof_a\nDefault=1\n",
+                encoding="utf-8",
+            )
+            parsed_g = mod._parse_zen_root(g_root)
+            self.assertEqual([p.name for p in parsed_g], ["SafeA"])
+
+            self.assertTrue(mod._gecko_cmdline_has_conflicting_profile(f'/Applications/Firefox.app/Contents/MacOS/firefox -profile "{pa}"', pb))
+            self.assertFalse(mod._gecko_cmdline_has_conflicting_profile(f'/Applications/Firefox.app/Contents/MacOS/firefox -profile "{pb}"', pb))
+            os.symlink(f"127.0.0.1:+{os.getpid()}", str(pa / "lock"))
+            with unittest.mock.patch.object(mod, "_find_gecko_main_pids", return_value=[os.getpid()]):
+                self.assertEqual(mod._find_gecko_pids_for_profile(ff_spec, pb), [])
+                self.assertEqual(mod._find_gecko_pids_for_profile(ff_spec, pa), [os.getpid()])
+
+        # 2. Discord host-boundary check & container wrap-around
+        self.assertTrue(mod._is_discord_gecko_origin_dir_name("https+++discord.com^userContextId=2"))
+        self.assertTrue(mod._is_discord_gecko_origin_dir_name("https+++discord.com+8443"))
+        self.assertFalse(mod._is_discord_gecko_origin_dir_name("https+++discord.com.evil.com"))
+
+        zp_wrap = mod.ZenProfileInfo(
+            name="wrap", path=self.zen_prof_dir, is_default=True,
+            cookies_db_path=self.zen_prof_dir / "cookies.sqlite",
+            containers_path=self.zen_prof_dir / "containers.json",
+            sessions_path=self.zen_prof_dir / "zen-sessions.jsonlz4",
+            schema_version=16, containers=[], all_reserved_context_ids={1},
+            last_user_context_id=0x7FFFFFFE, workspaces=[],
+        )
+        ap_stub = mod.ArcProfileInfo("Profile 1", "Work", "", self.arc_root, self.arc_root / "Cookies", [])
+        mapped_w = mod.build_profile_mappings([ap_stub], zp_wrap)
+        self.assertEqual(mapped_w[0].user_context_id, 2)
+
+        # 3. Bundle multi-container catalog scan + extension extra_sources backfill + manifest & Stylus guards
+        bdl_mc = {
+            "format": "browser-sessions-bundle",
+            "version": 1,
+            "source": {"engine": "gecko", "browser_id": "zen", "browser_name": "Zen"},
+            "profiles": [{
+                "id": "p1", "label": "P1", "cookies": [],
+                "local_storage": {"https://app.example.com": {"shared_k": "1"}},
+                "local_storage_by_container": {"2": {"https://app.example.com": {"shared_k": "1"}, "https://chat.only-container.example": {"accessToken": "jwt_secret"}}},
+                "firebase_idb": {},
+                "firebase_idb_by_container": {"3": {"https://fb.only-container.example": {"firebase:authUser:key:[DEFAULT]": {"uid": "u1"}}}},
+            }],
+        }
+        cat_mc = {e.base_domain: e for e in mod.scan_any_site_catalog(None, bundle_data=bdl_mc)}
+        self.assertEqual(cat_mc["example.com"].ls_key_count, 1)
+        self.assertTrue(cat_mc["only-container.example"].has_auth_signal)
+        self.assertIn("firebase:authUser", cat_mc["only-container.example"].idb_auth_keys)
+
+        self.assertFalse(mod._is_safe_gecko_addon_id('bad"quote@ext'))
+        self.assertFalse(mod._is_safe_gecko_addon_id("bad'quote@ext"))
+        self.assertFalse(mod._is_safe_gecko_addon_id("bad;semi@ext"))
+        mf_out = mod._transcode_chromium_manifest_for_gecko(
+            {"manifest_version": 3, "name": "T", "version": "1.0", "content_security_policy": "script-src 'self'", "commands": {"_execute_browser_action": {"suggested_key": {"default": "Alt+S"}}}},
+            "t@example.org",
+        )
+        self.assertEqual(mf_out["content_security_policy"], {"extension_pages": "script-src 'self'"})
+        self.assertIn("_execute_action", mf_out["commands"])
+
+        s_loc_sty = {"style-1": {"id": 1, "name": "Existing"}}
+        self.assertEqual(mod._bridge_stylus_styles_into_storage_local(s_loc_sty, [{"id": 1, "name": "Dup"}, {"id": 2, "name": "New"}]), 1)
+        self.assertEqual(s_loc_sty["style-1"]["name"], "Existing")
+        self.assertEqual(s_loc_sty["style-2"]["name"], "New")
+
+        merged_ext = mod._merge_ext_profile_item(
+            {"source_engine": "bundle", "source_id": "ext1", "storage_local_count": 2, "bundle_payload": {"storage_local": {"a": 1, "shared": "win"}}},
+            {"source_engine": "bundle", "source_id": "ext1", "storage_local_count": 1, "bundle_payload": {"storage_local": {"b": 2, "shared": "lose"}}},
+            "Profile 2",
+        )
+        cfg_bf = {"storage_local": {"a": 1, "shared": "win"}, "storage_sync": {}, "stylus_styles": []}
+        mod._merge_extra_sources_into_cfg(cfg_bf, merged_ext)
+        self.assertEqual(cfg_bf["storage_local"], {"a": 1, "b": 2, "shared": "win"})
+
+        # 4. /api/scan Gecko->Chromium stale zen_profile fallback & /api/decode_bundle type validation
+        with tempfile.TemporaryDirectory() as td2:
+            chr_ud = Path(td2) / "chr_ud"
+            (chr_ud / "Default" / "Network").mkdir(parents=True)
+            (chr_ud / "Profile 1" / "Network").mkdir(parents=True)
+            for p_sub in ("Default", "Profile 1"):
+                cdb = sqlite3.connect(str(chr_ud / p_sub / "Network" / "Cookies"))
+                mod._ensure_chromium_cookies_initialized(cdb)
+                cdb.commit()
+                cdb.close()
+            (chr_ud / "Local State").write_text(json.dumps({"profile": {"last_used": "Profile 1"}}), encoding="utf-8")
+            srv2, tok2 = mod.create_gui_http_server(arc_path=str(self.arc_root), zen_path=str(chr_ud), port=0)
+            sp2 = srv2.server_address[1]
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            try:
+                def _post2(p_u: str, obj: dict) -> Tuple[int, dict]:
+                    c_h = http.client.HTTPConnection("127.0.0.1", sp2, timeout=5)
+                    c_h.request("POST", p_u, body=json.dumps(obj).encode("utf-8"), headers={"Host": f"127.0.0.1:{sp2}", "X-C2F-Token": tok2, "Content-Type": "application/json"})
+                    r_h = c_h.getresponse()
+                    d_h = json.loads(r_h.read().decode("utf-8"))
+                    st_c = r_h.status
+                    c_h.close()
+                    return st_c, d_h
+
+                st_sc, d_sc = _post2("/api/scan", {"zen_profile": "/nonexistent/zen/Profiles/old.default"})
+                self.assertEqual(st_sc, 200)
+                self.assertTrue(d_sc["selected_zen_path"].endswith("Profile 1"))
+
+                st_db1, d_db1 = _post2("/api/decode_bundle", {"raw_b64": 12345})
+                self.assertEqual(st_db1, 400)
+                self.assertEqual(d_db1.get("code"), "invalid_args")
+
+                st_db2, d_db2 = _post2("/api/decode_bundle", {"raw_b64": "e30=", "passphrase": ["bad"]})
+                self.assertEqual(st_db2, 400)
+                self.assertEqual(d_db2.get("code"), "invalid_args")
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
+
+        # 5. Bundle -> Gecko container_map remapping & exclude_domain_filters vs auto_link_sso WAF guard
+        with tempfile.TemporaryDirectory() as td3:
+            z_dir = Path(td3) / "zen_tgt"
+            z_dir.mkdir(parents=True)
+            (z_dir / "prefs.js").write_text("", encoding="utf-8")
+            zc_ex = sqlite3.connect(str(z_dir / "cookies.sqlite"))
+            mod._ensure_moz_cookies_initialized(zc_ex)
+            fut_ms = int((time.time() + 86400) * 1000)
+            now_u = int(time.time() * 1_000_000)
+            zc_ex.execute(
+                "INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, sameSite, schemeMap, isPartitionedAttributeSet, updateTime) VALUES ('', 'cf_clearance', 'keep_openai_waf', '.openai.com', '/', ?, ?, ?, 1, 1, 256, 2, 0, ?)",
+                (fut_ms, now_u, now_u + 1, now_u),
+            )
+            zc_ex.commit()
+            zc_ex.close()
+
+            bdl_cm = {
+                "format": "browser-sessions-bundle",
+                "version": 1,
+                "source": {"engine": "gecko", "browser_id": "firefox", "browser_name": "Firefox"},
+                "profiles": [{
+                    "id": "work_prof", "label": "Work",
+                    "cookies": [{
+                        "host": ".chatgpt.com", "name": "__Secure-next-auth.session-token", "value": "tok_ok",
+                        "path": "/", "expiry_ms": fut_ms, "is_secure": 1, "is_httponly": 1,
+                        "same_site": 1, "scheme_map": 2, "user_context_id": 2,
+                    }],
+                    "local_storage": {},
+                    "local_storage_by_container": {"2": {"https://chatgpt.com": {"oai-did": "did_2"}}},
+                    "firebase_idb": {},
+                }],
+            }
+            mod.run_universal_session_migration(
+                source_selector=None,
+                target_selector=str(z_dir),
+                bundle_data=bdl_cm,
+                domain_filters=["chatgpt.com"],
+                exclude_domain_filters=["openai.com"],
+                container_map={"2": 7},
+                auto_link_sso=True,
+                strip_waf_cookies=True,
+                dry_run=False,
+            )
+            zc_chk = sqlite3.connect(str(z_dir / "cookies.sqlite"))
+            rows_chk = {(r[0], r[1], r[2]): r[3] for r in zc_chk.execute("SELECT originAttributes, host, name, value FROM moz_cookies").fetchall()}
+            zc_chk.close()
+            self.assertEqual(rows_chk.get(("^userContextId=7", ".chatgpt.com", "__Secure-next-auth.session-token")), "tok_ok")
+            self.assertEqual(rows_chk.get(("", ".openai.com", "cf_clearance")), "keep_openai_waf")
+            self.assertTrue((z_dir / "storage" / "default" / "https+++chatgpt.com^userContextId=7" / "ls" / "data.sqlite").is_file())
 
 
 if __name__ == "__main__":
