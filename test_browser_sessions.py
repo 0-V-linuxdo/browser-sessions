@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.15")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.15")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.16")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.16")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.15", html)
+            self.assertIn("v0.2.16", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.15")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.15")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.16")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.16")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -6157,6 +6157,285 @@ const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname
             self.assertEqual(rows_chk.get(("^userContextId=7", ".chatgpt.com", "__Secure-next-auth.session-token")), "tok_ok")
             self.assertEqual(rows_chk.get(("", ".openai.com", "cf_clearance")), "keep_openai_waf")
             self.assertTrue((z_dir / "storage" / "default" / "https+++chatgpt.com^userContextId=7" / "ls" / "data.sqlite").is_file())
+
+    def test_25_v0216_wave8_binary_codecs_bundle_filters_cookie_parity_dynamic_backup_and_gui(self) -> None:
+        import math
+        import re
+        import subprocess
+        import zipfile
+
+        # 1. Snappy uncompressed cap, trailing-garbage guard & Snappy Framing 64 KiB / budget guard
+        with self.assertRaises(ValueError):
+            mod.snappy_decompress(b"\x80\x02", max_uncompressed_bytes=64)
+        with self.assertRaises(ValueError):
+            mod.snappy_decompress(b"\x00trailing")
+        self.assertEqual(mod.snappy_decompress(b"\x00"), b"")
+
+        big_uncomp = mod.snappy_compress(b"A" * 128)
+        crc_big = struct.pack("<I", mod.leveldb_masked_crc32c(b"A" * 128))
+        clen_b = len(crc_big + big_uncomp).to_bytes(3, "little")
+        framed_128 = b"\xff\x06\x00\x00sNaPpY\x00" + clen_b + crc_big + big_uncomp
+        self.assertEqual(mod.decompress_snappy_framed(framed_128, max_output_bytes=128), b"A" * 128)
+        with self.assertRaises(ValueError):
+            mod.decompress_snappy_framed(framed_128, max_output_bytes=64)
+
+        # 2. LevelDB log CRC-32C validation (non-zero bad CRC skipped; zero-CRC synthetic kept; unknown rtype resets fragment)
+        good_payload = b"ok_rec"
+        good_crc = mod.leveldb_masked_crc32c(bytes([1]) + good_payload)
+        bad_rec = struct.pack("<IHB", 0xDEADBEEF, len(good_payload), 1) + good_payload
+        zero_rec = struct.pack("<IHB", 0, 4, 1) + b"zero"
+        good_rec = struct.pack("<IHB", good_crc, len(good_payload), 1) + good_payload
+        frag_first = struct.pack("<IHB", 0, 3, 2) + b"AAA"
+        frag_bad_type = struct.pack("<IHB", 0, 2, 99) + b"XX"
+        frag_last = struct.pack("<IHB", 0, 3, 4) + b"BBB"
+        recs_out = mod._iter_leveldb_log_records(bad_rec + zero_rec + good_rec + frag_first + frag_bad_type + frag_last)
+        self.assertEqual(recs_out, [b"zero", b"ok_rec"])
+
+        # 3. LevelDB MANIFEST atomic VersionEdit staging on truncated second record
+        ldb_trunc = self.root / "ldb_manifest_trunc"
+        ldb_trunc.mkdir(parents=True)
+        ve1 = bytes([7, 0, 5, 1, 10])  # add file #5 level 0
+        ve2_trunc = bytes([7, 0, 6])  # truncated varint metadata
+        man_bytes = struct.pack("<IHB", 0, len(ve1), 1) + ve1 + struct.pack("<IHB", 0, len(ve2_trunc), 1) + ve2_trunc
+        (ldb_trunc / "MANIFEST-000001").write_bytes(man_bytes)
+        (ldb_trunc / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+        self.assertIsNone(mod._resolve_leveldb_active_files(ldb_trunc))
+
+        # 4. V8 odd UTF-16 byte count, dense-array OOM bound & external blob symlink confinement + SpiderMonkey -0.0
+        with self.assertRaises(ValueError):
+            mod.decode_blink_v8_serialized_value(b"\xff\x15c\x03abc", strip_record_version=False)
+        with self.assertRaises(ValueError):
+            mod.decode_blink_v8_serialized_value(b"\xff\x15A\x80\x80\x04$", strip_record_version=False)
+
+        sm_neg_zero = mod.decode_spidermonkey_structured_clone(mod.encode_spidermonkey_structured_clone(-0.0))
+        self.assertIsInstance(sm_neg_zero, float)
+        self.assertEqual(math.copysign(1.0, sm_neg_zero), -1.0)
+
+        # 5. Gecko LSNG odd-length UTF-16 row isolation & Gecko Firebase external .files/<fid> + symlink block
+        g_prof = self.root / "gecko_w8"
+        ls_dir = g_prof / "storage" / "default" / "https+++app.example.com" / "ls"
+        ls_dir.mkdir(parents=True)
+        ls_conn = sqlite3.connect(str(ls_dir / "data.sqlite"))
+        ls_conn.execute("CREATE TABLE data (key TEXT PRIMARY KEY, utf16_length INTEGER, conversion_type INTEGER, compression_type INTEGER, last_access_time INTEGER, value BLOB)")
+        ls_conn.execute("INSERT INTO data VALUES ('bad_utf16', 1, 0, 0, 1, ?)", (b"\x41\x00\x42",))
+        ls_conn.execute("INSERT INTO data VALUES ('good_key', 2, 1, 0, 1, ?)", (b"ok_val",))
+        ls_conn.commit()
+        ls_conn.close()
+        ls_map, _ = mod.read_gecko_profile_local_storage(g_prof, use_cache=False)
+        self.assertEqual(ls_map.get(0, {}).get("https://app.example.com"), {"good_key": "ok_val"})
+
+        idb_dir = g_prof / "storage" / "default" / "https+++app.example.com" / "idb"
+        idb_dir.mkdir(parents=True)
+        fb_sq = idb_dir / mod.gecko_idb_sqlite_filename("firebaseLocalStorageDb")
+        fb_files = fb_sq.with_suffix(".files")
+        fb_files.mkdir(parents=True)
+        fb_sc = mod.encode_spidermonkey_structured_clone({"fbase_key": "firebase:authUser:KEY:[DEFAULT]", "value": {"uid": "u_ext_1"}})
+        fb_comp = mod.snappy_compress(fb_sc)
+        fb_crc = struct.pack("<I", mod.leveldb_masked_crc32c(fb_sc))
+        fb_framed = b"\xff\x06\x00\x00sNaPpY\x00" + len(fb_crc + fb_comp).to_bytes(3, "little") + fb_crc + fb_comp
+        (fb_files / "1").write_bytes(fb_framed)
+        outside_secret = self.root / "outside_fb.bin"
+        outside_secret.write_bytes(fb_framed.replace(b"u_ext_1", b"u_BAD_9"))
+        (fb_files / "2").symlink_to(outside_secret)
+        fb_conn = sqlite3.connect(str(fb_sq))
+        fb_conn.execute("CREATE TABLE object_data (object_store_id INTEGER, key BLOB, index_data_values BLOB, file_ids TEXT, data BLOB)")
+        fb_conn.execute("INSERT INTO object_data VALUES (1, ?, NULL, '1', NULL)", (mod.encode_gecko_idb_key("firebase:authUser:KEY:[DEFAULT]"),))
+        fb_conn.execute("INSERT INTO object_data VALUES (1, ?, NULL, '2', NULL)", (mod.encode_gecko_idb_key("firebase:authUser:KEY2:[DEFAULT]"),))
+        fb_conn.commit()
+        fb_conn.close()
+        fb_res, _ = mod.read_gecko_profile_firebase_auth(g_prof)
+        self.assertEqual(list(fb_res.get(0, {}).get("https://app.example.com", {}).keys()), ["firebase:authUser:KEY:[DEFAULT]"])
+
+        # 6. Bundle lone-surrogate + literal prefix key round-trip, malformed escape rejection & filter_bundle_dict_for_export
+        tricky_bdl = {
+            "format": "browser-sessions-bundle",
+            "version": 1,
+            "profiles": [{
+                "profile_name": "Default",
+                "cookies": [
+                    {"host": "sub.example.com", "base_domain": "example.com", "name": "c_sub", "value": "1", "path": "app", "expiry_ms": int((time.time() + 3600) * 1000), "is_secure": 1, "is_httponly": 1, "same_site": 1, "scheme_map": 0, "creation_us": -500},
+                    {"host": "other.example.com", "base_domain": "example.com", "name": "c_other", "value": "2", "path": "/", "expiry_ms": int((time.time() + 3600) * 1000), "is_secure": 1, "is_httponly": 1, "same_site": 1, "scheme_map": 2},
+                    {"host": ".chatgpt.com", "base_domain": "chatgpt.com", "name": "__Secure-next-auth.session-token", "value": "t1", "path": "/", "expiry_ms": int((time.time() + 3600) * 1000), "is_secure": 1, "is_httponly": 1, "same_site": 1, "scheme_map": 2},
+                    {"host": ".openai.com", "base_domain": "openai.com", "name": "__Secure-next-auth.session-token", "value": "t2", "path": "/", "expiry_ms": int((time.time() + 3600) * 1000), "is_secure": 1, "is_httponly": 1, "same_site": 1, "scheme_map": 2},
+                ],
+                "local_storage": {
+                    "https://sub.example.com": {
+                        "__sp_k__:\ud800": "__sp_lit__:\udfff",
+                        "__sp_lit__:plain": "ok",
+                    }
+                },
+                "firebase_idb": {},
+            }],
+        }
+        raw_json_b = mod.serialize_session_bundle_bytes(tricky_bdl, passphrase=None)
+        rt_bdl = mod.deserialize_session_bundle_bytes(raw_json_b, passphrase=None)
+        rt_ls = rt_bdl["profiles"][0]["local_storage"]["https://sub.example.com"]
+        self.assertEqual(rt_ls["__sp_k__:\ud800"], "__sp_lit__:\udfff")
+        self.assertEqual(rt_ls["__sp_lit__:plain"], "ok")
+
+        with self.assertRaises(mod.MigrationError):
+            mod.deserialize_session_bundle_bytes(b'{"format":"browser-sessions-bundle","version":1,"profiles":[{"__sp_k__:@@@":1}]}')
+        with self.assertRaises(mod.MigrationError):
+            mod.deserialize_session_bundle_bytes(b'{"format":"browser-sessions-bundle","version":1,"profiles":"not_a_list"}')
+
+        flt_sub = mod.filter_bundle_dict_for_export(tricky_bdl, domain_filters=["sub.example.com"], auto_link_sso=False)
+        self.assertEqual([c["name"] for c in flt_sub["profiles"][0]["cookies"]], ["c_sub"])
+        flt_sso = mod.filter_bundle_dict_for_export(
+            tricky_bdl,
+            domain_filters=["chatgpt.com"],
+            exclude_domain_filters=["openai.com"],
+            auto_link_sso=True,
+        )
+        self.assertEqual([c["base_domain"] for c in flt_sso["profiles"][0]["cookies"]], ["chatgpt.com"])
+
+        # 7. Cookie localhost SameSite=None (0) + schemeMap=0 parity & relative bundle cookie path migration
+        lh_prof_dir = self.root / "gecko_lh"
+        lh_prof_dir.mkdir(parents=True)
+        lh_db = sqlite3.connect(str(lh_prof_dir / "cookies.sqlite"))
+        lh_db.execute("CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT, name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, lastAccessed INTEGER, creationTime INTEGER, isSecure INTEGER, isHttpOnly INTEGER, inBrowserElement INTEGER, sameSite INTEGER, rawSameSite INTEGER, schemeMap INTEGER)")
+        now_s = int(time.time())
+        lh_db.execute("INSERT INTO moz_cookies VALUES (1, '', 'dev_sid', 'v_lh', 'localhost', '/', ?, ?, ?, 0, 1, 0, 0, 0, 0)", ((now_s + 3600) * 1000, now_s * 1_000_000, now_s * 1_000_000))
+        lh_db.commit()
+        lh_db.close()
+        lh_info = mod.ZenProfileInfo(
+            name="lh",
+            path=lh_prof_dir,
+            is_default=True,
+            cookies_db_path=lh_prof_dir / "cookies.sqlite",
+            containers_path=lh_prof_dir / "containers.json",
+            sessions_path=lh_prof_dir / "zen-sessions.jsonlz4",
+            schema_version=16,
+        )
+        lh_cks, _ = mod.read_and_convert_gecko_profile_cookies(lh_info, now_us=now_s * 1_000_000)
+        self.assertEqual(len(lh_cks), 1)
+        self.assertEqual(lh_cks[0].same_site_modern, 0)
+        self.assertEqual(lh_cks[0].scheme_map, 0)
+
+        tgt_g_rel = self.root / "gecko_rel_tgt"
+        tgt_g_rel.mkdir(parents=True)
+        (tgt_g_rel / "prefs.js").write_text("// gecko\n", encoding="utf-8")
+        c_init = sqlite3.connect(str(tgt_g_rel / "cookies.sqlite"))
+        mod._ensure_moz_cookies_initialized(c_init)
+        c_init.close()
+        rep_rel = mod.run_universal_session_migration(
+            source_selector=None,
+            target_selector=str(tgt_g_rel),
+            bundle_data=flt_sub,
+            include_local_storage=False,
+            dry_run=False,
+        )
+        self.assertEqual(rep_rel.summary_totals()["added"], 1)
+        rel_conn = sqlite3.connect(str(tgt_g_rel / "cookies.sqlite"))
+        rel_row = rel_conn.execute("SELECT path, schemeMap, creationTime FROM moz_cookies WHERE name='c_sub'").fetchone()
+        rel_conn.close()
+        self.assertEqual(rel_row[0], "/app")
+        self.assertEqual(rel_row[1], 0)
+        self.assertGreater(rel_row[2], 0)
+
+        # 8. Dynamic Gecko pre-existing XPI + extension storage backup/rollback & Chromium dir SHA-256 + cleanup
+        dyn_g = self.root / "gecko_dyn_bk"
+        (dyn_g / "extensions").mkdir(parents=True)
+        c_dyn_init = sqlite3.connect(str(dyn_g / "cookies.sqlite"))
+        mod._ensure_moz_cookies_initialized(c_dyn_init)
+        c_dyn_init.close()
+        orig_xpi = dyn_g / "extensions" / "addon@example.org.xpi"
+        orig_xpi.write_bytes(b"ORIG_XPI_V1")
+        ext_st_dir = dyn_g / "storage" / "default" / "moz-extension+++11111111-2222-3333-4444-555555555555"
+        ext_st_dir.mkdir(parents=True)
+        (ext_st_dir / "state.bin").write_bytes(b"ORIG_STATE")
+        dyn_info = mod.ZenProfileInfo(
+            name="dyn",
+            path=dyn_g,
+            is_default=True,
+            cookies_db_path=dyn_g / "cookies.sqlite",
+            containers_path=dyn_g / "containers.json",
+            sessions_path=dyn_g / "zen-sessions.jsonlz4",
+            schema_version=16,
+        )
+        bk_dyn = mod.create_zen_backup(dyn_info, include_extensions=True, touched_xpi_names=())
+        mod._ensure_dynamic_gecko_existing_backed_up(
+            bk_dyn,
+            dyn_g,
+            rel_files=["extensions/addon@example.org.xpi"],
+            ls_dir_names=["moz-extension+++11111111-2222-3333-4444-555555555555"],
+        )
+        orig_xpi.write_bytes(b"MUTATED_XPI_V2")
+        (ext_st_dir / "state.bin").write_bytes(b"MUTATED_STATE")
+        mod.rollback_zen_backup(dyn_info, backup_dir=bk_dyn, quit_zen=False, relaunch_zen=False)
+        self.assertEqual(orig_xpi.read_bytes(), b"ORIG_XPI_V1")
+        self.assertEqual((ext_st_dir / "state.bin").read_bytes(), b"ORIG_STATE")
+
+        # 9. ZIP manifest cap & unpacked XPI symlink guard + Chromium Migrated Extensions empty cleanup
+        zp_cap = self.root / "oversized_manifest.xpi"
+        with zipfile.ZipFile(zp_cap, "w") as zf:
+            zf.writestr("manifest.json", json.dumps({"name": "x" * 200}))
+        with zipfile.ZipFile(zp_cap, "r") as zf:
+            self.assertEqual(mod._read_zip_json_dict_capped(zf, "manifest.json", max_bytes=64), {})
+
+        sym_ext_src = self.root / "sym_unpacked"
+        sym_ext_src.mkdir(parents=True)
+        real_mf = self.root / "outside_manifest.json"
+        real_mf.write_text('{"manifest_version": 2, "name": "Sym", "version": "1.0"}', encoding="utf-8")
+        (sym_ext_src / "manifest.json").symlink_to(real_mf)
+        self.assertFalse(mod._package_unpacked_dir_as_xpi(sym_ext_src, "sym@example.org", self.root / "out_sym.xpi"))
+
+        chr_bk_prof = self.root / "ChrBk" / "Default"
+        (chr_bk_prof / "Network").mkdir(parents=True)
+        self._create_arc_db(chr_bk_prof / "Network" / "Cookies", [])
+        mig_unp = chr_bk_prof / "Migrated Extensions" / "ext_alpha"
+        mig_unp.mkdir(parents=True)
+        (mig_unp / "manifest.json").write_text('{"name":"Alpha","version":"1.0"}', encoding="utf-8")
+        chr_info = mod.ArcProfileInfo(
+            dir_name="Default",
+            display_name="Default",
+            account_email="",
+            profile_dir=chr_bk_prof,
+            cookies_db_path=chr_bk_prof / "Network" / "Cookies",
+        )
+        new_only = chr_bk_prof / "Migrated Extensions" / "ext_new"
+        cbk = mod.create_chromium_backup(chr_info, external_descriptor_paths=[mig_unp, new_only])
+        (mig_unp / "manifest.json").write_text('{"name":"Alpha","version":"2.0"}', encoding="utf-8")
+        new_only.mkdir(parents=True)
+        (new_only / "manifest.json").write_text("{}", encoding="utf-8")
+        mod.rollback_chromium_backup(chr_bk_prof, backup_dir=cbk, quit_target=False, relaunch_target=False)
+        self.assertIn('"1.0"', (mig_unp / "manifest.json").read_text(encoding="utf-8"))
+        self.assertFalse(new_only.exists())
+
+        # 10. HTTP API schema validation (/api/scan non-str browser, /api/export whitespace passphrase) & GUI JS check
+        srv, tok = mod.create_gui_http_server(arc_path=str(chr_bk_prof.parent), zen_path=str(dyn_g), port=0)
+        th_s = threading.Thread(target=srv.serve_forever, daemon=True)
+        th_s.start()
+        try:
+            burl = f"http://127.0.0.1:{srv.server_address[1]}"
+            wire_bdl = json.loads(raw_json_b.decode("utf-8"))
+            for ep, payload in (
+                ("/api/scan", {"source_browser": 123}),
+                ("/api/scan", {"bundle_data": {"format": "browser-sessions-bundle", "version": 1, "profiles": [{"__sp_k__:@@@": 1}]}}),
+                ("/api/export", {"bundle_mode": True, "bundle_data": wire_bdl, "passphrase": "   "}),
+            ):
+                rq = urllib.request.Request(
+                    burl + ep,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-C2F-Token": tok},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_e:
+                    urllib.request.urlopen(rq, timeout=5)
+                self.assertEqual(ctx_e.exception.code, 400)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertIn("swapSnap", mod.GUI_TEMPLATE)
+        self.assertIn('st.status === "not_found"', mod.GUI_TEMPLATE)
+        jsc_bin = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+        if Path(jsc_bin).is_file():
+            sc_blocks = re.findall(r"<script>(.*?)</script>", mod.GUI_TEMPLATE, re.S)
+            self.assertTrue(len(sc_blocks) >= 1)
+            js_tmp = self.root / "gui_v0216_check.js"
+            js_tmp.write_text(f"function _syntax_only() {{\n{sc_blocks[-1]}\n}}\n", encoding="utf-8")
+            cp = subprocess.run([jsc_bin, str(js_tmp)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(cp.returncode, 0, cp.stderr or cp.stdout)
 
 
 if __name__ == "__main__":
