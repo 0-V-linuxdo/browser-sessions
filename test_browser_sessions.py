@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.13")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.13")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.14")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.14")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.13", html)
+            self.assertIn("v0.2.14", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.13")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.13")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.14")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.14")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -5854,6 +5854,119 @@ const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname
             jr = subprocess.run([str(jsc_bin), "-e", h_w5], capture_output=True, text=True, timeout=15)
             self.assertEqual(jr.returncode, 0, f"JSC W5 failed: {jr.stdout}\n{jr.stderr}")
             self.assertIn("JSC_W5_INVERT_SSO_OK", jr.stdout)
+
+
+
+    def test_23_v0214_cjk_idb_key_multiprofile_merge_ipv6_idb_http_fuzz_and_singleton_lock(self) -> None:
+        # 1. BS14-01: Gecko IDB key trailing-zero EOF padding (U+4E00 '一', U+AC00 '가', U+007F)
+        for sample_k in ("测试一", "한국어가", "key_\x7f", "一", "가", "normal_ascii"):
+            enc_k = mod.encode_gecko_idb_key(sample_k)
+            self.assertEqual(mod.decode_gecko_idb_key(enc_k), sample_k)
+
+        # 2. BS14-03: IPv6 Firebase IDB stem round-trip & malformed port guard
+        self.assertIsNone(mod._origin_url_to_chromium_idb_dir_stem("http://example.com:99999"))
+        if mod.os.name != "nt":
+            self.assertEqual(mod._origin_url_to_chromium_idb_dir_stem("http://[::1]:8080"), "http_[::1]_8080")
+            with tempfile.TemporaryDirectory() as td:
+                cp_ipv6 = Path(td) / "Default"
+                cp_ipv6.mkdir()
+                c_inf = mod.ArcProfileInfo(dir_name="Default", display_name="Default", account_email="", profile_dir=cp_ipv6, cookies_db_path=cp_ipv6 / "Cookies")
+                st6 = mod.ProfileImportStats(arc_profile="s", arc_display_name="s", user_context_id=0, container_name="Default")
+                fk6 = "firebase:authUser:AIzaIPv6:[DEFAULT]"
+                mod.apply_firebase_idb_to_chromium(
+                    c_inf, [([("http://[::1]:8080", {fk6: {"fbase_key": fk6, "value": {"uid": "ipv6_u"}}}, 1000, None)], st6)],
+                    conflict_policy="overwrite", now_us=2000,
+                )
+                rd6, _ = mod.read_arc_profile_firebase_auth(cp_ipv6, use_cache=False)
+                self.assertEqual(rd6["http://[::1]:8080"][fk6]["value"]["uid"], "ipv6_u")
+
+        # 3. BS14-05: Multi-profile -> single-target LocalStorage & Firebase IDB merge (Chromium & Gecko)
+        with tempfile.TemporaryDirectory() as td:
+            c_tgt_d = Path(td) / "ChrTarget"
+            c_tgt_d.mkdir()
+            c_tgt = mod.ArcProfileInfo(dir_name="Default", display_name="Default", account_email="", profile_dir=c_tgt_d, cookies_db_path=c_tgt_d / "Cookies")
+            st_a = mod.ProfileImportStats(arc_profile="Default", arc_display_name="Default", user_context_id=0, container_name="Default")
+            st_b = mod.ProfileImportStats(arc_profile="Profile 1", arc_display_name="Profile 1", user_context_id=0, container_name="Default")
+            mod.apply_local_storage_to_chromium(
+                c_tgt,
+                [
+                    ([("https://github.com", {"shared": "newer_p1", "only_p1": "1"}, 2_000_000)], st_a),
+                    ([("https://github.com", {"shared": "older_p2", "only_p2": "2"}, 1_000_000)], st_b),
+                ],
+                conflict_policy="newer",
+                now_us=3_000_000,
+            )
+            ls_chr_out, _ = mod.read_arc_profile_local_storage(c_tgt_d, use_cache=False)
+            self.assertEqual(ls_chr_out["https://github.com"], {"shared": "newer_p1", "only_p1": "1", "only_p2": "2"})
+
+            fk_a = "firebase:authUser:AppA:[DEFAULT]"
+            fk_b = "firebase:authUser:AppB:[DEFAULT]"
+            mod.apply_firebase_idb_to_chromium(
+                c_tgt,
+                [
+                    ([("https://app.example.com", {fk_a: {"fbase_key": fk_a, "value": {"uid": "ua"}}}, 1_000_000, None)], st_a),
+                    ([("https://app.example.com", {fk_b: {"fbase_key": fk_b, "value": {"uid": "ub"}}}, 2_000_000, None)], st_b),
+                ],
+                conflict_policy="newer",
+                now_us=5_000_000,
+            )
+            fb_chr_out, _ = mod.read_arc_profile_firebase_auth(c_tgt_d, use_cache=False)
+            self.assertEqual(fb_chr_out["https://app.example.com"][fk_a]["value"]["uid"], "ua")
+            self.assertEqual(fb_chr_out["https://app.example.com"][fk_b]["value"]["uid"], "ub")
+
+        # 4. BS14-08: SingletonLock hostname & non-Chromium PID rejection + --user-data-dir isolation
+        chrome_spec = mod.CHROMIUM_SPECS_BY_ID["chrome"]
+        self.assertIsNone(mod._is_singleton_lock_pid_valid(f"other-remote-host.example-{mod.os.getpid()}", chrome_spec))
+        if mod.os.name != "nt":
+            # Current test runner PID is Python, NOT Chrome, so recycled PID must be rejected!
+            import socket as _sk
+            self.assertIsNone(mod._is_singleton_lock_pid_valid(f"{_sk.gethostname()}-{mod.os.getpid()}", chrome_spec))
+        with tempfile.TemporaryDirectory() as td:
+            ud_a = (Path(td) / "ud_a").resolve()
+            ud_b = (Path(td) / "ud_b").resolve()
+            ud_a.mkdir()
+            ud_b.mkdir()
+            self.assertTrue(mod._cmdline_has_conflicting_user_data_dir(f'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir="{ud_b}"', ud_a))
+            self.assertFalse(mod._cmdline_has_conflicting_user_data_dir(f'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir="{ud_a}"', ud_a))
+
+        # 5. BS14-07: HTTP API fuzzing (deeply nested JSON 400, non-list domain filter 400, non-string export passphrase 400, bad bundle 400, bad policy 400)
+        import http.client
+        srv, tok = mod.create_gui_http_server(port=0)
+        sp = srv.server_address[1]
+        t_s = mod.threading.Thread(target=srv.serve_forever, daemon=True)
+        t_s.start()
+        try:
+            def _raw_post(path_s: str, raw_body: bytes) -> Tuple[int, dict]:
+                conn_h = http.client.HTTPConnection("127.0.0.1", sp, timeout=5)
+                conn_h.request("POST", path_s, body=raw_body, headers={"Host": f"127.0.0.1:{sp}", "X-C2F-Token": tok, "Content-Type": "application/json"})
+                resp_h = conn_h.getresponse()
+                data_h = json.loads(resp_h.read().decode("utf-8"))
+                st_code = resp_h.status
+                conn_h.close()
+                return st_code, data_h
+
+            st_deep, d_deep = _raw_post("/api/scan", ("[" * 1500 + "]" * 1500).encode("utf-8"))
+            self.assertEqual(st_deep, 400)
+            self.assertEqual(d_deep.get("code"), "bad_json")
+
+            st_str, d_str = _raw_post("/api/export", json.dumps({"selected_base_domains": "github.com"}).encode("utf-8"))
+            self.assertEqual(st_str, 400)
+            self.assertEqual(d_str.get("code"), "invalid_args")
+
+            st_pw, d_pw = _raw_post("/api/export", json.dumps({"passphrase": 12345, "bundle_data": {"format": "browser-sessions-bundle", "profiles": []}}).encode("utf-8"))
+            self.assertEqual(st_pw, 400)
+            self.assertEqual(d_pw.get("code"), "invalid_args")
+
+            st_bdl, d_bdl = _raw_post("/api/scan", json.dumps({"bundle_data": {"format": "browser-sessions-bundle", "profiles": "bad"}}).encode("utf-8"))
+            self.assertEqual(st_bdl, 400)
+            self.assertEqual(d_bdl.get("code"), "bundle_invalid")
+
+            st_pol, d_pol = _raw_post("/api/import", json.dumps({"conflict_policy": "invalid_mode", "dry_run": True}).encode("utf-8"))
+            self.assertEqual(st_pol, 400)
+            self.assertEqual(d_pol.get("code"), "invalid_args")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 
-TOOL_VERSION = "0.2.13"
+TOOL_VERSION = "0.2.14"
 
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
@@ -1636,7 +1636,7 @@ def read_arc_profile_local_storage(
             if not (ukey.startswith(b"_http") or ukey.startswith(b"META:http")):
                 continue
             prev = best.get(ukey)
-            if prev is None or seq >= prev[0]:
+            if prev is None or (seq, vtype) >= (prev[0], prev[1]):
                 best[ukey] = (seq, vtype, val)
             if vtype == 1 and ukey.startswith(_DISCORD_LDB_PREFIXES):
                 prev_put = discord_best_put.get(ukey)
@@ -1856,6 +1856,7 @@ def apply_local_storage_to_zen(
     wrote_any_origin = False
     written_dir_names: List[str] = []
     preserved_discord_bds: Set[str] = set()
+    written_zen_ls_ts: Dict[str, int] = {}
     default_storage_root = zen_profile.path / "storage" / "default"
 
     for origin_entries, stats in ls_batches:
@@ -1891,17 +1892,20 @@ def apply_local_storage_to_zen(
                                 for dk, dconv, dcomp, dblob in ro_conn.execute(
                                     f"SELECT key, {c_conv}, {c_comp}, value FROM data WHERE key IN ('token', 'tokens', 'user_id_cache', 'MultiAccountStore', 'email_cache', 'LAST_CLIENT_HEARTBEAT_SESSION', 'UserSettingsProtoLastWriteTimes')"
                                 ).fetchall():
-                                    rb = bytes(dblob) if dblob is not None else b""
-                                    comp_i = int(dcomp or 0)
-                                    if comp_i not in (0, 1):
+                                    try:
+                                        rb = bytes(dblob) if dblob is not None else b""
+                                        comp_i = int(dcomp or 0)
+                                        if comp_i not in (0, 1):
+                                            continue
+                                        if comp_i == 1 and rb:
+                                            rb = snappy_decompress(rb)
+                                        if int(dconv if dconv is not None else 1) == 0:
+                                            dv = rb.decode("utf-16-le", errors="surrogatepass")
+                                        else:
+                                            dv = rb.decode("utf-8", errors="replace")
+                                        existing_discord_auth[str(dk)] = dv
+                                    except Exception:
                                         continue
-                                    if comp_i == 1 and rb:
-                                        rb = snappy_decompress(rb)
-                                    if int(dconv if dconv is not None else 1) == 0:
-                                        dv = rb.decode("utf-16-le", errors="surrogatepass")
-                                    else:
-                                        dv = rb.decode("utf-8", errors="replace")
-                                    existing_discord_auth[str(dk)] = dv
                         finally:
                             ro_conn.close()
                 except Exception:
@@ -1926,11 +1930,18 @@ def apply_local_storage_to_zen(
                     if dst_tok_chk and not dst_out_chk and inc_tok_chk == dst_tok_chk:
                         stats.ls_keys_skipped += len(kv_items)
                         continue
-            elif conflict_policy == "newer" and existing_keys and arc_origin_ts_us > 0 and zen_origin_ts_us > arc_origin_ts_us:
+            elif (
+                conflict_policy == "newer"
+                and spec.dir_name not in written_zen_ls_ts
+                and existing_keys
+                and arc_origin_ts_us > 0
+                and zen_origin_ts_us > arc_origin_ts_us
+            ):
                 stats.ls_keys_skipped += len(kv_items)
                 continue
 
-            atomic_replace = conflict_policy in ("overwrite", "newer")
+            prev_run_ts = written_zen_ls_ts.get(spec.dir_name)
+            atomic_replace = (conflict_policy in ("overwrite", "newer")) and (prev_run_ts is None)
             if orig_host in _DISCORD_WEB_HOSTS:
                 kv_items = _sanitize_discord_cross_engine_ls(kv_items, "gecko", source_engine=source_engine)
             added = 0
@@ -1943,7 +1954,9 @@ def apply_local_storage_to_zen(
                     continue
                 u16_len, conv, comp, blob = encode_gecko_lsng_value(v)
                 if k in existing_keys:
-                    if conflict_policy == "skip":
+                    if conflict_policy == "skip" or (
+                        conflict_policy == "newer" and prev_run_ts is not None and arc_origin_ts_us > 0 and prev_run_ts > arc_origin_ts_us
+                    ):
                         skipped += 1
                         continue
                     updated += 1
@@ -2055,6 +2068,7 @@ def apply_local_storage_to_zen(
 
             wrote_any_origin = True
             written_dir_names.append(spec.dir_name)
+            written_zen_ls_ts[spec.dir_name] = max(prev_run_ts or 0, arc_origin_ts_us)
 
     if wrote_any_origin and not dry_run:
         _sync_zen_storage_sqlite_origins(zen_profile, written_dir_names, now_us=now_us)
@@ -2326,21 +2340,32 @@ def _iter_all_sstable_records_unfiltered(raw: bytes):
     footer = raw[-48:]
     if footer[40:] != b"\x57\xfb\x80\x8b\x24\x75\x47\xdb":
         return
-    p = 0
-    _, p = _read_varint(footer, p, 40)
-    _, p = _read_varint(footer, p, 40)
-    idx_off, p = _read_varint(footer, p, 40)
-    idx_sz, p = _read_varint(footer, p, 40)
-    idx_blk = _read_sstable_block(raw, idx_off, idx_sz)
-    if not idx_blk:
+    try:
+        p = 0
+        _, p = _read_varint(footer, p, 40)
+        _, p = _read_varint(footer, p, 40)
+        idx_off, p = _read_varint(footer, p, 40)
+        idx_sz, p = _read_varint(footer, p, 40)
+        idx_blk = _read_sstable_block(raw, idx_off, idx_sz)
+        if not idx_blk:
+            return
+        idx_entries = list(_parse_sstable_block(idx_blk))
+    except Exception:
         return
-    for _, h_bytes in _parse_sstable_block(idx_blk):
-        hp = 0
-        b_off, hp = _read_varint(h_bytes, hp, len(h_bytes))
-        b_sz, hp = _read_varint(h_bytes, hp, len(h_bytes))
-        dblk = _read_sstable_block(raw, b_off, b_sz)
-        if dblk:
-            yield from _parse_sstable_block(dblk)
+    for _, h_bytes in idx_entries:
+        try:
+            hp = 0
+            b_off, hp = _read_varint(h_bytes, hp, len(h_bytes))
+            b_sz, hp = _read_varint(h_bytes, hp, len(h_bytes))
+            dblk = _read_sstable_block(raw, b_off, b_sz)
+            if dblk:
+                block_rows = list(_parse_sstable_block(dblk))
+            else:
+                block_rows = []
+        except Exception:
+            continue
+        for item_kv in block_rows:
+            yield item_kv
 
 
 def _dump_idb_leveldb_live_records(ldb_dir: Path) -> Dict[bytes, bytes]:
@@ -2374,36 +2399,9 @@ def _dump_idb_leveldb_live_records(ldb_dir: Path) -> Dict[bytes, bytes]:
                     seq_type = struct.unpack_from("<Q", ikey, len(ikey) - 8)[0]
                     entries.append((seq_type >> 8, seq_type & 0xFF, ukey, val))
         else:
-            for rec in _iter_leveldb_log_records(raw):
-                if len(rec) < 12:
-                    continue
-                base_seq, _ = struct.unpack_from("<QI", rec, 0)
-                pos = 12
-                idx = 0
-                end = len(rec)
-                while pos < end:
-                    try:
-                        vtype = rec[pos]
-                        pos += 1
-                        klen, pos = _read_varint(rec, pos, end)
-                        if pos + klen > end:
-                            break
-                        ukey = rec[pos : pos + klen]
-                        pos += klen
-                        if vtype == 1:
-                            vlen, pos = _read_varint(rec, pos, end)
-                            if pos + vlen > end:
-                                break
-                            val = rec[pos : pos + vlen]
-                            pos += vlen
-                        else:
-                            val = b""
-                        entries.append((base_seq + idx, vtype, ukey, val))
-                        idx += 1
-                    except ValueError:
-                        break
+            entries.extend(_iter_wal_records(raw))
 
-    entries.sort(key=lambda x: x[0])
+    entries.sort(key=lambda x: (x[0], x[1]))
     live: Dict[bytes, bytes] = {}
     for _, vtype, ukey, val in entries:
         if vtype == 1:
@@ -2763,10 +2761,11 @@ def read_arc_profile_firebase_auth(
             continue
         scheme, host_part, port_str = m_dir.groups()
         port_num = int(port_str)
+        url_host = f"[{host_part}]" if (":" in host_part and not host_part.startswith("[")) else host_part
         if port_num == 0 or (scheme == "https" and port_num == 443) or (scheme == "http" and port_num == 80):
-            orig_url = f"{scheme}://{host_part}"
+            orig_url = f"{scheme}://{url_host}"
         else:
-            orig_url = f"{scheme}://{host_part}:{port_num}"
+            orig_url = f"{scheme}://{url_host}:{port_num}"
 
         has_marker = False
         max_mtime = 0.0
@@ -3128,6 +3127,8 @@ def apply_firebase_idb_to_zen(
     files_dir_name = Path(sq_name).stem + ".files"
     wrote_any = False
     fb_written_dirs: List[str] = []
+    pre_zen_fb_state: Dict[str, Tuple[bool, int]] = {}
+    accum_zen_fb: Dict[str, Dict[str, Tuple[int, Dict[str, Any]]]] = {}
 
     for entries, stats in fb_batches:
         for spec, records, arc_ts_us in entries:
@@ -3138,30 +3139,43 @@ def apply_firebase_idb_to_zen(
             sq_path = idb_dir / sq_name
             mv2_path = origin_dir / ".metadata-v2"
 
-            zen_ts_us = 0
-            if sq_path.is_file():
-                for idb_cand in (sq_path, Path(str(sq_path) + "-wal")):
+            if spec.dir_name not in pre_zen_fb_state:
+                z_ts = 0
+                existed_sq = sq_path.is_file()
+                if existed_sq:
+                    for idb_cand in (sq_path, Path(str(sq_path) + "-wal")):
+                        try:
+                            if idb_cand.is_file():
+                                z_ts = max(z_ts, int(idb_cand.stat().st_mtime * 1_000_000))
+                        except OSError:
+                            pass
+                elif mv2_path.is_file():
                     try:
-                        if idb_cand.is_file():
-                            zen_ts_us = max(zen_ts_us, int(idb_cand.stat().st_mtime * 1_000_000))
-                    except OSError:
-                        pass
-            elif mv2_path.is_file():
-                try:
-                    raw_mv2 = mv2_path.read_bytes()
-                    if len(raw_mv2) >= 8:
-                        zen_ts_us = int(struct.unpack_from(">q", raw_mv2, 0)[0])
-                except Exception:
-                    zen_ts_us = 0
+                        raw_mv2 = mv2_path.read_bytes()
+                        if len(raw_mv2) >= 8:
+                            z_ts = int(struct.unpack_from(">q", raw_mv2, 0)[0])
+                    except Exception:
+                        z_ts = 0
+                pre_zen_fb_state[spec.dir_name] = (existed_sq, z_ts)
+            pre_existed_sq, zen_ts_us = pre_zen_fb_state[spec.dir_name]
 
-            if sq_path.is_file():
+            if pre_existed_sq:
                 if conflict_policy == "skip":
                     continue
                 if conflict_policy == "newer" and arc_ts_us > 0 and zen_ts_us > arc_ts_us:
                     continue
 
+            cur_acc = accum_zen_fb.setdefault(spec.dir_name, {})
+            for fk_in, robj_in in records.items():
+                prev_rec = cur_acc.get(fk_in)
+                if prev_rec is None:
+                    cur_acc[fk_in] = (arc_ts_us, robj_in)
+                elif conflict_policy == "overwrite" or (conflict_policy == "newer" and arc_ts_us >= prev_rec[0]):
+                    cur_acc[fk_in] = (arc_ts_us, robj_in)
+            eff_records = {fk_k: rv_t[1] for fk_k, rv_t in cur_acc.items()}
+
             encoded_rows: List[Tuple[int, bytes, bytes]] = []
-            for fk, rec_obj in sorted(records.items()):
+            for fk, rec_obj in sorted(eff_records.items()):
                 k_blob = encode_gecko_idb_key(fk)
                 sc_raw = encode_spidermonkey_structured_clone(rec_obj)
                 sc_snappy = snappy_compress(sc_raw)
@@ -4433,7 +4447,7 @@ def infer_chromium_browser_spec(root_path: Path) -> ChromiumBrowserSpec:
         for cand in _chromium_candidate_roots_for_spec(spec):
             try:
                 rc = cand.expanduser().resolve()
-                if resolved == rc or rc in resolved.parents or resolved in rc.parents:
+                if resolved == rc or rc in resolved.parents:
                     return spec
             except OSError:
                 continue
@@ -6340,7 +6354,8 @@ def rollback_zen_backup(
         if ls_records:
             ls_backup_root = backup_dir / "ls_origins"
             default_root = zen_profile.path / "storage" / "default"
-            default_root.mkdir(parents=True, exist_ok=True)
+            if any(r.get("existed") for r in ls_records):
+                default_root.mkdir(parents=True, exist_ok=True)
             for rec in ls_records:
                 dname = str(rec["dir_name"])
                 target_dir = _resolve_safe_subpath(default_root, dname, err_label="Local Storage 备份目录")
@@ -6357,6 +6372,12 @@ def rollback_zen_backup(
                 else:
                     if target_dir.exists():
                         shutil.rmtree(target_dir)
+            for empty_cand in (zen_profile.path / "extensions", default_root, zen_profile.path / "storage"):
+                try:
+                    if empty_cand.is_dir():
+                        empty_cand.rmdir()
+                except OSError:
+                    pass
         _cleanup_dead_gecko_locks(zen_profile.path)
         clear_runtime_caches()
         return backup_dir
@@ -6719,6 +6740,7 @@ def _simulate_or_write_batches(
     ts_col = "updateTime" if "updateTime" in col_set else "creationTime"
     cur.execute(f"SELECT id, name, host, path, originAttributes, COALESCE({ts_col}, creationTime, 0), COALESCE(creationTime, 0) FROM moz_cookies")
     existing_map: Dict[Tuple[str, str, str, str], Tuple[int, int]] = {}
+    written_zen_ck_ts: Dict[Tuple[str, str, str, str], int] = {}
     existing_by_cohort: Dict[Tuple[int, str], Dict[Tuple[str, str, str, str], Tuple[int, int]]] = {}
     used_creation_times: Set[int] = set()
 
@@ -6847,11 +6869,17 @@ def _simulate_or_write_batches(
                     else:
                         new_id = -1
                     existing_map[key] = (new_id, incoming_ts)
+                    written_zen_ck_ts[key] = incoming_ts
                     stats.added += 1
                     stats.domain_counts[c.base_domain] = stats.domain_counts.get(c.base_domain, 0) + 1
                 else:
                     row_id, _ = existing
-                    if conflict_policy == "skip" or (conflict_policy == "newer" and not cohort_decision.get(ck, False)):
+                    prev_w_ts = written_zen_ck_ts.get(key)
+                    if (
+                        conflict_policy == "skip"
+                        or (conflict_policy == "newer" and prev_w_ts is None and not cohort_decision.get(ck, False))
+                        or (conflict_policy == "newer" and prev_w_ts is not None and incoming_ts > 0 and prev_w_ts > incoming_ts)
+                    ):
                         stats.skipped_existing += 1
                         continue
                     if write and row_id > 0:
@@ -6859,6 +6887,7 @@ def _simulate_or_write_batches(
                         upd_vals = [full_vals[col_index[mc]] for mc in mutable_cols] + [row_id]
                         cur.execute(update_sql, upd_vals)
                     existing_map[key] = (row_id, incoming_ts)
+                    written_zen_ck_ts[key] = max(prev_w_ts or 0, incoming_ts)
                     stats.updated += 1
                     stats.domain_counts[c.base_domain] = stats.domain_counts.get(c.base_domain, 0) + 1
 
@@ -7431,7 +7460,7 @@ def _read_all_leveldb_live_entries(leveldb_dir: Path) -> Dict[bytes, bytes]:
                 continue
             for seq, vt, uk, uv in recs:
                 prev = best.get(uk)
-                if prev is None or seq >= prev[0]:
+                if prev is None or (seq, vt) >= (prev[0], prev[1]):
                     best[uk] = (seq, vt, uv)
         return {uk: uv for uk, (_, vt, uv) in best.items() if vt == 1}
     finally:
@@ -8079,26 +8108,78 @@ CHROMIUM_BROWSER_SPECS = (
 CHROMIUM_SPECS_BY_ID = {s.browser_id: s for s in CHROMIUM_BROWSER_SPECS}
 
 
+def _is_singleton_lock_pid_valid(lock_target: str, spec: ChromiumBrowserSpec) -> Optional[int]:
+    if "-" not in lock_target:
+        return None
+    host_part, pid_part = lock_target.rsplit("-", 1)
+    if not pid_part.isdigit():
+        return None
+    pid_val = int(pid_part)
+    if not _is_pid_alive_not_zombie(pid_val):
+        return None
+    if spec.browser_id == "custom":
+        return pid_val
+    try:
+        import socket as _sock
+        local_h = _sock.gethostname().lower()
+        lh_stem = local_h.split(".", 1)[0]
+        hp_low = host_part.lower()
+        if hp_low and local_h and hp_low != local_h and hp_low.split(".", 1)[0] != lh_stem:
+            return None
+    except Exception:
+        pass
+    if os.name != "nt":
+        try:
+            pr = subprocess.run(["/bin/ps", "-p", str(pid_val), "-o", "comm="], capture_output=True, text=True, timeout=1.5)
+            comm_low = (pr.stdout or "").strip().lower()
+            if comm_low:
+                sfxs = tuple(s.lower() for s in _chromium_app_suffixes_for_id(spec.browser_id))
+                chr_tokens = ("chrom", "brave", "msedge", "edge", "vivaldi", "opera", "arc", "helium", "ego", "dia", "comet", "tabbit")
+                if not (any(comm_low.endswith(s) for s in sfxs) or any(t in comm_low for t in chr_tokens)):
+                    return None
+        except Exception:
+            pass
+    return pid_val
+
+
+def _cmdline_has_conflicting_user_data_dir(cmd_line: str, resolved_ud: Optional[Path]) -> bool:
+    if resolved_ud is None or "--user-data-dir=" not in cmd_line:
+        return False
+    after = cmd_line.split("--user-data-dir=", 1)[1].lstrip()
+    if not after:
+        return False
+    if after[0] in ('"', "'"):
+        q = after[0]
+        end_q = after.find(q, 1)
+        raw_dir = after[1:end_q] if end_q > 1 else ""
+    else:
+        raw_dir = after.split(None, 1)[0]
+    if not raw_dir:
+        return False
+    try:
+        cand_ud = Path(raw_dir).expanduser().resolve()
+        return cand_ud != resolved_ud
+    except OSError:
+        return False
+
+
 def _find_chromium_main_pids(spec: ChromiumBrowserSpec, root_path: Optional[Path] = None) -> List[int]:
     pids: List[int] = []
+    resolved_ud: Optional[Path] = None
     if root_path is not None:
         ud = root_path / "User Data" if (root_path / "User Data").is_dir() else root_path
         slock = ud / "SingletonLock"
         if slock.is_symlink():
             try:
-                target = os.readlink(slock)
-                if "-" in target:
-                    pid_part = target.rsplit("-", 1)[1]
-                    if pid_part.isdigit():
-                        pid_val = int(pid_part)
-                        if _is_pid_alive_not_zombie(pid_val):
-                            pids.append(pid_val)
+                v_pid = _is_singleton_lock_pid_valid(os.readlink(slock), spec)
+                if v_pid is not None:
+                    pids.append(v_pid)
             except OSError:
                 pass
         try:
             resolved_ud = ud.expanduser().resolve()
             known_roots = [c.expanduser().resolve() for c in _chromium_candidate_roots_for_spec(spec) if c.exists()]
-            if known_roots and not any(resolved_ud == kr or kr in resolved_ud.parents or resolved_ud in kr.parents for kr in known_roots):
+            if known_roots and not any(resolved_ud == kr or kr in resolved_ud.parents for kr in known_roots):
                 return pids
             if not known_roots and spec.browser_id == "custom":
                 return pids
@@ -8106,7 +8187,7 @@ def _find_chromium_main_pids(spec: ChromiumBrowserSpec, root_path: Optional[Path
             pass
 
     suffixes = _chromium_app_suffixes_for_id(spec.browser_id)
-    if sys.platform == "darwin" and suffixes:
+    if sys.platform == "darwin" and suffixes and not pids:
         try:
             res = subprocess.run(["ps", "-ax", "-o", "pid=,comm="], capture_output=True, text=True, timeout=3)
             if res.returncode == 0:
@@ -8114,6 +8195,10 @@ def _find_chromium_main_pids(spec: ChromiumBrowserSpec, root_path: Optional[Path
                     parts = line.strip().split(None, 1)
                     if len(parts) == 2 and any(parts[1].endswith(sfx) for sfx in suffixes):
                         p_int = int(parts[0])
+                        if resolved_ud is not None:
+                            c_r = subprocess.run(["/bin/ps", "-p", str(p_int), "-o", "command="], capture_output=True, text=True, timeout=1.5)
+                            if _cmdline_has_conflicting_user_data_dir(c_r.stdout or "", resolved_ud):
+                                continue
                         if p_int not in pids:
                             pids.append(p_int)
         except Exception:
@@ -8215,13 +8300,11 @@ def _cleanup_dead_chromium_locks(root_or_profile_path: Optional[Path]) -> None:
     if slock.is_symlink():
         try:
             target = os.readlink(slock)
+            if _is_singleton_lock_pid_valid(target, infer_chromium_browser_spec(root_p)) is not None:
+                return
             if "-" in target:
-                pid_part = target.rsplit("-", 1)[1]
-                if pid_part.isdigit():
-                    if _is_pid_alive_not_zombie(int(pid_part)):
-                        return
-                    for sname in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
-                        (ud / sname).unlink(missing_ok=True)
+                for sname in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+                    (ud / sname).unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -8241,7 +8324,7 @@ def _mark_chromium_clean_exit(root_path: Path) -> None:
                     os.replace(tmp_ls, ls_path)
         except Exception:
             pass
-    pdirs = [d for d in ([ud / "Default"] + sorted(ud.glob("Profile *"))) if d.is_dir()][:12]
+    pdirs = [d for d in ([ud / "Default"] + sorted(ud.glob("Profile *"))) if d.is_dir()]
     for pd in pdirs:
         pref_p = pd / "Preferences"
         if not pref_p.is_file() or pref_p.is_symlink():
@@ -8870,7 +8953,8 @@ def rollback_chromium_backup(
                 shutil.rmtree(ls_dir)
 
         idb_root = profile_dir / "IndexedDB"
-        idb_root.mkdir(parents=True, exist_ok=True)
+        if any(r.get("existed") for r in manifest.get("indexeddb", [])):
+            idb_root.mkdir(parents=True, exist_ok=True)
         for rec in manifest.get("indexeddb", []):
             dname = str(rec["dir_name"])
             td = _resolve_safe_subpath(idb_root, dname, err_label="IndexedDB 备份目录")
@@ -9050,6 +9134,7 @@ def _write_or_sim_chromium_cookies(
     )
     existing_map: Dict[Tuple[Any, ...], Tuple[int, int, int, int, int]] = {}
     existing_all_rowids: Dict[Tuple[Any, ...], List[int]] = {}
+    written_chr_ck_ts: Dict[Tuple[Any, ...], int] = {}
     existing_by_bd: Dict[str, Dict[Tuple[Any, ...], List[int]]] = {}
     used_creation: Set[int] = set()
 
@@ -9190,11 +9275,18 @@ def _write_or_sim_chromium_cookies(
                         new_rid = -1
                     t_store_us = c.update_time_us or c.creation_time_us
                     existing_map[uk] = (new_rid, t_store_us, c_chr, int(fields["has_cross_site_ancestor"]), int(fields["source_port"]))
+                    written_chr_ck_ts[uk] = t_store_us
                     stats.added += 1
                     stats.domain_counts[bd] = stats.domain_counts.get(bd, 0) + 1
                 else:
                     rid, _, orig_c_chr, orig_xsite, orig_prt = existing
-                    if conflict_policy == "skip" or (conflict_policy == "newer" and not bd_decision.get(bd, False)):
+                    t_inc_us = c.update_time_us or c.creation_time_us
+                    prev_cw_ts = written_chr_ck_ts.get(uk)
+                    if (
+                        conflict_policy == "skip"
+                        or (conflict_policy == "newer" and prev_cw_ts is None and not bd_decision.get(bd, False))
+                        or (conflict_policy == "newer" and prev_cw_ts is not None and t_inc_us > 0 and prev_cw_ts > t_inc_us)
+                    ):
                         stats.skipped_existing += 1
                         continue
                     enc_blob = encrypt_chromium_cookie_value(target_vault, c.host, c.value, db_version=db_version) if write else b"v10sim"
@@ -9216,6 +9308,7 @@ def _write_or_sim_chromium_cookies(
                         cur.execute(update_sql, upd_vals)
                     t_store_us = c.update_time_us or c.creation_time_us
                     existing_map[uk] = (rid, t_store_us, orig_c_chr, int(fields["has_cross_site_ancestor"]), int(fields["source_port"]))
+                    written_chr_ck_ts[uk] = max(prev_cw_ts or 0, t_store_us)
                     stats.updated += 1
                     stats.domain_counts[bd] = stats.domain_counts.get(bd, 0) + 1
         if write:
@@ -9293,6 +9386,7 @@ def apply_local_storage_to_chromium(
     merged_raw[b"VERSION"] = b"1"
     changed_any = False
     preserved_discord_bds: Set[str] = set()
+    written_chr_ls_ts: Dict[str, int] = {}
 
     for entries, stats in ls_batches:
         for orig_url, kv, src_ts_us in entries:
@@ -9321,27 +9415,44 @@ def apply_local_storage_to_chromium(
                         if dst_tok_c and not dst_out_c and inc_tok_c == dst_tok_c:
                             stats.ls_keys_skipped += len(kv)
                             continue
-                elif conflict_policy == "newer" and src_ts_us > 0 and ex_ts > src_ts_us:
+                elif conflict_policy == "newer" and orig_url not in written_chr_ls_ts and src_ts_us > 0 and ex_ts > src_ts_us:
                     stats.ls_keys_skipped += len(kv)
                     continue
 
             if orig_host_low in _DISCORD_WEB_HOSTS:
                 kv = _sanitize_discord_cross_engine_ls(kv, "chromium", source_engine=source_engine)
 
+            prev_cls_ts = written_chr_ls_ts.get(orig_url)
             orig_prefix = b"_" + orig_url.encode("utf-8") + b"\x00"
             if conflict_policy in ("overwrite", "newer"):
-                for old_uk in [uk for uk in merged_raw if uk.startswith(orig_prefix)]:
-                    del merged_raw[old_uk]
-                size_acc = 0
+                if prev_cls_ts is None:
+                    for old_uk in [uk for uk in merged_raw if uk.startswith(orig_prefix)]:
+                        del merged_raw[old_uk]
+                    cur_kv_state: Dict[str, str] = {}
+                else:
+                    cur_kv_state = dict(existing_ls_map.get(orig_url) or {})
                 for k_str, v_str in sorted(kv.items()):
-                    ek = encode_chromium_domstorage_string(k_str)
-                    ev = encode_chromium_domstorage_string(v_str)
-                    merged_raw[orig_prefix + ek] = ev
-                    size_acc += len(ek) + len(ev)
-                    if ex_kv and k_str in ex_kv:
+                    if prev_cls_ts is not None and k_str in cur_kv_state:
+                        if conflict_policy == "newer" and src_ts_us > 0 and prev_cls_ts > src_ts_us:
+                            stats.ls_keys_skipped += 1
+                            continue
+                        stats.ls_keys_updated += 1
+                    elif ex_kv and k_str in ex_kv:
                         stats.ls_keys_updated += 1
                     else:
                         stats.ls_keys_added += 1
+                    cur_kv_state[k_str] = v_str
+                    ek = encode_chromium_domstorage_string(k_str)
+                    ev = encode_chromium_domstorage_string(v_str)
+                    merged_raw[orig_prefix + ek] = ev
+                size_acc = sum(
+                    len(uk) - len(orig_prefix) + len(uv)
+                    for uk, uv in merged_raw.items()
+                    if uk.startswith(orig_prefix)
+                )
+                existing_ls_map[orig_url] = cur_kv_state
+                existing_ts_map[orig_url] = max(prev_cls_ts or 0, src_ts_us)
+                written_chr_ls_ts[orig_url] = max(prev_cls_ts or 0, src_ts_us)
                 changed_any = True
             else:
                 size_acc = 0
@@ -9411,13 +9522,20 @@ def apply_local_storage_to_chromium(
 
 
 def _origin_url_to_chromium_idb_dir_stem(orig_url: str) -> Optional[str]:
-    parsed = urllib.parse.urlsplit(orig_url)
+    try:
+        parsed = urllib.parse.urlsplit(orig_url)
+        port = parsed.port
+    except ValueError:
+        return None
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
     if scheme not in ("http", "https") or not host:
         return None
+    if ":" in host:
+        if os.name == "nt":
+            return None
+        host = f"[{host}]"
     default_port = 443 if scheme == "https" else 80
-    port = parsed.port
     port_num = 0 if (port is None or port == default_port) else int(port)
     return f"{scheme}_{host}_{port_num}"
 
@@ -9432,6 +9550,10 @@ def apply_firebase_idb_to_chromium(
 ) -> None:
     """Write Firebase Auth IndexedDB (`firebaseLocalStorageDb`) into Target Chromium's `IndexedDB/`."""
     idb_root = target_profile.profile_dir / "IndexedDB"
+    pre_chr_fb_state: Dict[str, Tuple[bool, int]] = {}
+    accum_chr_fb: Dict[str, Dict[str, Tuple[int, Dict[str, Any]]]] = {}
+    batch_hits_by_stem: Dict[str, int] = {}
+
     for entries, stats in fb_batches:
         for orig_url, records, src_ts_us, src_chromium_prof_dir in entries:
             if not records:
@@ -9442,22 +9564,37 @@ def apply_firebase_idb_to_chromium(
             dst_ldb = idb_root / f"{stem}.indexeddb.leveldb"
             dst_blob = idb_root / f"{stem}.indexeddb.blob"
 
-            if dst_ldb.is_dir():
-                if conflict_policy == "skip":
-                    continue
-                if conflict_policy == "newer":
-                    dst_ts = 0
+            if stem not in pre_chr_fb_state:
+                ex_dir = dst_ldb.is_dir()
+                d_ts = 0
+                if ex_dir:
                     try:
                         data_mtimes = [
                             f.stat().st_mtime
                             for f in dst_ldb.iterdir()
                             if f.is_file() and f.suffix.lower() in (".ldb", ".sst", ".log")
                         ]
-                        dst_ts = int((max(data_mtimes) if data_mtimes else dst_ldb.stat().st_mtime) * 1_000_000)
+                        d_ts = int((max(data_mtimes) if data_mtimes else dst_ldb.stat().st_mtime) * 1_000_000)
                     except OSError:
-                        dst_ts = 0
-                    if src_ts_us > 0 and dst_ts > src_ts_us:
-                        continue
+                        d_ts = 0
+                pre_chr_fb_state[stem] = (ex_dir, d_ts)
+            pre_ex_dir, dst_ts = pre_chr_fb_state[stem]
+
+            if pre_ex_dir:
+                if conflict_policy == "skip":
+                    continue
+                if conflict_policy == "newer" and src_ts_us > 0 and dst_ts > src_ts_us:
+                    continue
+
+            batch_hits_by_stem[stem] = batch_hits_by_stem.get(stem, 0) + 1
+            cur_c_acc = accum_chr_fb.setdefault(stem, {})
+            for fk_c, robj_c in records.items():
+                prev_c = cur_c_acc.get(fk_c)
+                if prev_c is None:
+                    cur_c_acc[fk_c] = (src_ts_us, robj_c)
+                elif conflict_policy == "overwrite" or (conflict_policy == "newer" and src_ts_us >= prev_c[0]):
+                    cur_c_acc[fk_c] = (src_ts_us, robj_c)
+            eff_chr_records = {fk_k: rv_t[1] for fk_k, rv_t in cur_c_acc.items()}
 
             stats.idb_origins_written += 1
             stats.idb_records_written += len(records)
@@ -9505,9 +9642,16 @@ def apply_firebase_idb_to_chromium(
             existing_origin_ident: Optional[str] = None
             max_seen_db_id = 0
             if dst_ldb.is_dir():
+                has_ldb_data = any(
+                    f.is_file() and f.suffix.lower() in (".ldb", ".sst", ".log") and f.stat().st_size > 0
+                    for f in dst_ldb.iterdir()
+                )
                 try:
                     existing_live = _dump_idb_leveldb_live_records(dst_ldb)
-                except Exception:
+                except Exception as dump_exc:
+                    if has_ldb_data:
+                        stats.warnings.append(f"跳过不可解析的目标 IndexedDB 目录 ({dst_ldb.name}): {dump_exc}")
+                        continue
                     existing_live = {}
                 raw_max_db = existing_live.get(b"\x00\x00\x00\x00\x01")
                 if raw_max_db:
@@ -9535,7 +9679,7 @@ def apply_firebase_idb_to_chromium(
                             continue
 
             idb_root.mkdir(parents=True, exist_ok=True)
-            if src_chromium_prof_dir is not None and not non_fb_db_ids:
+            if src_chromium_prof_dir is not None and not non_fb_db_ids and batch_hits_by_stem.get(stem, 1) == 1:
                 src_ldb = src_chromium_prof_dir / "IndexedDB" / f"{stem}.indexeddb.leveldb"
                 src_blob = src_chromium_prof_dir / "IndexedDB" / f"{stem}.indexeddb.blob"
                 src_has_non_fb = False
@@ -9576,7 +9720,7 @@ def apply_firebase_idb_to_chromium(
                 return n.to_bytes(1 if n <= 0 else (n.bit_length() + 7) // 8, "little")
 
             origin_ident = existing_origin_ident or f"{stem}@1"
-            rec_count = len(records)
+            rec_count = len(eff_chr_records)
             if non_fb_db_ids:
                 fb_db_id = min(existing_fb_db_ids) if existing_fb_db_ids else (max(max_seen_db_id, max(non_fb_db_ids)) + 1)
                 new_max_db_id = max(max_seen_db_id, fb_db_id, max(non_fb_db_ids))
@@ -9634,7 +9778,7 @@ def apply_firebase_idb_to_chromium(
                 merged_map[db_meta_pfx + tail_b] = val_b
 
             ver_no = 1
-            for fk, fobj in sorted(records.items()):
+            for fk, fobj in sorted(eff_chr_records.items()):
                 idb_k_tail = b"\x01" + _encode_idb_utf16be_with_len(fk)
                 data_key = _encode_idb_key_prefix_bytes(fb_db_id, 1, 1) + idb_k_tail
                 exists_key = _encode_idb_key_prefix_bytes(fb_db_id, 1, 2) + idb_k_tail
@@ -11244,16 +11388,17 @@ def decode_gecko_idb_key(buf: bytes) -> Any:
             if (b0 & 0x80) == 0:
                 chars.append(chr(max(0, b0 - 1)))
                 pos += 1
-            elif (b0 & 0xC0) == 0x80 and pos + 1 < n:
-                c = ((b0 << 8) | buf[pos + 1]) & 0x3FFF
+            elif (b0 & 0xC0) == 0x80:
+                b1 = buf[pos + 1] if pos + 1 < n else 0
+                c = ((b0 << 8) | b1) & 0x3FFF
                 chars.append(chr(c + 0x7F))
                 pos += 2
-            elif pos + 2 < n:
-                c = ((b0 << 16) | (buf[pos + 1] << 8) | buf[pos + 2]) & 0x3FFFFF
+            else:
+                b1 = buf[pos + 1] if pos + 1 < n else 0
+                b2 = buf[pos + 2] if pos + 2 < n else 0
+                c = ((b0 << 16) | (b1 << 8) | b2) & 0x3FFFFF
                 chars.append(chr(c >> 6))
                 pos += 3
-            else:
-                break
         return "".join(chars)
     if t == 0x10 and len(buf) <= 9:
         padded = (buf[1:] + b"\x00" * 8)[:8]
@@ -13094,7 +13239,7 @@ def _transcode_chromium_manifest_for_gecko(
                 and sw_fp.resolve().is_relative_to(src_dir.resolve())
             ):
                 try:
-                    sw_head = sw_fp.read_text(encoding="utf-8", errors="ignore")[:16384]
+                    sw_head = sw_fp.read_text(encoding="utf-8", errors="ignore")[:524288]
                     if re.search(r"^\s*(?:import\s+(?:[\w*{]|['\"])|export\s+)", sw_head, re.MULTILINE):
                         bg["type"] = "module"
                 except Exception:
@@ -13552,7 +13697,7 @@ def _write_gecko_webext_storage_local_sqlite(
             conn.execute("INSERT OR REPLACE INTO object_store(id, auto_increment, name, key_path) VALUES (1, 0, 'storage-local-data', NULL)")
 
         existing_keys: Set[bytes] = {bytes(r[0]) for r in conn.execute("SELECT key FROM object_data WHERE object_store_id = 1").fetchall()}
-        if conflict_policy in ("overwrite", "newer") and existing_keys:
+        if conflict_policy == "overwrite" and existing_keys:
             conn.execute("DELETE FROM object_data WHERE object_store_id = 1")
             conn.execute("DELETE FROM file")
             fdir_old = sq_path.with_suffix(".files")
@@ -18323,7 +18468,7 @@ function toggleDomainWithSso(bd, nextChecked) {
       entry.sso_linked_domains.forEach(function(peer) {
         if (nextChecked) {
           const pe = allSites.find(function(x) { return x.base_domain === peer; });
-          if (pe && !(hideTrk && pe.is_tracker_domain)) selectedDomains.add(peer);
+          if (pe && !(hideTrk && pe.is_tracker_domain) && usableCountsForSite(pe).total > 0) selectedDomains.add(peer);
         } else {
           selectedDomains.delete(peer);
         }
@@ -19726,7 +19871,11 @@ if (jobChannel) {
   jobChannel.onmessage = function(ev) {
     const d = ev && ev.data;
     if (d && d.type === "job_claimed" && !window.__bsHasUrlJob) {
-      try { sessionStorage.removeItem("bs_pending_job_id"); } catch (e) {}
+      try {
+        if (!d.job_id || sessionStorage.getItem("bs_pending_job_id") === d.job_id) {
+          sessionStorage.removeItem("bs_pending_job_id");
+        }
+      } catch (e) {}
     }
   };
 }
@@ -19738,7 +19887,9 @@ function detectPendingBootJobId() {
     if (urlJob) {
       window.__bsHasUrlJob = true;
       try {
-        const cleanUrl = window.location.pathname + window.location.hash;
+        params.delete("job");
+        const qLeft = params.toString();
+        const cleanUrl = window.location.pathname + (qLeft ? ("?" + qLeft) : "") + window.location.hash;
         window.history.replaceState(null, "", cleanUrl || "/");
       } catch (e) {}
       if (jobChannel) {
@@ -19999,14 +20150,40 @@ def create_gui_http_server(
                         self._send_json(413, {"error": "请求体超过 256 MiB 安全上限。", "code": "payload_too_large"})
                         return
                     req = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
-                except (ValueError, UnicodeDecodeError) as parse_exc:
+                except (ValueError, UnicodeDecodeError, RecursionError) as parse_exc:
                     self._send_json(400, {"error": f"无效的 JSON 请求体: {parse_exc}", "code": "bad_json"})
                     return
                 if not isinstance(req, dict):
                     self._send_json(400, {"error": "请求体必须为 JSON 对象。", "code": "bad_json"})
                     return
+
+                def _opt_str_list(val: Any, field: str) -> Optional[List[str]]:
+                    if val is None:
+                        return None
+                    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                        raise MigrationError(f"参数 `{field}` 必须为字符串数组。", "invalid_args")
+                    return val
+
+                req_arc_profs = _opt_str_list(req.get("arc_profiles"), "arc_profiles") or ()
+                req_domains = _opt_str_list(req.get("domains"), "domains") or ()
+                req_sel_bds = _opt_str_list(req.get("selected_base_domains"), "selected_base_domains")
+                req_sel_exts = _opt_str_list(req.get("selected_extension_ids"), "selected_extension_ids")
+                raw_zp_in = req.get("zen_profile")
+                if raw_zp_in is not None and not isinstance(raw_zp_in, str):
+                    raise MigrationError("参数 `zen_profile` 必须为字符串。", "invalid_args")
+
                 raw_bundle_in = req.get("bundle_data")
                 bundle_in = _decode_bundle_obj(raw_bundle_in) if raw_bundle_in else None
+                if bundle_in is not None:
+                    if not isinstance(bundle_in, dict) or not isinstance(bundle_in.get("profiles", []), list):
+                        raise MigrationError("无效的会话包结构 (`profiles` 必须为数组)。", "bundle_invalid")
+                    for bp_chk in bundle_in.get("profiles", []):
+                        if not isinstance(bp_chk, dict):
+                            raise MigrationError("无效的会话包配置项。", "bundle_invalid")
+                        if bp_chk.get("cookies") is not None and not isinstance(bp_chk.get("cookies"), list):
+                            raise MigrationError("无效的会话包 `cookies` 字段。", "bundle_invalid")
+                        if bp_chk.get("local_storage") is not None and not isinstance(bp_chk.get("local_storage"), dict):
+                            raise MigrationError("无效的会话包 `local_storage` 字段。", "bundle_invalid")
                 raw_req_src = req.get("source_browser")
                 raw_req_tgt = req.get("target_browser")
                 req_path = urllib.parse.urlsplit(self.path).path
@@ -20233,7 +20410,7 @@ def create_gui_http_server(
                     eff_zp_arg = _safe_gui_zen_profile_arg(tgt_ep, req.get("zen_profile"))
                     catalog = scan_any_site_catalog(
                         src_ep,
-                        source_profile_filters=req.get("arc_profiles") or (),
+                        source_profile_filters=req_arc_profs,
                         target_ep=tgt_ep,
                         target_profile_selector=eff_zp_arg,
                         bundle_data=bundle_in,
@@ -20244,7 +20421,7 @@ def create_gui_http_server(
                     eff_zp_arg = _safe_gui_zen_profile_arg(tgt_ep, req.get("zen_profile"))
                     ext_cat = scan_any_extension_catalog(
                         src_ep,
-                        source_profile_filters=req.get("arc_profiles") or (),
+                        source_profile_filters=req_arc_profs,
                         target_ep=tgt_ep,
                         target_profile_selector=eff_zp_arg,
                         bundle_data=bundle_in,
@@ -20255,13 +20432,13 @@ def create_gui_http_server(
                     if bundle_in:
                         b_dict = filter_bundle_dict_for_export(
                             bundle_in,
-                            source_profile_filters=req.get("arc_profiles") or (),
-                            selected_base_domains=req.get("selected_base_domains"),
+                            source_profile_filters=req_arc_profs,
+                            selected_base_domains=req_sel_bds,
                             include_cookies=exp_inc_ck,
                             include_session=bool(req.get("include_session", True)),
                             include_local_storage=bool(req.get("include_local_storage", True)),
                             include_extensions=bool(req.get("include_extensions", False)),
-                            selected_extension_ids=req.get("selected_extension_ids"),
+                            selected_extension_ids=req_sel_exts,
                             strip_waf_cookies=bool(req.get("strip_waf_cookies", True)),
                             auto_link_sso=bool(req.get("auto_link_sso", True)),
                         )
@@ -20270,19 +20447,21 @@ def create_gui_http_server(
                         exp_src_sel = eff_source or (exp_src_ep.browser_id if exp_src_ep else None)
                         b_dict = export_sessions_to_bundle_dict(
                             source_selector=exp_src_sel,
-                            source_profile_filters=req.get("arc_profiles") or (),
-                            selected_base_domains=req.get("selected_base_domains"),
+                            source_profile_filters=req_arc_profs,
+                            selected_base_domains=req_sel_bds,
                             include_cookies=exp_inc_ck,
                             include_session=bool(req.get("include_session", True)),
                             include_local_storage=bool(req.get("include_local_storage", True)),
                             include_extensions=bool(req.get("include_extensions", False)),
-                            selected_extension_ids=req.get("selected_extension_ids"),
+                            selected_extension_ids=req_sel_exts,
                             strip_waf_cookies=bool(req.get("strip_waf_cookies", True)),
                             auto_link_sso=bool(req.get("auto_link_sso", True)),
                         )
                     bname = str((b_dict.get("source") or {}).get("browser_id") or "browser").replace("/", "-")
                     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
                     exp_pw = req.get("passphrase")
+                    if exp_pw is not None and not isinstance(exp_pw, str):
+                        raise MigrationError("参数 `passphrase` 必须为字符串。", "invalid_args")
                     if isinstance(exp_pw, str) and len(exp_pw) > 0:
                         psb_bytes = serialize_session_bundle_bytes(b_dict, passphrase=exp_pw)
                         self._send_json(
@@ -20311,8 +20490,8 @@ def create_gui_http_server(
                     )
                     self._send_json(200, {"bundle": _encode_bundle_obj(decoded_b)})
                 elif req_path == "/api/import":
-                    sel_bds = req.get("selected_base_domains")
-                    sel_exts = req.get("selected_extension_ids")
+                    sel_bds = req_sel_bds
+                    sel_exts = req_sel_exts
                     inc_ck = req.get("include_cookies")
                     inc_ls = req.get("include_local_storage")
                     inc_ext = bool(req.get("include_extensions"))
@@ -20320,6 +20499,12 @@ def create_gui_http_server(
                     st_waf = req.get("strip_waf_cookies")
                     lnk_sso = req.get("auto_link_sso")
                     relaunch_flag = req.get("relaunch_target")
+                    cp_arg = req.get("conflict_policy") or "overwrite"
+                    if cp_arg not in ("overwrite", "newer", "skip"):
+                        raise MigrationError(f"无效的 conflict_policy: {cp_arg!r}", "invalid_args")
+                    pm_arg = req.get("partitioned_mode") or "convert"
+                    if pm_arg not in ("convert", "skip"):
+                        raise MigrationError(f"无效的 partitioned_mode: {pm_arg!r}", "invalid_args")
                     is_dry = bool(req.get("dry_run"))
                     if not is_dry and not mutation_lock.acquire(blocking=False):
                         self._send_json(409, {"error": "已有迁移或回滚任务正在执行，请等待完成后重试。", "code": "busy"})
@@ -20359,9 +20544,9 @@ def create_gui_http_server(
                                         source_selector=resolved_src_sel,
                                         target_selector=resolved_tgt_sel,
                                         target_profile_selector=eff_zp_imp,
-                                        source_profile_filters=req.get("arc_profiles") or (),
+                                        source_profile_filters=req_arc_profs,
                                         bundle_data=bundle_in,
-                                        domain_filters=req.get("domains") or (),
+                                        domain_filters=req_domains,
                                         selected_base_domains=sel_bds if sel_bds is not None else None,
                                         conflict_policy=req.get("conflict_policy") or "overwrite",
                                         include_cookies=True if inc_ck is None else bool(inc_ck),
@@ -20429,9 +20614,9 @@ def create_gui_http_server(
                             source_selector=resolved_src_sel,
                             target_selector=resolved_tgt_sel,
                             target_profile_selector=eff_zp_imp,
-                            source_profile_filters=req.get("arc_profiles") or (),
+                            source_profile_filters=req_arc_profs,
                             bundle_data=bundle_in,
-                            domain_filters=req.get("domains") or (),
+                            domain_filters=req_domains,
                             selected_base_domains=sel_bds if sel_bds is not None else None,
                             conflict_policy=req.get("conflict_policy") or "overwrite",
                             include_cookies=True if inc_ck is None else bool(inc_ck),
@@ -20628,7 +20813,7 @@ def launch_local_gui(
                             except Exception:
                                 continue
                         has_script_tok = any(tok in cmd_line for tok in ("browser_sessions", "arc2zen_cookies", "chromium2firefox_sessions"))
-                        if (owns_listen_port and ("python" in cmd_line or has_script_tok)) or (has_script_tok and not shutil.which("lsof") and not Path("/usr/sbin/lsof").is_file()):
+                        if owns_listen_port and ("python" in cmd_line or has_script_tok):
                             os.kill(health_pid, signal.SIGTERM)
                             for _ in range(15):
                                 time.sleep(0.1)
