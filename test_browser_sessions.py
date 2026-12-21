@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.9")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.9")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.10")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.10")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.9", html)
+            self.assertIn("v0.2.10", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.9")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.9")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.10")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.10")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -3953,6 +3953,668 @@ function tick() {{ return new Promise(function(r) {{ Promise.resolve().then(func
         )
         self.assertEqual(jsc_run.returncode, 0, f"JSC v0.2.9 harness failed: {jsc_run.stdout}\\n{jsc_run.stderr}")
         self.assertIn("JSC_V029_ROUTE_MEMORY_OK", jsc_run.stdout)
+
+    def test_18_v0210_blind_spots_shift_range_sso_psb_export_csrf_prefs_and_engine_guards(self) -> None:
+        import base64
+        import re
+
+        # 1. Semver sorting & non-aliasing extension profile merge (EXT-05, EXT-06)
+        self.assertGreater(
+            mod._chromium_ext_version_sort_key("1.10.0_0"),
+            mod._chromium_ext_version_sort_key("1.9.0_0"),
+        )
+        p_a = {
+            "name": "Ext",
+            "version": "1.9.0",
+            "source_profiles": ["Default"],
+            "sample_keys": ["k1"],
+            "idb_databases": ["db1"],
+            "storage_local_count": 2,
+            "storage_sync_count": 1,
+            "ext_ls_count": 3,
+            "idb_item_count": 0,
+            "has_config": True,
+            "enabled": False,
+        }
+        p_b = {
+            "name": "Ext",
+            "version": "1.10.0",
+            "source_profiles": ["Profile 1"],
+            "sample_keys": ["k2"],
+            "idb_databases": ["db2"],
+            "storage_local_count": 1,
+            "storage_sync_count": 0,
+            "ext_ls_count": 5,
+            "idb_item_count": 2,
+            "has_config": True,
+            "enabled": True,
+        }
+        merged_ext = mod._merge_ext_profile_item(dict(p_a), p_b)
+        self.assertEqual(p_a["source_profiles"], ["Default"])
+        self.assertEqual(merged_ext["source_profiles"], ["Default", "Profile 1"])
+        self.assertEqual(merged_ext["ext_ls_count"], 5)
+        self.assertEqual(merged_ext["version"], "1.10.0")
+        self.assertTrue(merged_ext["enabled"])
+
+        # 2. Discord conflict_policy="newer" rescues logged-out target & "skip" strips cross-engine keys (BS-3, BS-8)
+        discord_ep = 1420070400000
+        uid_b64 = base64.urlsafe_b64encode(b"123456789012345678").decode("ascii").rstrip("=")
+        ts_sec = (int(time.time()) - 3600) - (discord_ep // 1000)
+        ts_b64 = base64.urlsafe_b64encode(ts_sec.to_bytes(4, "big")).decode("ascii").rstrip("=")
+        valid_tok = f"{uid_b64}.{ts_b64}.hmac_signature_stub_1234567890"
+
+        zen_root = self.root / "zen_v0210_root"
+        zen_prof = zen_root / "Profiles" / "p1.default"
+        zen_prof.mkdir(parents=True, exist_ok=True)
+        (zen_root / "profiles.ini").write_text(
+            "[Profile0]\nName=Default\nIsRelative=1\nPath=Profiles/p1.default\nDefault=1\n",
+            encoding="utf-8",
+        )
+        z_init_conn = sqlite3.connect(str(zen_prof / "cookies.sqlite"))
+        mod._ensure_moz_cookies_initialized(z_init_conn)
+        now_init_us = int(time.time() * 1_000_000)
+        exp_init_ms = (int(time.time()) + 3600) * 1000
+        # Thumbnail container (userContextId=4294967294) and privateBrowsingId=1 must NOT count as target-present!
+        z_init_conn.execute(
+            "INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, inBrowserElement, sameSite, schemeMap, isPartitionedAttributeSet, updateTime) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("^userContextId=4294967294", "VISITOR", "thumb", ".youtube.com", "/", exp_init_ms, now_init_us, now_init_us, 1, 1, 0, 0, 2, 0, now_init_us),
+        )
+        z_init_conn.execute(
+            "INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, lastAccessed, creationTime, isSecure, isHttpOnly, inBrowserElement, sameSite, schemeMap, isPartitionedAttributeSet, updateTime) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("^privateBrowsingId=1", "NID", "priv", ".google.com", "/", exp_init_ms, now_init_us, now_init_us, 1, 1, 0, 0, 2, 0, now_init_us),
+        )
+        z_init_conn.commit()
+        z_init_conn.close()
+        now_us = int(time.time() * 1_000_000)
+        zp_info = mod.resolve_any_endpoint(str(zen_root), for_source=True).gecko_profiles[0]
+        spec_d = mod.build_gecko_origin_spec("https://discord.com", 0)
+        assert spec_d is not None
+        # Target Zen has a VERY NEW (now_us + 60s) logged-out Discord LS state + cross-engine installation_id_v3
+        mod.apply_local_storage_to_zen(
+            zp_info,
+            [([(spec_d, {"token": "null", "tokens": "{}", "installation_id_v3": '"old-gecko-install"'}, now_us + 60_000_000)], mod.ProfileImportStats("z", "z", 0, "Default"))],
+            conflict_policy="overwrite",
+            source_engine="gecko",
+            now_us=now_us + 60_000_000,
+        )
+        # Source Chromium has an OLDER origin timestamp (now_us - 7200s) but a VALID logged-in token!
+        st_newer = mod.ProfileImportStats("Default", "Default", 0, "Personal")
+        mod.apply_local_storage_to_zen(
+            zp_info,
+            [([(spec_d, {"token": json.dumps(valid_tok), "installation_id_v3": '"chromium-install-should-strip"', "deviceProperties": '{"os":"Mac"}'}, now_us - 7200 * 1_000_000)], st_newer)],
+            conflict_policy="newer",
+            source_engine="chromium",
+            now_us=now_us + 65_000_000,
+        )
+        zen_ls_after, _ = mod.read_gecko_profile_local_storage(zen_prof, use_cache=False)
+        d_kv = zen_ls_after.get(0, {}).get("https://discord.com", {})
+        self.assertEqual(d_kv.get("token"), json.dumps(valid_tok))
+        self.assertNotIn("installation_id_v3", d_kv)
+        self.assertNotIn("deviceProperties", d_kv)
+
+        # 3. Gecko thumbnail/private container exclusion in _collect_target_domain_stats (BS-1)
+        #    + DBSC __Secure-1PSIDTS detection & invalid cookie filtering in scan_any_site_catalog (BS-2)
+        #    + SSO expansion AFTER only_auth_sites filter (EXT-09)
+
+        cr_ud = self.root / "chrome_v0210" / "Google" / "Chrome" / "User Data"
+        c_ts = self._chromium_ts(time.time() - 30)
+        fut = self._chromium_ts(time.time() + 86400 * 10)
+        self._create_arc_db(
+            cr_ud / "Default" / "Network" / "Cookies",
+            [
+                # Google has auth cookie + DBSC short-lived __Secure-1PSIDTS
+                (c_ts, ".google.com", "", "SID", "", encrypt_chromium_v10(self.passphrase, ".google.com", "sid_val"), "/", fut, 1, 1, c_ts, 1, 1, 2, c_ts),
+                (c_ts, ".google.com", "", "__Secure-1PSIDTS", "", encrypt_chromium_v10(self.passphrase, ".google.com", "dbsc_rot"), "/", fut, 1, 1, c_ts, 1, 1, 2, c_ts),
+                # YouTube only has a non-auth preference cookie (PREF), linked via Google SSO group!
+                (c_ts, ".youtube.com", "", "PREF", "", encrypt_chromium_v10(self.passphrase, ".youtube.com", "f6=400"), "/", fut, 1, 0, c_ts, 1, 1, 2, c_ts),
+                # Malformed control-char cookie name on bogus.example -> must be filtered out of catalog!
+                (c_ts, ".bogus.example", "", "bad\x01name", "", encrypt_chromium_v10(self.passphrase, ".bogus.example", "v"), "/", fut, 1, 0, c_ts, 1, 1, 2, c_ts),
+            ],
+        )
+        src_ep = mod.resolve_any_endpoint(str(cr_ud), for_source=True)
+        tgt_ep = mod.resolve_any_endpoint(str(zen_root))
+        cat_items = mod.scan_any_site_catalog(src_ep, target_ep=tgt_ep)
+        by_dom = {item.base_domain: item for item in cat_items}
+        self.assertNotIn("bogus.example", by_dom)
+        self.assertIn("google.com", by_dom)
+        self.assertTrue(by_dom["google.com"].is_dbsc_risk)
+        self.assertEqual(by_dom["google.com"].zen_existing_count, 0)
+        self.assertEqual(by_dom["youtube.com"].zen_existing_count, 0)
+
+        # Migrate with only_auth_sites=True and auto_link_sso=True: youtube.com MUST be pulled in via Google SSO!
+        rep_sso = mod.run_universal_session_migration(
+            source_selector=str(cr_ud),
+            target_selector=str(zen_root),
+            only_auth_sites=True,
+            auto_link_sso=True,
+            explicit_passphrase=self.passphrase,
+        )
+        self.assertGreaterEqual(rep_sso.summary_totals()["added"], 3)
+        conn_z = sqlite3.connect(str(zen_prof / "cookies.sqlite"))
+        yt_rows = conn_z.execute("SELECT name FROM moz_cookies WHERE host='.youtube.com' AND originAttributes=''").fetchall()
+        conn_z.close()
+        self.assertEqual([r[0] for r in yt_rows], ["PREF"])
+
+        # Create a fake storage-sync-v2.sqlite-wal sidecar and verify rollback_zen_backup cleans it up (BS-5)
+        (zen_prof / "storage-sync-v2.sqlite-wal").write_bytes(b"stale-wal")
+        mod.rollback_zen_backup(zp_info)
+        self.assertFalse((zen_prof / "storage-sync-v2.sqlite-wal").exists())
+
+        # 4. HTTP Server guards: 403 csrf_expired, 413 payload_too_large, stale zen_profile fallback,
+        #    encrypted .psb /api/export round-trip, and UTF-8 /extensions-guide 404 page
+        srv, csrf_tok = mod.create_gui_http_server(arc_path=str(cr_ud), zen_path=str(zen_root), port=0)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            base_u = f"http://127.0.0.1:{srv.server_address[1]}"
+            # 403 csrf_expired
+            bad_req = urllib.request.Request(
+                base_u + "/api/scan",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "X-Arc2Zen-Token": "wrong-token"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm403:
+                urllib.request.urlopen(bad_req, timeout=5)
+            self.assertEqual(cm403.exception.code, 403)
+            err403 = json.loads(cm403.exception.read().decode("utf-8"))
+            self.assertEqual(err403.get("code"), "csrf_expired")
+
+            # Stale zen_profile fallback in /api/scan (S3-04)
+            stale_prof_req = urllib.request.Request(
+                base_u + "/api/scan",
+                data=json.dumps({"zen_profile": "/nonexistent/deleted/gecko.profile"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Arc2Zen-Token": csrf_tok},
+                method="POST",
+            )
+            with urllib.request.urlopen(stale_prof_req, timeout=5) as r_sp:
+                sp_data = json.loads(r_sp.read().decode("utf-8"))
+            self.assertEqual(Path(sp_data["selected_zen_path"]).resolve(), zen_prof.resolve())
+
+            # Encrypted .psb /api/export + /api/decode_bundle round-trip (S3-03)
+            bundle_sample = {
+                "format": "browser-sessions-bundle",
+                "version": 2,
+                "source": {"browser_id": "chrome"},
+                "profiles": [{"id": "Default", "label": "Default", "cookies": [], "local_storage": {}}],
+            }
+            exp_psb_req = urllib.request.Request(
+                base_u + "/api/export",
+                data=json.dumps({"bundle_data": bundle_sample, "passphrase": "unit-test-psb-secret"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Arc2Zen-Token": csrf_tok},
+                method="POST",
+            )
+            with urllib.request.urlopen(exp_psb_req, timeout=5) as r_psb:
+                psb_res = json.loads(r_psb.read().decode("utf-8"))
+            self.assertTrue(psb_res.get("encrypted"))
+            self.assertTrue(psb_res["filename"].endswith(".psb"))
+            raw_psb = base64.b64decode(psb_res["psb_b64"])
+            self.assertTrue(raw_psb.startswith(b"PSBE1\x00"))
+            dec_bundle = mod.deserialize_session_bundle_bytes(raw_psb, passphrase="unit-test-psb-secret")
+            self.assertEqual(dec_bundle["format"], "browser-sessions-bundle")
+
+            # Clean UTF-8 404 on /extensions-guide when none generated (S3-08)
+            with self.assertRaises(urllib.error.HTTPError) as cm404:
+                urllib.request.urlopen(base_u + "/extensions-guide", timeout=5)
+            self.assertEqual(cm404.exception.code, 404)
+            body404 = cm404.exception.read().decode("utf-8")
+            self.assertIn("当前暂无待处理的拓展安装向导", body404)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 5. Frontend JavaScriptCore verification:
+        #    - Shift-click multi-row range selection on sites & extensions (S3-01)
+        #    - SSO preset propagation & "+1 SSO关联" summary count (S3-02)
+        #    - Shift+Click encrypted .psb export (S3-03)
+        #    - 403 csrf_expired transparent token refresh & retry (S3-05)
+        #    - bs_workbench_prefs_v1 persistence across reloads (S3-04)
+        jsc_bin = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+        if not jsc_bin.is_file():
+            return
+
+        rendered = mod.GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps("old-csrf-1")).replace("__TOOL_VERSION__", mod.TOOL_VERSION)
+        scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", rendered, flags=re.S | re.I)
+        main_js = scripts[-1]
+        id_tags = re.findall(r"<([a-zA-Z0-9]+)\b[^>]*\bid=\"([^\"]+)\"[^>]*>", rendered)
+
+        harness_v0210 = f"""
+const __ID_TAGS__ = {json.dumps(id_tags)};
+const __MAIN_JS__ = {json.dumps(main_js)};
+
+function makeStorage() {{
+  const map = Object.create(null);
+  return {{
+    getItem: function(k) {{ return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null; }},
+    setItem: function(k, v) {{ map[String(k)] = String(v); }},
+    removeItem: function(k) {{ delete map[String(k)]; }}
+  }};
+}}
+
+function bootV0210Page(localStore, opts) {{
+  const options = opts || {{}};
+  function makeClassList() {{
+    const set = new Set();
+    return {{
+      add: function() {{ for (let i = 0; i < arguments.length; i++) set.add(String(arguments[i])); }},
+      remove: function() {{ for (let i = 0; i < arguments.length; i++) set.delete(String(arguments[i])); }},
+      toggle: function(cls, force) {{
+        const next = (force === undefined) ? !set.has(cls) : Boolean(force);
+        if (next) set.add(cls); else set.delete(cls);
+        return next;
+      }},
+      contains: function(cls) {{ return set.has(cls); }},
+      _resetFrom: function(s) {{
+        set.clear();
+        String(s || "").split(/\\s+/).filter(Boolean).forEach(function(c) {{ set.add(c); }});
+      }}
+    }};
+  }}
+
+  const byId = Object.create(null);
+  const presetBtns = [];
+  let lastDownload = null;
+  function makeEl(tag, id) {{
+    const listeners = Object.create(null);
+    const attrs = Object.create(null);
+    const cl = makeClassList();
+    const el = {{
+      tagName: String(tag || "DIV").toUpperCase(),
+      id: id || "",
+      hidden: false,
+      disabled: false,
+      checked: true,
+      textContent: "",
+      title: "",
+      href: "",
+      download: "",
+      dataset: Object.create(null),
+      style: Object.create(null),
+      children: [],
+      classList: cl,
+      _innerHTML: "",
+      _value: "",
+      set className(v) {{ cl._resetFrom(v); }},
+      get className() {{ return ""; }},
+      set innerHTML(v) {{
+        this._innerHTML = String(v == null ? "" : v);
+        this.children = [];
+        if (this.tagName === "SELECT" && this._innerHTML.indexOf("<option") !== -1) {{
+          const optRe = /<option([^>]*)>(.*?)<\\/option>/gi;
+          let m;
+          while ((m = optRe.exec(this._innerHTML)) !== null) {{
+            const o = makeEl("OPTION", "");
+            const vm = /value="([^"]*)"/.exec(m[1]);
+            o._value = vm ? vm[1] : "";
+            o.disabled = /\\bdisabled\\b/.test(m[1]);
+            o.selected = /\\bselected\\b/.test(m[1]);
+            o.textContent = m[2];
+            this.children.push(o);
+          }}
+        }}
+        const cbMatch = /class="profCheck"\\s+value="([^"]*)"/.exec(this._innerHTML);
+        if (cbMatch) {{
+          const cb = makeEl("INPUT", "");
+          cb.classList.add("profCheck");
+          cb._value = cbMatch[1];
+          cb.checked = /\\bchecked\\b/.test(this._innerHTML);
+          this._profCb = cb;
+          this.children.push(cb);
+        }} else {{
+          this._profCb = null;
+        }}
+      }},
+      get innerHTML() {{ return this._innerHTML; }},
+      appendChild: function(ch) {{ this.children.push(ch); return ch; }},
+      remove: function() {{}},
+      click: function() {{
+        if (this.tagName === "A" && this.download) {{
+          lastDownload = {{ download: this.download, href: this.href }};
+        }}
+        this.dispatchEvent({{ type: "click", target: this }});
+      }},
+      focus: function() {{}},
+      blur: function() {{}},
+      scrollIntoView: function() {{}},
+      setAttribute: function(k, v) {{ attrs[k] = String(v); }},
+      getAttribute: function(k) {{ return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; }},
+      addEventListener: function(type, fn) {{
+        if (!listeners[type]) listeners[type] = [];
+        listeners[type].push(fn);
+      }},
+      dispatchEvent: function(ev) {{
+        const e = ev || {{}};
+        if (!e.target) e.target = this;
+        if (!e.stopPropagation) e.stopPropagation = function() {{}};
+        if (!e.preventDefault) e.preventDefault = function() {{}};
+        const arr = listeners[e.type] || [];
+        for (let i = 0; i < arr.length; i++) arr[i].call(this, e);
+      }},
+      querySelector: function(sel) {{
+        if (sel === "input" && this._profCb) return this._profCb;
+        return null;
+      }},
+      closest: function() {{ return null; }},
+      get options() {{
+        if (this.tagName !== "SELECT") return undefined;
+        const out = [];
+        function walk(node) {{
+          for (let i = 0; i < node.children.length; i++) {{
+            const c = node.children[i];
+            if (c.tagName === "OPTION") out.push(c);
+            else if (c.children && c.children.length) walk(c);
+          }}
+        }}
+        walk(this);
+        return out;
+      }},
+      get selectedIndex() {{
+        if (this.tagName !== "SELECT") return -1;
+        const opts = this.options;
+        for (let i = 0; i < opts.length; i++) if (opts[i].selected) return i;
+        return opts.length ? 0 : -1;
+      }},
+      get value() {{
+        if (this.tagName !== "SELECT") return this._value;
+        const opts = this.options;
+        const idx = this.selectedIndex;
+        return (idx >= 0 && opts[idx]) ? opts[idx].value : this._value;
+      }},
+      set value(v) {{
+        const sv = String(v == null ? "" : v);
+        this._value = sv;
+        if (this.tagName === "SELECT") {{
+          const opts = this.options;
+          for (let i = 0; i < opts.length; i++) opts[i].selected = (opts[i].value === sv);
+        }}
+      }}
+    }};
+    if (id) byId[id] = el;
+    return el;
+  }}
+
+  __ID_TAGS__.forEach(function(pair) {{
+    const el = makeEl(pair[0], pair[1]);
+    if (pair[1] === "sourceBrowser" || pair[1] === "targetBrowser" || pair[1] === "zenProfile") {{
+      el.innerHTML = '<option value="">正在检测…</option>';
+    }}
+    if (pair[1] === "conflictPolicy") {{
+      el.innerHTML = '<option value="overwrite" selected>overwrite</option><option value="newer">newer</option><option value="skip">skip</option>';
+    }}
+    if (pair[1] === "siteSort" || pair[1] === "extSort") el._value = "alpha";
+    if (pair[1] === "siteSearch" || pair[1] === "extSearch") el._value = "";
+    if (["noticeBar", "clearBundleBtn", "mappingDrawer", "extFilterTabs", "installMissingExtWrap", "catalogLoadingBar", "extsInspectorWrap", "reportPanel", "openExtGuideBtn", "openTargetBtn", "spinDry", "spinImp", "spinExp", "spinRb", "spinOpenTgt", "spinBundle", "zenStatusSpinner"].indexOf(pair[1]) !== -1) {{
+      el.hidden = true;
+    }}
+  }});
+
+  ["auth", "ls", "missing", "none"].forEach(function(mode) {{
+    const b = makeEl("BUTTON", "");
+    b.dataset.preset = mode;
+    presetBtns.push(b);
+  }});
+
+  const docEl = makeEl("HTML", "");
+  const docBody = makeEl("BODY", "");
+  const document = {{
+    documentElement: docEl,
+    body: docBody,
+    activeElement: docBody,
+    createElement: function(tag) {{ return makeEl(tag, ""); }},
+    getElementById: function(id) {{ return byId[id]; }},
+    querySelectorAll: function(sel) {{
+      if (sel === "[data-preset]") return presetBtns;
+      if (sel === ".profCheck" || sel === ".profCheck:checked") {{
+        const strip = byId["profilesStrip"];
+        const cbs = [];
+        if (strip) {{
+          strip.children.forEach(function(lbl) {{
+            if (lbl._profCb && (sel === ".profCheck" || lbl._profCb.checked)) cbs.push(lbl._profCb);
+          }});
+        }}
+        return cbs;
+      }}
+      return [];
+    }},
+    addEventListener: function() {{}}
+  }};
+
+  let serverCsrf = options.serverCsrf || "old-csrf-1";
+  const calls = [];
+  let lastBlobParts = null;
+  function BlobMock(parts, bopts) {{
+    this.parts = parts;
+    this.type = (bopts && bopts.type) || "";
+    lastBlobParts = parts;
+  }}
+
+  function fetch(path, init) {{
+    const method = (init && init.method) || "GET";
+    if (method === "GET" && path === "/") {{
+      return Promise.resolve({{
+        ok: true,
+        status: 200,
+        text: function() {{ return Promise.resolve('<script>let TOKEN = "' + serverCsrf + '";</script>'); }}
+      }});
+    }}
+    const hdrTok = init && init.headers && (init.headers["X-Arc2Zen-Token"] || init.headers["X-C2F-Token"]);
+    const body = init && init.body ? JSON.parse(init.body) : {{}};
+    calls.push({{ path: path, token: hdrTok, body: body }});
+    if (hdrTok !== serverCsrf) {{
+      return Promise.resolve({{
+        ok: false,
+        status: 403,
+        text: function() {{ return Promise.resolve(JSON.stringify({{ error: "Invalid CSRF token", code: "csrf_expired" }})); }}
+      }});
+    }}
+    if (path === "/api/scan") {{
+      return Promise.resolve({{
+        ok: true,
+        status: 200,
+        text: function() {{
+          return Promise.resolve(JSON.stringify({{
+            viewer_browser_id: "zen",
+            source_browsers: [{{ id: "helium", name: "Helium", engine: "chromium" }}, {{ id: "zen", name: "Zen Browser", engine: "gecko" }}],
+            target_browsers: [{{ id: "helium", name: "Helium", engine: "chromium" }}, {{ id: "zen", name: "Zen Browser", engine: "gecko" }}],
+            selected_source_id: "helium",
+            selected_source_name: "Helium",
+            selected_target_id: "zen",
+            selected_target_name: "Zen Browser",
+            selected_zen_path: body.zen_profile || "/zen/p1",
+            zen_running: false,
+            zen_profiles: [
+              {{ name: "Default", path: "/zen/p1", schema_version: 16, running: false }},
+              {{ name: "Work", path: "/zen/p2", schema_version: 16, running: false }}
+            ],
+            rows: [
+              {{ dir_name: "Default", display_name: "Main", spaces: [], total_rows: 5, encrypted_rows: 5, ls_origins_count: 1, ls_keys_count: 2, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }},
+              {{ dir_name: "Profile 1", display_name: "Side", spaces: [], total_rows: 3, encrypted_rows: 3, ls_origins_count: 0, ls_keys_count: 0, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }}
+            ]
+          }}));
+        }}
+      }});
+    }}
+    if (path === "/api/sites") {{
+      return Promise.resolve({{
+        ok: true,
+        status: 200,
+        text: function() {{
+          return Promise.resolve(JSON.stringify({{
+            sites: [
+              {{ base_domain: "a.example", has_auth_signal: true, is_tracker_domain: false, non_waf_unpart_persistent_count: 2, ls_key_count: 0, zen_existing_count: 0, zen_ls_key_count: 0, sso_linked_domains: [] }},
+              {{ base_domain: "b.example", has_auth_signal: false, is_tracker_domain: false, non_waf_unpart_persistent_count: 2, ls_key_count: 0, zen_existing_count: 0, zen_ls_key_count: 0, sso_linked_domains: [] }},
+              {{ base_domain: "c.example", has_auth_signal: false, is_tracker_domain: false, non_waf_unpart_persistent_count: 2, ls_key_count: 0, zen_existing_count: 0, zen_ls_key_count: 0, sso_linked_domains: [] }},
+              {{ base_domain: "google.com", has_auth_signal: true, is_tracker_domain: false, non_waf_unpart_persistent_count: 4, ls_key_count: 1, zen_existing_count: 0, zen_ls_key_count: 0, sso_linked_domains: ["youtube.com"] }},
+              {{ base_domain: "youtube.com", has_auth_signal: false, is_tracker_domain: false, non_waf_unpart_persistent_count: 1, ls_key_count: 0, zen_existing_count: 0, zen_ls_key_count: 0, sso_linked_domains: ["google.com"] }}
+            ]
+          }}));
+        }}
+      }});
+    }}
+    if (path === "/api/extensions") {{
+      return Promise.resolve({{
+        ok: true,
+        status: 200,
+        text: function() {{
+          return Promise.resolve(JSON.stringify({{
+            extensions: [
+              {{ ext_key: "e1", name: "Alpha", can_migrate: true, enabled: false, has_config: true, target_installed: false }},
+              {{ ext_key: "e2", name: "Beta", can_migrate: true, enabled: false, has_config: true, target_installed: false }},
+              {{ ext_key: "e3", name: "Gamma", can_migrate: true, enabled: false, has_config: true, target_installed: false }}
+            ]
+          }}));
+        }}
+      }});
+    }}
+    if (path === "/api/export") {{
+      if (body.passphrase) {{
+        return Promise.resolve({{
+          ok: true,
+          status: 200,
+          text: function() {{
+            return Promise.resolve(JSON.stringify({{
+              encrypted: true,
+              psb_b64: "UFNCRTEAAQID",
+              filename: "sessions-helium-test.psb"
+            }}));
+          }}
+        }});
+      }}
+      return Promise.resolve({{
+        ok: true,
+        status: 200,
+        text: function() {{
+          return Promise.resolve(JSON.stringify({{
+            bundle: {{ format: "browser-sessions-bundle", profiles: [] }},
+            filename: "sessions-helium-test.json"
+          }}));
+        }}
+      }});
+    }}
+    return Promise.resolve({{ ok: true, status: 200, text: function() {{ return Promise.resolve("{{}}"); }} }});
+  }}
+
+  const win = {{
+    __ARC2ZEN_PREVIEW_DATA__: null,
+    innerWidth: 1440,
+    innerHeight: 900,
+    location: {{ search: "", pathname: "/", hash: "" }},
+    history: {{ replaceState: function() {{}} }},
+    confirm: function() {{ return true; }},
+    prompt: function() {{ return "shift-psb-pass"; }},
+    open: function() {{}}
+  }};
+
+  const fn = new Function(
+    "window", "document", "localStorage", "sessionStorage", "navigator",
+    "fetch", "setTimeout", "clearTimeout", "URL", "Blob", "FileReader", "TextDecoder",
+    __MAIN_JS__ + "\\nreturn {{ clickSiteRow: function(idx, shift) {{ applyRangeSelection(idx, !selectedDomains.has(visibleList[idx].base_domain), shift); }}, clickExtRow: function(idx, shift) {{ applyExtRangeSelection(idx, !selectedExtIds.has(visibleExtList[idx].ext_key), shift); }}, getSelectedSites: function() {{ return Array.from(selectedDomains).sort(); }}, getSelectedExts: function() {{ return Array.from(selectedExtIds).sort(); }}, setView: setViewMode }};"
+  );
+  const hooks = fn(
+    win, document, localStore, makeStorage(), {{ userAgentData: {{ brands: [] }} }},
+    fetch, function() {{ return 1; }}, function() {{}},
+    {{ createObjectURL: function() {{ return "blob:test"; }}, revokeObjectURL: function() {{}} }},
+    BlobMock, function() {{}}, function() {{ this.decode = function() {{ return "{{}}"; }}; }}
+  );
+  return {{
+    document: document,
+    hooks: hooks,
+    presetBtns: presetBtns,
+    calls: calls,
+    rotateServerCsrf: function(nextTok) {{ serverCsrf = nextTok; }},
+    getLastDownload: function() {{ return lastDownload; }},
+    getLastBlobParts: function() {{ return lastBlobParts; }}
+  }};
+}}
+
+function assert(cond, msg) {{
+  if (!cond) throw new Error("Assertion failed: " + msg);
+}}
+function tick() {{ return new Promise(function(r) {{ r(); }}); }}
+
+(async function() {{
+  const store = makeStorage();
+  // Start with a rotated server CSRF token so initial /api/scan hits 403 csrf_expired and auto-heals!
+  const p1 = bootV0210Page(store, {{ serverCsrf: "hot-restarted-csrf-2" }});
+  for (let i = 0; i < 25; i++) await tick();
+
+  assert(p1.calls.length >= 4, "403 csrf_expired triggered retry + catalog loads (got " + p1.calls.length + ")");
+  assert(p1.calls[0].token === "old-csrf-1" && p1.calls[1].token === "hot-restarted-csrf-2", "TOKEN refreshed transparently after 403");
+
+  // 1. Clear all sites ("none" preset), then Shift-select index 0 -> index 2 (a.example, b.example, c.example)
+  const noneBtn = p1.presetBtns.filter(function(b) {{ return b.dataset.preset === "none"; }})[0];
+  noneBtn.click();
+  assert(p1.hooks.getSelectedSites().length === 0, "cleared sites");
+  p1.hooks.clickSiteRow(0, false);
+  p1.hooks.clickSiteRow(2, true);
+  assert(JSON.stringify(p1.hooks.getSelectedSites()) === JSON.stringify(["a.example", "b.example", "c.example"]), "Shift-click selected inclusive site range 0..2");
+
+  // 2. Extension Shift-click range 0..2
+  p1.hooks.clickExtRow(0, false);
+  p1.hooks.clickExtRow(2, true);
+  assert(JSON.stringify(p1.hooks.getSelectedExts()) === JSON.stringify(["e1", "e2", "e3"]), "Shift-click selected inclusive ext range 0..2");
+
+  // 3. "auth" preset propagates google.com -> youtube.com via SSO; unchecking youtube.com shows "+1 SSO关联"
+  const authBtn = p1.presetBtns.filter(function(b) {{ return b.dataset.preset === "auth"; }})[0];
+  authBtn.click();
+  assert(p1.hooks.getSelectedSites().indexOf("youtube.com") !== -1, "auth preset auto-linked youtube.com via google.com SSO");
+  // Uncheck youtube.com (index 4 in alpha-sorted list) while autoLinkSso remains checked:
+  // wait - unchecking youtube.com with autoLinkSso also unchecks google.com if bidirectional; so temporarily uncheck autoLinkSso, uncheck youtube.com, re-check autoLinkSso:
+  p1.document.getElementById("autoLinkSso").checked = false;
+  p1.hooks.clickSiteRow(4, false);
+  p1.document.getElementById("autoLinkSso").checked = true;
+  p1.document.getElementById("autoLinkSso").dispatchEvent({{ type: "change" }});
+  assert(p1.document.getElementById("selectionSummary").textContent.indexOf("+1 SSO关联") !== -1, "summary bar displays +1 SSO关联");
+
+  // 4. Shift+Click on #btnExport exports encrypted .psb binary blob
+  p1.document.getElementById("btnExport").dispatchEvent({{ type: "click", shiftKey: true }});
+  for (let i = 0; i < 6; i++) await tick();
+  const dl = p1.getLastDownload();
+  assert(dl && dl.download === "sessions-helium-test.psb", "Shift+Click downloaded .psb file");
+  const blobU8 = p1.getLastBlobParts()[0];
+  assert(blobU8[0] === 0x50 && blobU8[1] === 0x53 && blobU8[2] === 0x42 && blobU8[3] === 0x45, "decoded binary PSBE header");
+
+  // 5. Persist workbench preferences (conflictPolicy=newer, stripWafCookies=false, zenProfile=/zen/p2, view=extensions, unchecked Profile 1)
+  const cp = p1.document.getElementById("conflictPolicy");
+  cp.value = "newer";
+  cp.dispatchEvent({{ type: "change" }});
+  const sw = p1.document.getElementById("stripWafCookies");
+  sw.checked = false;
+  sw.dispatchEvent({{ type: "change" }});
+  const zp = p1.document.getElementById("zenProfile");
+  zp.value = "/zen/p2";
+  zp.dispatchEvent({{ type: "change", target: zp }});
+  for (let i = 0; i < 6; i++) await tick();
+  const profBoxes = p1.document.querySelectorAll(".profCheck");
+  profBoxes[1].checked = false;
+  profBoxes[1].dispatchEvent({{ type: "change" }});
+  for (let i = 0; i < 6; i++) await tick();
+  p1.hooks.setView("extensions");
+
+  // Reload page with same localStorage -> verifies full preference restoration!
+  const p2 = bootV0210Page(store, {{ serverCsrf: "hot-restarted-csrf-2" }});
+  assert(p2.document.getElementById("conflictPolicy").value === "newer", "restored conflictPolicy=newer");
+  assert(p2.document.getElementById("stripWafCookies").checked === false, "restored stripWafCookies=false");
+  assert(p2.document.getElementById("extsInspectorWrap").hidden === false, "restored extensions active view");
+  for (let i = 0; i < 20; i++) await tick();
+  assert(p2.document.getElementById("zenProfile").value === "/zen/p2", "restored remembered target profile /zen/p2");
+  const p2Boxes = p2.document.querySelectorAll(".profCheck");
+  assert(p2Boxes[0].checked === true && p2Boxes[1].checked === false, "restored unchecked source profile selection");
+
+  print("JSC_V0210_BLIND_SPOTS_OK");
+}})().catch(function(e) {{
+  print("JSC_V0210_ERROR: " + (e && e.message ? e.message : e) + "\\n" + (e && e.stack ? e.stack : ""));
+  throw e;
+}});
+"""
+        jsc_run = subprocess.run(
+            [str(jsc_bin), "-e", harness_v0210],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(jsc_run.returncode, 0, f"JSC v0.2.10 harness failed: {jsc_run.stdout}\\n{jsc_run.stderr}")
+        self.assertIn("JSC_V0210_BLIND_SPOTS_OK", jsc_run.stdout)
 
 
 if __name__ == "__main__":

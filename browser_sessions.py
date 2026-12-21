@@ -77,10 +77,10 @@ import time
 import urllib.parse
 import webbrowser
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 
-TOOL_VERSION = "0.2.9"
+TOOL_VERSION = "0.2.10"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -1887,10 +1887,6 @@ def apply_local_storage_to_zen(
                 except Exception:
                     existing_keys = set()
 
-            if conflict_policy == "newer" and existing_keys and arc_origin_ts_us > 0 and zen_origin_ts_us > arc_origin_ts_us:
-                stats.ls_keys_skipped += len(kv_items)
-                continue
-
             if orig_host in _DISCORD_WEB_HOSTS and existing_discord_auth:
                 kv_items, keep_dst_discord = _resolve_discord_local_storage_merge(
                     kv_items,
@@ -1904,9 +1900,19 @@ def apply_local_storage_to_zen(
                         preserved_discord_bds.add(bd_keep)
                     stats.ls_keys_skipped += len(kv_items)
                     continue
+            elif conflict_policy == "newer" and existing_keys and arc_origin_ts_us > 0 and zen_origin_ts_us > arc_origin_ts_us:
+                stats.ls_keys_skipped += len(kv_items)
+                continue
+
+            if conflict_policy == "newer" and orig_host in _DISCORD_WEB_HOSTS and existing_keys and arc_origin_ts_us > 0 and zen_origin_ts_us > arc_origin_ts_us:
+                _, dst_tok_chk, _, dst_out_chk = _extract_discord_effective_auth(existing_discord_auth)
+                _, inc_tok_chk, _, _ = _extract_discord_effective_auth(kv_items)
+                if dst_tok_chk and not dst_out_chk and inc_tok_chk == dst_tok_chk:
+                    stats.ls_keys_skipped += len(kv_items)
+                    continue
 
             atomic_replace = conflict_policy in ("overwrite", "newer")
-            if orig_host in _DISCORD_WEB_HOSTS and atomic_replace:
+            if orig_host in _DISCORD_WEB_HOSTS:
                 kv_items = _sanitize_discord_cross_engine_ls(kv_items, "gecko", source_engine=source_engine)
             added = 0
             updated = 0
@@ -5950,9 +5956,9 @@ def rollback_zen_backup(
             else:
                 dst.unlink(missing_ok=True)
         for extra_shm in (
-            "cookies.sqlite-shm", "cookies.sqlite-journal",
-            "storage.sqlite-shm", "storage.sqlite-journal",
-            "storage-sync-v2.sqlite-shm", "storage-sync-v2.sqlite-journal",
+            "cookies.sqlite-shm", "cookies.sqlite-journal", "cookies.sqlite-wal",
+            "storage.sqlite-shm", "storage.sqlite-journal", "storage.sqlite-wal",
+            "storage-sync-v2.sqlite-shm", "storage-sync-v2.sqlite-journal", "storage-sync-v2.sqlite-wal",
         ):
             if extra_shm not in restored_names:
                 (zen_profile.path / extra_shm).unlink(missing_ok=True)
@@ -6594,12 +6600,6 @@ def _run_chromium_to_gecko_migration(
                 include_local_storage = False
             else:
                 raise MigrationError("未勾选任何要导入的站点或拓展（请至少勾选 1 项）。", "empty_site_selection")
-        elif auto_link_sso:
-            sso_extra: Set[str] = set()
-            for bd_item in list(allowed_bds):
-                t1_peers, _ = get_sso_companion_domains(bd_item)
-                sso_extra.update(t1_peers)
-            allowed_bds.update(sso_extra)
 
     if only_auth_sites or skip_tracker_domains:
         catalog = scan_site_catalog(arc_profiles, zen_prof)
@@ -6610,6 +6610,13 @@ def _run_chromium_to_gecko_migration(
             and (not skip_tracker_domains or not s.is_tracker_domain)
         }
         allowed_bds = qualifying if allowed_bds is None else (allowed_bds & qualifying)
+
+    if allowed_bds and auto_link_sso:
+        sso_extra: Set[str] = set()
+        for bd_item in list(allowed_bds):
+            t1_peers, _ = get_sso_companion_domains(bd_item)
+            sso_extra.update(t1_peers)
+        allowed_bds.update(sso_extra)
 
     mappings = build_profile_mappings(
         arc_profiles,
@@ -7710,6 +7717,55 @@ def _find_chromium_main_pids(spec: ChromiumBrowserSpec, root_path: Optional[Path
                             pids.append(p_int)
         except Exception:
             pass
+    elif os.name == "nt" and not pids:
+        win_proc_map = {
+            "chrome": ("chrome.exe",),
+            "chrome-beta": ("chrome.exe",),
+            "chrome-canary": ("chrome.exe",),
+            "edge": ("msedge.exe",),
+            "brave": ("brave.exe",),
+            "vivaldi": ("vivaldi.exe",),
+            "opera": ("opera.exe",),
+            "arc": ("Arc.exe",),
+            "helium": ("helium.exe",),
+            "ego-lite": ("ego-lite.exe", "ego.exe"),
+            "ego": ("ego.exe",),
+            "dia": ("Dia.exe", "dia.exe"),
+            "comet": ("Comet.exe", "comet.exe"),
+            "tabbit": ("Tabbit.exe", "tabbit.exe"),
+            "chromium": ("chromium.exe",),
+        }
+        for exe_n in win_proc_map.get(spec.browser_id, ()):
+            try:
+                tr = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {exe_n}", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=3)
+                for ln in (tr.stdout or "").splitlines():
+                    cols = [c.strip('"') for c in ln.split(",")]
+                    if len(cols) >= 2 and cols[0].lower() == exe_n.lower() and cols[1].isdigit():
+                        pv = int(cols[1])
+                        if pv not in pids:
+                            pids.append(pv)
+            except Exception:
+                pass
+    elif sys.platform.startswith("linux") and not pids:
+        linux_proc_map = {
+            "chrome": ("chrome", "google-chrome"),
+            "chrome-beta": ("chrome", "google-chrome-beta"),
+            "chrome-canary": ("chrome", "google-chrome-unstable"),
+            "brave": ("brave", "brave-browser"),
+            "edge": ("msedge", "microsoft-edge"),
+            "vivaldi": ("vivaldi-bin", "vivaldi"),
+            "opera": ("opera",),
+            "helium": ("helium", "helium-browser"),
+            "chromium": ("chromium", "chromium-browser"),
+        }
+        for comm_n in linux_proc_map.get(spec.browser_id, ()):
+            try:
+                pr = subprocess.run(["pgrep", "-x", comm_n], capture_output=True, text=True, timeout=2)
+                for tok in (pr.stdout or "").split():
+                    if tok.isdigit() and int(tok) not in pids:
+                        pids.append(int(tok))
+            except Exception:
+                pass
     return pids
 
 
@@ -7918,6 +7974,11 @@ def resolve_browser_launch_target(
                 "opera": "opera.exe",
                 "arc": "Arc.exe",
                 "helium": "helium.exe",
+                "ego-lite": "ego-lite.exe",
+                "ego": "ego.exe",
+                "dia": "Dia.exe",
+                "comet": "Comet.exe",
+                "tabbit": "Tabbit.exe",
                 "chromium": "chromium.exe",
             }
             if browser_id in win_exe_map:
@@ -7941,6 +8002,11 @@ def resolve_browser_launch_target(
             "vivaldi": ("vivaldi", "vivaldi-stable"),
             "opera": ("opera",),
             "helium": ("helium", "helium-browser"),
+            "ego-lite": ("ego-lite", "ego"),
+            "ego": ("ego",),
+            "dia": ("dia",),
+            "comet": ("comet",),
+            "tabbit": ("tabbit",),
             "chromium": ("chromium", "chromium-browser"),
         }
         linux_bins.extend(linux_map.get(browser_id, (browser_id,)))
@@ -8313,6 +8379,39 @@ def rollback_chromium_backup(
                 if cookie_rel in restored_rels and sidecar not in restored_rels:
                     (profile_dir / sidecar).unlink(missing_ok=True)
 
+        def _atomic_swap_dir(staged_d: Path, dest_d: Path) -> None:
+            dest_d.parent.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                for root_w, dirs_w, files_w in os.walk(staged_d):
+                    for dw in dirs_w:
+                        try:
+                            (Path(root_w) / dw).chmod(0o700)
+                        except OSError:
+                            pass
+                    for fw in files_w:
+                        try:
+                            (Path(root_w) / fw).chmod(0o600)
+                        except OSError:
+                            pass
+            bak_d = dest_d.parent / f".{dest_d.name}.prev-{os.getpid()}"
+            if bak_d.exists():
+                shutil.rmtree(bak_d)
+            had_dest = dest_d.exists()
+            if had_dest:
+                os.replace(dest_d, bak_d)
+            try:
+                os.replace(staged_d, dest_d)
+            except Exception:
+                if had_dest and bak_d.exists() and not dest_d.exists():
+                    try:
+                        os.replace(bak_d, dest_d)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                if bak_d.exists():
+                    shutil.rmtree(bak_d, ignore_errors=True)
+
         ls_info = manifest.get("local_storage", {})
         ls_dir = profile_dir / "Local Storage" / "leveldb"
         if ls_info.get("existed"):
@@ -8322,12 +8421,14 @@ def rollback_chromium_backup(
                 sf = ls_src / fn
                 if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != sha:
                     raise MigrationError(f"Local Storage 备份校验失败: {sf}", "backup_corrupt")
-            if ls_dir.exists():
-                shutil.rmtree(ls_dir)
-            ls_dir.mkdir(parents=True, exist_ok=True)
+            tmp_ls = ls_dir.parent / f".leveldb.restore-{os.getpid()}"
+            if tmp_ls.exists():
+                shutil.rmtree(tmp_ls)
+            tmp_ls.mkdir(parents=True, exist_ok=True)
             for fn in exp_files:
-                shutil.copy2(ls_src / fn, ls_dir / fn)
-            (ls_dir / "LOCK").touch(exist_ok=True)
+                shutil.copy2(ls_src / fn, tmp_ls / fn)
+            (tmp_ls / "LOCK").touch(exist_ok=True)
+            _atomic_swap_dir(tmp_ls, ls_dir)
         elif "local_storage" in manifest and not ls_info.get("existed"):
             if ls_dir.exists():
                 shutil.rmtree(ls_dir)
@@ -8342,10 +8443,12 @@ def rollback_chromium_backup(
                     sf = sd / rp
                     if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != sha:
                         raise MigrationError(f"IndexedDB 备份校验失败: {sf}", "backup_corrupt")
-                if td.exists():
-                    shutil.rmtree(td)
-                td.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(sd, td)
+                tmp_td = idb_root / f".{dname}.restore-{os.getpid()}"
+                if tmp_td.exists():
+                    shutil.rmtree(tmp_td)
+                tmp_td.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(sd, tmp_td)
+                _atomic_swap_dir(tmp_td, td)
             else:
                 if td.exists():
                     shutil.rmtree(td)
@@ -8360,12 +8463,14 @@ def rollback_chromium_backup(
                     sf = sd / fn
                     if not sf.is_file() or hashlib.sha256(sf.read_bytes()).hexdigest() != sha:
                         raise MigrationError(f"拓展配置备份校验失败: {sf}", "backup_corrupt")
-                if td.exists():
-                    shutil.rmtree(td)
-                td.mkdir(parents=True, exist_ok=True)
+                tmp_ed = td.parent / f".{td.name}.restore-{os.getpid()}"
+                if tmp_ed.exists():
+                    shutil.rmtree(tmp_ed)
+                tmp_ed.mkdir(parents=True, exist_ok=True)
                 for fn in exp_f:
-                    shutil.copy2(sd / fn, td / fn)
-                (td / "LOCK").touch(exist_ok=True)
+                    shutil.copy2(sd / fn, tmp_ed / fn)
+                (tmp_ed / "LOCK").touch(exist_ok=True)
+                _atomic_swap_dir(tmp_ed, td)
             else:
                 if td.exists():
                     shutil.rmtree(td)
@@ -8736,9 +8841,6 @@ def apply_local_storage_to_chromium(
             ex_ts = existing_ts_map.get(orig_url, 0)
             orig_host_low = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
             if ex_kv is not None:
-                if conflict_policy == "newer" and src_ts_us > 0 and ex_ts >= src_ts_us:
-                    stats.ls_keys_skipped += len(kv)
-                    continue
                 if orig_host_low in _DISCORD_WEB_HOSTS:
                     kv, keep_dst_discord = _resolve_discord_local_storage_merge(
                         kv,
@@ -8752,11 +8854,21 @@ def apply_local_storage_to_chromium(
                             preserved_discord_bds.add(bd_keep)
                         stats.ls_keys_skipped += len(kv)
                         continue
+                    if conflict_policy == "newer" and src_ts_us > 0 and ex_ts >= src_ts_us:
+                        _, dst_tok_c, _, dst_out_c = _extract_discord_effective_auth(ex_kv)
+                        _, inc_tok_c, _, _ = _extract_discord_effective_auth(kv)
+                        if dst_tok_c and not dst_out_c and inc_tok_c == dst_tok_c:
+                            stats.ls_keys_skipped += len(kv)
+                            continue
+                elif conflict_policy == "newer" and src_ts_us > 0 and ex_ts >= src_ts_us:
+                    stats.ls_keys_skipped += len(kv)
+                    continue
+
+            if orig_host_low in _DISCORD_WEB_HOSTS:
+                kv = _sanitize_discord_cross_engine_ls(kv, "chromium", source_engine=source_engine)
 
             orig_prefix = b"_" + orig_url.encode("utf-8") + b"\x00"
             if conflict_policy in ("overwrite", "newer"):
-                if orig_host_low in _DISCORD_WEB_HOSTS:
-                    kv = _sanitize_discord_cross_engine_ls(kv, "chromium", source_engine=source_engine)
                 for old_uk in [uk for uk in merged_raw if uk.startswith(orig_prefix)]:
                     del merged_raw[old_uk]
                 size_acc = 0
@@ -8815,9 +8927,24 @@ def apply_local_storage_to_chromium(
     if os.name != "nt":
         for fn in ("MANIFEST-000001", "000003.log", "CURRENT", "LOCK"):
             (tmp_out / fn).chmod(0o600)
-    if ls_dir.exists():
-        shutil.rmtree(ls_dir)
-    os.replace(tmp_out, ls_dir)
+    ls_bak = ls_dir.parent / f".leveldb-prev-{os.getpid()}"
+    if ls_bak.exists():
+        shutil.rmtree(ls_bak)
+    had_ls = ls_dir.exists()
+    if had_ls:
+        os.replace(ls_dir, ls_bak)
+    try:
+        os.replace(tmp_out, ls_dir)
+    except Exception:
+        if had_ls and ls_bak.exists() and not ls_dir.exists():
+            try:
+                os.replace(ls_bak, ls_dir)
+            except OSError:
+                pass
+        raise
+    finally:
+        if ls_bak.exists():
+            shutil.rmtree(ls_bak, ignore_errors=True)
     _LS_CACHE.clear()
     return preserved_discord_bds
 
@@ -8858,8 +8985,14 @@ def apply_firebase_idb_to_chromium(
                 if conflict_policy == "skip":
                     continue
                 if conflict_policy == "newer":
+                    dst_ts = 0
                     try:
-                        dst_ts = int(dst_ldb.stat().st_mtime * 1_000_000)
+                        data_mtimes = [
+                            f.stat().st_mtime
+                            for f in dst_ldb.iterdir()
+                            if f.is_file() and f.suffix.lower() in (".ldb", ".sst", ".log")
+                        ]
+                        dst_ts = int((max(data_mtimes) if data_mtimes else dst_ldb.stat().st_mtime) * 1_000_000)
                     except OSError:
                         dst_ts = 0
                     if src_ts_us > 0 and dst_ts >= src_ts_us:
@@ -8873,19 +9006,57 @@ def apply_firebase_idb_to_chromium(
             if dry_run:
                 continue
 
+            def _atomic_swap_idb_dir(staged_p: Path, target_p: Path) -> None:
+                if os.name != "nt":
+                    for rw, dw_l, fw_l in os.walk(staged_p):
+                        for d_n in dw_l:
+                            try:
+                                (Path(rw) / d_n).chmod(0o700)
+                            except OSError:
+                                pass
+                        for f_n in fw_l:
+                            try:
+                                (Path(rw) / f_n).chmod(0o600)
+                            except OSError:
+                                pass
+                prev_p = target_p.parent / f".{target_p.name}.prev-{os.getpid()}"
+                if prev_p.exists():
+                    shutil.rmtree(prev_p)
+                existed_p = target_p.exists()
+                if existed_p:
+                    os.replace(target_p, prev_p)
+                try:
+                    os.replace(staged_p, target_p)
+                except Exception:
+                    if existed_p and prev_p.exists() and not target_p.exists():
+                        try:
+                            os.replace(prev_p, target_p)
+                        except OSError:
+                            pass
+                    raise
+                finally:
+                    if prev_p.exists():
+                        shutil.rmtree(prev_p, ignore_errors=True)
+
             idb_root.mkdir(parents=True, exist_ok=True)
             if src_chromium_prof_dir is not None:
                 src_ldb = src_chromium_prof_dir / "IndexedDB" / f"{stem}.indexeddb.leveldb"
                 src_blob = src_chromium_prof_dir / "IndexedDB" / f"{stem}.indexeddb.blob"
                 if src_ldb.is_dir() and src_ldb.resolve() != dst_ldb.resolve():
-                    if dst_ldb.exists():
-                        shutil.rmtree(dst_ldb)
-                    if dst_blob.exists():
-                        shutil.rmtree(dst_blob)
-                    shutil.copytree(src_ldb, dst_ldb)
-                    (dst_ldb / "LOCK").write_bytes(b"")
+                    tmp_ldb_c = idb_root / f".{stem}.ldb-tmp-{os.getpid()}"
+                    if tmp_ldb_c.exists():
+                        shutil.rmtree(tmp_ldb_c)
+                    shutil.copytree(src_ldb, tmp_ldb_c)
+                    (tmp_ldb_c / "LOCK").write_bytes(b"")
+                    _atomic_swap_idb_dir(tmp_ldb_c, dst_ldb)
                     if src_blob.is_dir():
-                        shutil.copytree(src_blob, dst_blob)
+                        tmp_blb_c = idb_root / f".{stem}.blob-tmp-{os.getpid()}"
+                        if tmp_blb_c.exists():
+                            shutil.rmtree(tmp_blb_c)
+                        shutil.copytree(src_blob, tmp_blb_c)
+                        _atomic_swap_idb_dir(tmp_blb_c, dst_blob)
+                    elif dst_blob.exists():
+                        shutil.rmtree(dst_blob)
                     _FIREBASE_IDB_CACHE.clear()
                     continue
 
@@ -8926,15 +9097,17 @@ def apply_firebase_idb_to_chromium(
 
             log_b, last_seq = build_leveldb_write_batches(idb_kvs, start_seq=1)
             man_b = build_leveldb_manifest_bytes("idb_cmp1", log_num=3, next_file_num=4, last_seq=last_seq)
-            if dst_ldb.exists():
-                shutil.rmtree(dst_ldb)
+            tmp_idb_syn = idb_root / f".{stem}.syn-tmp-{os.getpid()}"
+            if tmp_idb_syn.exists():
+                shutil.rmtree(tmp_idb_syn)
+            tmp_idb_syn.mkdir(parents=True, exist_ok=True)
+            (tmp_idb_syn / "MANIFEST-000001").write_bytes(man_b)
+            (tmp_idb_syn / "000003.log").write_bytes(log_b)
+            (tmp_idb_syn / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+            (tmp_idb_syn / "LOCK").write_bytes(b"")
+            _atomic_swap_idb_dir(tmp_idb_syn, dst_ldb)
             if dst_blob.exists():
                 shutil.rmtree(dst_blob)
-            dst_ldb.mkdir(parents=True, exist_ok=True)
-            (dst_ldb / "MANIFEST-000001").write_bytes(man_b)
-            (dst_ldb / "000003.log").write_bytes(log_b)
-            (dst_ldb / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
-            (dst_ldb / "LOCK").write_bytes(b"")
             _FIREBASE_IDB_CACHE.clear()
 
 
@@ -9897,7 +10070,11 @@ def _collect_target_domain_stats(
                         cols = {x[1] for x in cur.execute("PRAGMA table_info(moz_cookies)").fetchall()}
                         ts_expr = "COALESCE(updateTime, creationTime, 0)" if "updateTime" in cols else "COALESCE(creationTime, 0)"
                         thr = now_ms if use_ms else now_sec
-                        for z_host, z_ts in cur.execute(f"SELECT host, {ts_expr} FROM moz_cookies WHERE expiry = 0 OR expiry > ?", (thr,)).fetchall():
+                        oa_col = "originAttributes" if "originAttributes" in cols else "''"
+                        for z_oa, z_host, z_ts in cur.execute(f"SELECT {oa_col}, host, {ts_expr} FROM moz_cookies WHERE expiry = 0 OR expiry > ?", (thr,)).fetchall():
+                            oa_s = str(z_oa or "")
+                            if _extract_user_context_id_from_oa(oa_s) >= 0x7FFFFFFF or "privateBrowsingId=" in oa_s:
+                                continue
                             bd = compute_base_domain(str(z_host or ""))
                             if bd:
                                 rec = ck_stats.setdefault(bd, [0, 0])
@@ -10037,6 +10214,8 @@ def scan_any_site_catalog(
                 is_waf = bool(nm and (is_transient_waf_cookie(nm) or (is_cross_eng_scan and is_cross_engine_bound_cookie(host_str, nm))))
                 if nm:
                     b["names"].add(nm)
+                    if nm in ("__Secure-1PSIDTS", "__Secure-3PSIDTS"):
+                        b["has_psidts"] = True
                     if is_waf:
                         b["waf_count"] += 1
                     elif is_likely_auth_cookie_name(nm, int(ck.get("is_httponly") or 0), sec_int):
@@ -10099,20 +10278,31 @@ def scan_any_site_catalog(
                             use_ms = (int(r_v[0]) if r_v and r_v[0] else gp.schema_version) >= 16
                             cols = {x[1] for x in cur.execute("PRAGMA table_info(moz_cookies)").fetchall()}
                             upd_e = "COALESCE(updateTime, creationTime, 0)" if "updateTime" in cols else "COALESCE(creationTime, 0)"
+                            path_e = "COALESCE(path,'/')" if "path" in cols else "'/'"
+                            val_e = "COALESCE(value,'')" if "value" in cols else "''"
                             rows = cur.execute(
-                                f"SELECT originAttributes, host, name, expiry, COALESCE(isSecure,0), COALESCE(isHttpOnly,0), COALESCE(lastAccessed,0), {upd_e} FROM moz_cookies"
+                                f"SELECT originAttributes, host, name, {val_e}, {path_e}, expiry, COALESCE(isSecure,0), COALESCE(isHttpOnly,0), COALESCE(lastAccessed,0), {upd_e} FROM moz_cookies"
                             ).fetchall()
                         finally:
                             conn.close()
                 except Exception:
                     rows = []
-                for oa, hk, nm, exp_v, is_s, is_h, la_u, up_u in rows:
+                for oa, hk, nm, val_v, path_v, exp_v, is_s, is_h, la_u, up_u in rows:
                     oa_s = str(oa or "")
                     if _extract_user_context_id_from_oa(oa_s) >= 0x7FFFFFFF or "privateBrowsingId=" in oa_s:
                         continue
                     host_str = str(hk or "").strip().lower()
                     bd = compute_base_domain(host_str)
                     if not bd:
+                        continue
+                    nm_raw = str(nm or "")
+                    path_s = str(path_v or "/")
+                    if not path_s.startswith("/"):
+                        path_s = "/" + path_s
+                    if not validate_cookie_record(host_str, nm_raw, str(val_v or "x") or "x", path_s, 1 if int(is_s or 0) else 0):
+                        continue
+                    is_part = "partitionKey=" in oa_s
+                    if is_part and not _decode_gecko_partition_key_to_top_site(oa_s):
                         continue
                     b = _bucket(bd)
                     raw_e = int(exp_v or 0)
@@ -10127,13 +10317,14 @@ def scan_any_site_catalog(
                         b["persistent"] += 1
                     b["hosts"].add(host_str)
                     b["profiles"].add(gp.name)
-                    is_part = "partitionKey=" in oa_s
                     if is_part:
                         b["partitioned"] += 1
-                    nm_s = str(nm or "").strip()
+                    nm_s = nm_raw.strip()
                     is_waf = bool(nm_s and (is_transient_waf_cookie(nm_s) or (is_cross_eng_scan and is_cross_engine_bound_cookie(host_str, nm_s))))
                     if nm_s:
                         b["names"].add(nm_s)
+                        if nm_s in ("__Secure-1PSIDTS", "__Secure-3PSIDTS"):
+                            b["has_psidts"] = True
                         if is_waf:
                             b["waf_count"] += 1
                         elif is_likely_auth_cookie_name(nm_s, int(is_h or 0), int(is_s or 0)):
@@ -10213,7 +10404,7 @@ def scan_any_site_catalog(
                 ls_key_count=info["ls_keys_total"],
                 ls_auth_keys=ls_ak[:20],
                 zen_ls_key_count=t_ls_counts.get(bd, 0),
-                is_dbsc_risk=False,
+                is_dbsc_risk=bool(info["has_psidts"] and (bd in ("google.com", "youtube.com") or bd.startswith("google."))),
                 waf_cookie_count=info["waf_count"],
                 idb_auth_keys=idb_ak,
                 zen_idb_exists=(bd in t_fb_bds),
@@ -10800,6 +10991,16 @@ def _read_gecko_pinned_widget_ids(profile_dir: Path) -> Set[str]:
     return set()
 
 
+def _parse_ext_semver_tuple(raw_ver: str) -> Tuple[Tuple[int, ...], str]:
+    base = str(raw_ver or "").split("_", 1)[0]
+    nums = tuple(int(x) for x in re.findall(r"\d+", base)[:6])
+    return (nums, str(raw_ver or ""))
+
+
+def _chromium_ext_version_sort_key(ver_dir: Union[Path, str]) -> Tuple[Tuple[int, ...], str]:
+    return _parse_ext_semver_tuple(ver_dir.name if isinstance(ver_dir, Path) else str(ver_dir))
+
+
 def discover_chromium_profile_extensions(profile_dir: Path, profile_label: str) -> List[Dict[str, Any]]:
     pref_settings: Dict[str, Any] = {}
     pinned_ids: Set[str] = set()
@@ -10832,7 +11033,10 @@ def discover_chromium_profile_extensions(profile_dir: Path, profile_label: str) 
                 eid = ed.name.lower()
                 if eid in _CHROMIUM_INTERNAL_COMPONENT_IDS:
                     continue
-                vers = sorted([v for v in ed.iterdir() if v.is_dir() and (v / "manifest.json").is_file()])
+                vers = sorted(
+                    [v for v in ed.iterdir() if v.is_dir() and (v / "manifest.json").is_file()],
+                    key=_chromium_ext_version_sort_key,
+                )
                 if not vers:
                     continue
                 pinfo = pref_settings.get(eid) or {}
@@ -11193,7 +11397,10 @@ def _get_local_peer_extension_index() -> Dict[str, Any]:
                 for ed in ext_d.iterdir():
                     if not ed.is_dir() or ed.name == "Temp" or ed.name.lower() in _CHROMIUM_INTERNAL_COMPONENT_IDS:
                         continue
-                    vers = sorted([v for v in ed.iterdir() if v.is_dir() and (v / "manifest.json").is_file()])
+                    vers = sorted(
+                        [v for v in ed.iterdir() if v.is_dir() and (v / "manifest.json").is_file()],
+                        key=_chromium_ext_version_sort_key,
+                    )
                     if not vers:
                         continue
                     mf = json.loads((vers[-1] / "manifest.json").read_text(encoding="utf-8", errors="replace"))
@@ -11284,6 +11491,45 @@ def _match_extension_to_target(
     return None, None, "unmatched", None
 
 
+def _merge_ext_profile_item(
+    prev: Dict[str, Any],
+    item: Dict[str, Any],
+    prof_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    combined_profs = list(prev.get("source_profiles") or [])
+    extra_profs = [prof_name] if prof_name else [str(x) for x in (item.get("source_profiles") or []) if str(x)]
+    for ep_name in extra_profs:
+        if ep_name not in combined_profs:
+            combined_profs.append(ep_name)
+    comb_en = bool(prev.get("enabled", False) or item.get("enabled", False))
+    comb_inc = bool(prev.get("allow_incognito", False) or item.get("allow_incognito", False))
+    comb_pin = bool(prev.get("pinned", False) or item.get("pinned", False))
+    comb_orig = sorted(set(prev.get("granted_origins") or ()) | set(item.get("granted_origins") or ()))
+    item_score = (
+        int(item.get("storage_local_count") or 0)
+        + int(item.get("storage_sync_count") or 0)
+        + int(item.get("ext_ls_count") or 0)
+        + int(item.get("idb_item_count") or 0),
+        1 if item.get("is_unpacked") else 0,
+        _parse_ext_semver_tuple(str(item.get("version") or "")),
+    )
+    prev_score = (
+        int(prev.get("storage_local_count") or 0)
+        + int(prev.get("storage_sync_count") or 0)
+        + int(prev.get("ext_ls_count") or 0)
+        + int(prev.get("idb_item_count") or 0),
+        1 if prev.get("is_unpacked") else 0,
+        _parse_ext_semver_tuple(str(prev.get("version") or "")),
+    )
+    winner = dict(item) if item_score > prev_score else dict(prev)
+    winner["source_profiles"] = combined_profs
+    winner["enabled"] = comb_en
+    winner["allow_incognito"] = comb_inc
+    winner["pinned"] = comb_pin
+    winner["granted_origins"] = comb_orig
+    return winner
+
+
 def _collect_source_extensions_raw(
     src_ep: Optional[ResolvedEndpoint],
     *,
@@ -11337,26 +11583,6 @@ def _collect_source_extensions_raw(
 
     if src_ep is None:
         return []
-
-    def _merge_ext_profile_item(prev: Dict[str, Any], item: Dict[str, Any], prof_name: str) -> Dict[str, Any]:
-        if prof_name not in prev["source_profiles"]:
-            prev["source_profiles"].append(prof_name)
-        comb_en = bool(prev.get("enabled", False) or item.get("enabled", False))
-        comb_inc = bool(prev.get("allow_incognito", False) or item.get("allow_incognito", False))
-        comb_pin = bool(prev.get("pinned", False) or item.get("pinned", False))
-        comb_orig = sorted(set(prev.get("granted_origins") or ()) | set(item.get("granted_origins") or ()))
-        if (item["storage_local_count"] + item["storage_sync_count"] + item["idb_item_count"]) > (
-            prev["storage_local_count"] + prev["storage_sync_count"] + prev["idb_item_count"]
-        ):
-            item["source_profiles"] = prev["source_profiles"]
-            winner = item
-        else:
-            winner = prev
-        winner["enabled"] = comb_en
-        winner["allow_incognito"] = comb_inc
-        winner["pinned"] = comb_pin
-        winner["granted_origins"] = comb_orig
-        return winner
 
     if src_ep.engine == "chromium":
         c_profs = src_ep.chromium_profiles
@@ -11879,7 +12105,7 @@ def _get_amo_chrome_browser_mappings(headers: Dict[str, str]) -> Dict[str, str]:
     next_url: Optional[str] = "https://addons.mozilla.org/api/v5/addons/browser-mappings/?browser=chrome&page_size=100"
     had_err = False
     pages = 0
-    while next_url and pages < 5:
+    while next_url and pages < 25:
         pages += 1
         data, net_err = _fetch_amo_json(next_url, headers, timeout=6.0, retries=2)
         if data is None:
@@ -11891,7 +12117,7 @@ def _get_amo_chrome_browser_mappings(headers: Dict[str, str]) -> Dict[str, str]:
         nxt = data.get("next")
         next_url = str(nxt) if (isinstance(nxt, str) and nxt.startswith("https://addons.mozilla.org/")) else None
 
-    if not had_err or mapping:
+    if not had_err:
         with _CACHE_LOCK:
             _AMO_CHROME_MAPPINGS_CACHE = (now_m, mapping)
     return mapping
@@ -11904,7 +12130,8 @@ def _lookup_amo_addon(
     homepage_url: str = "",
     crx_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    cache_k = f"{slug_or_guid or ''}||{search_name or ''}||{crx_id or ''}"
+    norm_hp_key = _normalize_ext_homepage(homepage_url)
+    cache_k = f"{slug_or_guid or ''}||{search_name or ''}||{crx_id or ''}||{norm_hp_key}"
     with _CACHE_LOCK:
         if cache_k in _AMO_LOOKUP_CACHE:
             return _AMO_LOOKUP_CACHE[cache_k]
@@ -12694,8 +12921,14 @@ def _upsert_gecko_storage_sync(zen_prof: ZenProfileInfo, sync_entries: Dict[str,
             )
             written_keys += len(merged)
         conn.commit()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
     finally:
         conn.close()
+    for sfx in ("-wal", "-shm"):
+        Path(str(sync_sq) + sfx).unlink(missing_ok=True)
     return written_keys
 
 
@@ -12814,7 +13047,7 @@ def _build_gecko_disabled_addon_stub(
         "hidden": False,
         "installTelemetryInfo": None,
         "recommendationState": None,
-        "rootURI": f"jar:file://{xpi_dst}!/",
+        "rootURI": f"jar:{xpi_dst.resolve().as_uri()}!/",
         "location": "app-profile",
     }
 
@@ -12827,8 +13060,10 @@ def _update_gecko_ui_customization_prefs_lines(
     if not pin_widget_ids and not unpin_widget_ids:
         return lines
     out_lines: List[str] = []
+    found_state = False
     for ln in lines:
         if 'user_pref("browser.uiCustomization.state",' in ln:
+            found_state = True
             s = ln.find('", "')
             e = ln.rfind('");')
             if s != -1 and e != -1 and e > s + 3:
@@ -12863,6 +13098,28 @@ def _update_gecko_ui_customization_prefs_lines(
                 except Exception:
                     pass
         out_lines.append(ln)
+    if not found_state and pin_widget_ids:
+        dedup_pins = list(dict.fromkeys(pin_widget_ids))
+        synth_state = {
+            "placements": {
+                "nav-bar": [
+                    "back-button",
+                    "forward-button",
+                    "stop-reload-button",
+                    "urlbar-container",
+                    *dedup_pins,
+                    "unified-extensions-button",
+                ],
+                "unified-extensions-area": list(dict.fromkeys(unpin_widget_ids)),
+            },
+            "seen": list(dict.fromkeys([*dedup_pins, *unpin_widget_ids])),
+            "dirtyAreaCache": ["nav-bar", "unified-extensions-area"],
+            "currentVersion": 20,
+            "newElementCount": 0,
+        }
+        out_lines.append(
+            f'user_pref("browser.uiCustomization.state", {json.dumps(json.dumps(synth_state, separators=(",", ":"), ensure_ascii=False))});'
+        )
     return out_lines
 
 
@@ -13114,8 +13371,14 @@ def apply_extensions_to_gecko(
                         try:
                             c_fix.execute("UPDATE database SET origin = ?", (full_orig,))
                             c_fix.commit()
+                            try:
+                                c_fix.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                            except sqlite3.Error:
+                                pass
                         finally:
                             c_fix.close()
+                        for sfx_w in ("-wal", "-shm"):
+                            Path(str(sq_f) + sfx_w).unlink(missing_ok=True)
                 did_touch_storage = True
                 if sfx:
                     keys_written_this += max(1, int(item.get("storage_local_count") or 0))
@@ -13165,6 +13428,11 @@ def apply_extensions_to_gecko(
             )
             sty_list = _rewrite_ext_origin_refs(list(cfg.get("stylus_styles") or []), src_origin_pfx, dst_origin_pfx)
             bridged_sty = _bridge_stylus_styles_into_storage_local(s_loc, sty_list)
+            non_stylus_idb_cnt = int(item.get("idb_item_count") or 0) if not sty_list and str(item.get("source_id") or "").lower() not in ("clngdbkpkpeebahjckkjfobafhncgmne", "{7a7a4a92-a2a0-41d1-9fd7-1e92480d612d}") else 0
+            if non_stylus_idb_cnt > 0:
+                stats.warnings.append(
+                    f"拓展「{item.get('name')}」包含 {non_stylus_idb_cnt} 项私有 IndexedDB 数据（已完整迁移 storage.local/sync，跨内核或便携包模式不重写未知私有 IDB 表结构）。"
+                )
 
             if dry_run:
                 keys_written_this += len(s_loc) + len(s_syn)
@@ -13189,6 +13457,8 @@ def apply_extensions_to_gecko(
         if not dry_run and is_new_uid:
             dyn_created_dirs.append(f"moz-extension+++{uid}")
             dyn_created_dirs.append(f"moz-extension+++{uid}^userContextId=4294967295")
+        if not dry_run and (dyn_created_files or dyn_created_dirs):
+            _record_dynamic_gecko_backup_creations(backup_dir, dyn_created_files, dyn_created_dirs)
 
         stats.ext_storage_keys_written += keys_written_this
         stats.ext_idb_items_written += idb_written_this
@@ -13572,6 +13842,11 @@ def apply_extensions_to_chromium(
             )
             sty_l = _rewrite_ext_origin_refs(list(cfg.get("stylus_styles") or []), src_pfx, dst_pfx)
             bridged = _bridge_stylus_styles_into_storage_local(s_loc, sty_l)
+            non_stylus_idb_c = int(item.get("idb_item_count") or 0) if not sty_l and str(item.get("source_id") or "").lower() not in ("clngdbkpkpeebahjckkjfobafhncgmne", "{7a7a4a92-a2a0-41d1-9fd7-1e92480d612d}") else 0
+            if non_stylus_idb_c > 0:
+                stats.warnings.append(
+                    f"拓展「{item.get('name')}」包含 {non_stylus_idb_c} 项私有 IndexedDB 数据（已完整迁移 storage.local/sync，跨内核或便携包模式不重写未知私有 IDB 表结构）。"
+                )
 
             if dry_run:
                 keys_w += len(s_loc) + len(s_syn)
@@ -13634,6 +13909,10 @@ def apply_extensions_to_chromium(
             "idb_written": idb_w,
         })
 
+    if not dry_run and pref_state_updates and sec_has_ext_mac:
+        stats.warnings.append(
+            f"目标 Chromium 配置启用了 Secure Preferences HMAC 保护，已安全保留现有启停/无痕校验签名（共 {len(pref_state_updates)} 个拓展配置数据已正常写入）。"
+        )
     if not dry_run and (pin_cids or unpin_cids or (pref_state_updates and not sec_has_ext_mac)):
         if pin_cids or unpin_cids or (pref_state_updates and not sec_has_settings_dict and not sec_has_ext_mac):
             p_obj: Dict[str, Any] = {}
@@ -13843,16 +14122,17 @@ def export_sessions_to_bundle_dict(
                 include_local_storage = False
             else:
                 raise MigrationError("未选择任何要导出的站点或拓展。", "empty_site_selection")
-        elif auto_link_sso:
-            extra: Set[str] = set()
-            for bd in list(allowed_bds):
-                extra.update(get_sso_companion_domains(bd)[0])
-            allowed_bds.update(extra)
 
     if only_auth_sites or skip_tracker_domains:
         cat = scan_any_site_catalog(src_ep, source_profile_filters=source_profile_filters)
         qual = {s.base_domain for s in cat if (not only_auth_sites or s.has_auth_signal) and (not skip_tracker_domains or not s.is_tracker_domain)}
         allowed_bds = qual if allowed_bds is None else (allowed_bds & qual)
+
+    if allowed_bds and auto_link_sso:
+        extra: Set[str] = set()
+        for bd in list(allowed_bds):
+            extra.update(get_sso_companion_domains(bd)[0])
+        allowed_bds.update(extra)
 
     now_us = int(time.time() * 1_000_000)
     low_pf = {str(x).strip().lower() for x in source_profile_filters if str(x).strip()}
@@ -14208,16 +14488,17 @@ def run_universal_session_migration(
                 include_local_storage = False
             else:
                 raise MigrationError("未勾选任何要导入的站点或拓展（请至少勾选 1 项）。", "empty_site_selection")
-        elif auto_link_sso:
-            extra_s: Set[str] = set()
-            for bd in list(allowed_bds):
-                extra_s.update(get_sso_companion_domains(bd)[0])
-            allowed_bds.update(extra_s)
 
     if only_auth_sites or skip_tracker_domains:
         cat = scan_any_site_catalog(src_ep, source_profile_filters=source_profile_filters, target_ep=tgt_ep, target_profile_selector=target_profile_selector, bundle_data=bundle_data)
         qual = {s.base_domain for s in cat if (not only_auth_sites or s.has_auth_signal) and (not skip_tracker_domains or not s.is_tracker_domain)}
         allowed_bds = qual if allowed_bds is None else (allowed_bds & qual)
+
+    if allowed_bds and auto_link_sso:
+        extra_s: Set[str] = set()
+        for bd in list(allowed_bds):
+            extra_s.update(get_sso_companion_domains(bd)[0])
+        allowed_bds.update(extra_s)
 
     now_us = int(time.time() * 1_000_000)
     now_ms = now_us // 1000
@@ -15035,6 +15316,7 @@ def print_import_report(report: ImportRunReport) -> None:
     )
     if report.verified_target_total is not None:
         print(f"  目标库校验 => 存储库完整性校验通过，当前有效 Cookie 总数: {report.verified_target_total}")
+    if report.backup_dir and not report.dry_run:
         print("  回滚指令   => 如需恢复导入前状态，运行: python3 browser_sessions.py rollback --quit-target")
     print("=" * 78 + "\n")
 
@@ -15813,7 +16095,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
           <span class="spinner" id="spinRb" hidden></span>
           <span id="btnRollbackLabel">回滚上次备份</span>
         </button>
-        <button type="button" class="btn" id="btnExport">
+        <button type="button" class="btn" id="btnExport" title="点击导出明文 .json 便携包；按住 Shift 点击可设口令导出加密 .psb 会话包">
           <span class="spinner" id="spinExp" hidden></span>
           <span id="btnExportLabel">导出所选 (.json)</span>
         </button>
@@ -15831,10 +16113,100 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 </div>
 
 <script>
-const TOKEN = __CSRF_TOKEN__;
+let TOKEN = __CSRF_TOKEN__;
 const PRELOADED = window.__ARC2ZEN_PREVIEW_DATA__ || null;
 
 const LAST_ROUTE_STORAGE_KEY = "bs_last_browser_route_v1";
+const WORKBENCH_PREFS_STORAGE_KEY = "bs_workbench_prefs_v1";
+const STRATEGY_TOGGLE_IDS = [
+  "includeLocalStorage",
+  "includeExtensions",
+  "stripWafCookies",
+  "autoLinkSso",
+  "includeSession",
+  "convertPartitioned",
+  "autoQuitZen",
+  "hideTrackers",
+  "installMissingExt"
+];
+
+function readWorkbenchPrefs() {
+  try {
+    const raw = localStorage.getItem(WORKBENCH_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return (parsed && typeof parsed === "object") ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function writeWorkbenchPrefs(mutator) {
+  try {
+    const cur = readWorkbenchPrefs();
+    mutator(cur);
+    localStorage.setItem(WORKBENCH_PREFS_STORAGE_KEY, JSON.stringify(cur));
+  } catch (e) {}
+}
+
+function saveWorkbenchControlsToPrefs() {
+  writeWorkbenchPrefs(function(p) {
+    const cpEl = document.getElementById("conflictPolicy");
+    if (cpEl && cpEl.value) p.conflict_policy = cpEl.value;
+    const tMap = (p.toggles && typeof p.toggles === "object") ? p.toggles : {};
+    STRATEGY_TOGGLE_IDS.forEach(function(id) {
+      const el = document.getElementById(id);
+      if (el) tMap[id] = Boolean(el.checked);
+    });
+    p.toggles = tMap;
+  });
+}
+
+function saveWorkbenchViewToPrefs(viewName) {
+  writeWorkbenchPrefs(function(p) {
+    p.active_view = (viewName === "extensions") ? "extensions" : "sites";
+  });
+}
+
+function getSavedTargetProfileForBrowser(targetId) {
+  if (!isPersistableBrowserId(targetId)) return "";
+  const p = readWorkbenchPrefs();
+  const m = p.target_profiles;
+  return (m && typeof m === "object" && typeof m[targetId] === "string") ? m[targetId] : "";
+}
+
+function saveTargetProfileForBrowser(targetId, profPath) {
+  if (!isPersistableBrowserId(targetId) || !profPath) return;
+  writeWorkbenchPrefs(function(p) {
+    if (!p.target_profiles || typeof p.target_profiles !== "object") p.target_profiles = {};
+    p.target_profiles[targetId] = String(profPath);
+  });
+}
+
+function getSavedUncheckedSourceProfiles(sourceId) {
+  if (!isPersistableBrowserId(sourceId)) return [];
+  const p = readWorkbenchPrefs();
+  const m = p.unchecked_source_profiles;
+  if (!m || typeof m !== "object" || !Array.isArray(m[sourceId])) return [];
+  return m[sourceId].filter(function(x) { return typeof x === "string" && x.length > 0; });
+}
+
+function saveUncheckedSourceProfilesFromDom(sourceId) {
+  if (!isPersistableBrowserId(sourceId)) return;
+  const allBoxes = Array.from(document.querySelectorAll(".profCheck"));
+  if (!allBoxes.length) return;
+  const unchecked = allBoxes.filter(function(el) { return !el.checked; }).map(function(el) { return el.value; });
+  writeWorkbenchPrefs(function(p) {
+    if (!p.unchecked_source_profiles || typeof p.unchecked_source_profiles !== "object") {
+      p.unchecked_source_profiles = {};
+    }
+    if (unchecked.length > 0 && unchecked.length < allBoxes.length) {
+      p.unchecked_source_profiles[sourceId] = unchecked;
+    } else {
+      delete p.unchecked_source_profiles[sourceId];
+    }
+  });
+}
 
 function cleanOptionDisplayName(rawText) {
   return String(rawText || "").replace(/\s*\(当前浏览器\)\s*$/, "").trim();
@@ -15950,7 +16322,23 @@ function formatRelTime(ms) {
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
 }
 
-async function api(path, payload) {
+async function refreshCsrfTokenFromSameOrigin() {
+  try {
+    const pageRes = await fetch("/", { method: "GET", cache: "no-store" });
+    if (!pageRes || !pageRes.ok) return false;
+    const htmlTxt = await pageRes.text();
+    const m = /(?:const|let)\s+TOKEN\s*=\s*("[^"]+")/.exec(htmlTxt || "");
+    if (!m) return false;
+    const nextTok = JSON.parse(m[1]);
+    if (typeof nextTok === "string" && nextTok.length > 0 && nextTok !== TOKEN) {
+      TOKEN = nextTok;
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+async function api(path, payload, _retriedCsrf) {
   if (PRELOADED) {
     if (path === "/api/scan") return PRELOADED.scan;
     if (path === "/api/sites") return PRELOADED.sites;
@@ -15978,12 +16366,34 @@ async function api(path, payload) {
       throw new Error("服务端响应异常 (HTTP " + res.status + ")");
     }
   }
-  if (!res.ok || (data && data.error)) throw new Error((data && data.error) || ("HTTP " + res.status));
+  if (res.status === 403 && (!_retriedCsrf) && ((data && data.code === "csrf_expired") || (data && data.error === "Invalid CSRF token"))) {
+    const refreshed = await refreshCsrfTokenFromSameOrigin();
+    if (refreshed) {
+      return await api(path, payload, true);
+    }
+    const csrfErr = new Error("本地工作台服务已热更新，请刷新当前页面 (Cmd+R / F5) 以同步新会话令牌。");
+    csrfErr.code = "csrf_expired";
+    csrfErr.status = 403;
+    throw csrfErr;
+  }
+  if (!res.ok || (data && data.error)) {
+    const apiErr = new Error((data && data.error) || ("HTTP " + res.status));
+    if (data && data.code) apiErr.code = data.code;
+    apiErr.status = res.status;
+    throw apiErr;
+  }
   return data;
 }
 
 function getCheckedProfiles() {
   return Array.from(document.querySelectorAll(".profCheck:checked")).map(function(el) { return el.value; });
+}
+
+function isSiteMissingOnTarget(s) {
+  const incLS = document.getElementById("includeLocalStorage").checked;
+  const noCk = (s.zen_existing_count || 0) === 0;
+  const noLs = !incLS || ((s.zen_ls_key_count || 0) === 0 && !s.zen_idb_exists);
+  return noCk && noLs;
 }
 
 function usableCountsForSite(s) {
@@ -16004,6 +16414,7 @@ function usableCountsForSite(s) {
 
   let persistent = 0;
   let session = 0;
+  let strippedWaf = 0;
   if (orthoSum > 0 || (((s.persistent_count || 0) + (s.session_count || 0)) === 0)) {
     persistent =
       (s.non_waf_unpart_persistent_count || 0) +
@@ -16018,16 +16429,26 @@ function usableCountsForSite(s) {
           ((!stripWaf && incPart) ? (s.waf_part_session_count || 0) : 0)
         )
       : 0;
+    if (stripWaf) {
+      strippedWaf =
+        (s.waf_unpart_persistent_count || 0) +
+        (incPart ? (s.waf_part_persistent_count || 0) : 0) +
+        (incSess ? ((s.waf_unpart_session_count || 0) + (incPart ? (s.waf_part_session_count || 0) : 0)) : 0);
+    }
   } else {
-    let rawCk = (s.persistent_count || 0) + (incSess ? (s.session_count || 0) : 0);
-    if (stripWaf) rawCk = Math.max(0, rawCk - (s.waf_cookie_count || 0));
+    const rawPre = (s.persistent_count || 0) + (incSess ? (s.session_count || 0) : 0);
+    let rawCk = rawPre;
+    if (stripWaf) {
+      strippedWaf = Math.min(rawPre, s.waf_cookie_count || 0);
+      rawCk = Math.max(0, rawCk - strippedWaf);
+    }
     persistent = Math.min(s.persistent_count || 0, rawCk);
     session = Math.max(0, rawCk - persistent);
   }
   const cookies = persistent + session;
   const ls = incLS ? (s.ls_key_count || 0) : 0;
   const idb = incLS ? ((s.idb_auth_keys || []).length) : 0;
-  return { persistent: persistent, session: session, cookies: cookies, ls: ls, idb: idb, total: cookies + ls + idb };
+  return { persistent: persistent, session: session, cookies: cookies, ls: ls, idb: idb, strippedWaf: strippedWaf, total: cookies + ls + idb };
 }
 
 function lookupBrowserLabelById(browserId, fallbackName) {
@@ -16080,13 +16501,31 @@ function applyInitialSavedSelectPlaceholders() {
       sEl.title = sLabel;
     }
   }
-  if (saved.target) {
+    if (saved.target) {
     const tEl = document.getElementById("targetBrowser");
     if (tEl && (!tEl.options || tEl.options.length <= 1) && (!tEl.options || !tEl.options[0] || !tEl.options[0].value)) {
       const tLabel = saved.target_name || saved.target;
       tEl.innerHTML = '<option value="' + esc(saved.target) + '" selected>' + esc(tLabel) + '</option>';
       tEl.title = tLabel;
     }
+  }
+}
+
+function applyInitialSavedWorkbenchPrefs() {
+  const p = readWorkbenchPrefs();
+  if (p.conflict_policy && ["overwrite", "newer", "skip"].indexOf(p.conflict_policy) !== -1) {
+    setSelectValueIfPresent("conflictPolicy", p.conflict_policy);
+  }
+  if (p.toggles && typeof p.toggles === "object") {
+    STRATEGY_TOGGLE_IDS.forEach(function(id) {
+      if (typeof p.toggles[id] === "boolean") {
+        const el = document.getElementById(id);
+        if (el) el.checked = p.toggles[id];
+      }
+    });
+  }
+  if (p.active_view === "extensions" || p.active_view === "sites") {
+    setViewMode(p.active_view, true);
   }
 }
 
@@ -16245,10 +16684,11 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts)
   try {
     const reqSource = sourceOverride !== undefined ? sourceOverride : (desiredSourceId || currentSourceId || null);
     const reqTarget = targetOverride !== undefined ? targetOverride : (desiredTargetId || currentTargetId || null);
+    const effZenProf = selectedZenPath || getSavedTargetProfileForBrowser(reqTarget) || null;
     const scan = await api("/api/scan", {
       source_browser: loadedBundleData ? null : reqSource,
       target_browser: reqTarget,
-      zen_profile: selectedZenPath || null,
+      zen_profile: effZenProf,
       bundle_data: loadedBundleData,
       force_refresh: Boolean(options.forceRefresh)
     });
@@ -16355,6 +16795,9 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts)
       pEmpty.selected = true;
       sel.appendChild(pEmpty);
     }
+    if (scan.selected_zen_path && isPersistableBrowserId(currentTargetId)) {
+      saveTargetProfileForBrowser(currentTargetId, scan.selected_zen_path);
+    }
     syncSelectTitle(sel);
 
     currentTargetRunning = Boolean(scan.zen_running);
@@ -16389,19 +16832,32 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts)
       strip.innerHTML = '<span class="field-label">暂无可迁移配置</span>';
     }
 
-    (scan.rows || []).forEach(function(r) {
+    const scanRows = scan.rows || [];
+    const savedUncheckedSet = new Set(
+      (!loadedBundleData && isPersistableBrowserId(currentSourceId))
+        ? getSavedUncheckedSourceProfiles(currentSourceId)
+        : []
+    );
+    const remainingCheckedCount = scanRows.filter(function(r) { return !savedUncheckedSet.has(r.dir_name); }).length;
+    const honorSavedUnchecked = savedUncheckedSet.size > 0 && remainingCheckedCount > 0;
+
+    scanRows.forEach(function(r) {
       const cidLabel = r.user_context_id === 0 ? "Default #0" : (r.container_name + " #" + r.user_context_id);
       const lsCnt = r.ls_keys_count || 0;
+      const initChecked = !(honorSavedUnchecked && savedUncheckedSet.has(r.dir_name));
       const lbl = document.createElement("label");
-      lbl.className = "prof-chip is-checked";
+      lbl.className = "prof-chip" + (initChecked ? " is-checked" : "");
       lbl.innerHTML =
-        '<input type="checkbox" class="profCheck" value="' + esc(r.dir_name) + '" checked>' +
+        '<input type="checkbox" class="profCheck" value="' + esc(r.dir_name) + '"' + (initChecked ? " checked" : "") + '>' +
         '<span class="prof-name">' + esc(r.display_name) + '</span>' +
         '<span class="prof-container mono">' + esc(cidLabel) + '</span>' +
         '<span class="prof-metrics mono">' + r.total_rows + ' C / ' + lsCnt + ' LS</span>';
       const cb = lbl.querySelector("input");
       cb.addEventListener("change", function() {
         lbl.classList.toggle("is-checked", cb.checked);
+        if (!loadedBundleData && isPersistableBrowserId(currentSourceId)) {
+          saveUncheckedSourceProfilesFromDom(currentSourceId);
+        }
         reloadProfileCatalogs();
       });
       strip.appendChild(lbl);
@@ -16465,6 +16921,8 @@ async function loadSitesCatalog(expectedOpSeq, clearOnError) {
   const profs = getCheckedProfiles();
   if (!profs.length) {
     allSites = [];
+    lastClickedIdx = -1;
+    document.getElementById("trackerCountLabel").textContent = "0";
     renderSitesTable();
     return true;
   }
@@ -16478,6 +16936,7 @@ async function loadSitesCatalog(expectedOpSeq, clearOnError) {
     });
     if (mySitesSeq !== sitesReqSeq || (expectedOpSeq !== undefined && expectedOpSeq !== catalogOpSeq)) return false;
     allSites = res.sites || [];
+    lastClickedIdx = -1;
     const trackerCnt = allSites.filter(function(s) { return s.is_tracker_domain; }).length;
     document.getElementById("trackerCountLabel").textContent = String(trackerCnt);
 
@@ -16515,14 +16974,14 @@ function renderSitesTable() {
   document.getElementById("viewSiteCount").textContent = String(basePool.length);
   document.getElementById("cnt-all").textContent = String(basePool.length);
   document.getElementById("cnt-auth").textContent = String(basePool.filter(function(s) { return s.has_auth_signal; }).length);
-  document.getElementById("cnt-ls").textContent = String(basePool.filter(function(s) { return (s.ls_key_count || 0) > 0; }).length);
-  document.getElementById("cnt-missing").textContent = String(basePool.filter(function(s) { return (s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0 && !s.zen_idb_exists; }).length);
+  document.getElementById("cnt-ls").textContent = String(basePool.filter(function(s) { return usableCountsForSite(s).ls > 0; }).length);
+  document.getElementById("cnt-missing").textContent = String(basePool.filter(function(s) { return isSiteMissingOnTarget(s); }).length);
   document.getElementById("cnt-selected").textContent = String(basePool.filter(function(s) { return selectedDomains.has(s.base_domain); }).length);
 
   const filtered = basePool.filter(function(s) {
     if (activeTab === "auth" && !s.has_auth_signal) return false;
-    if (activeTab === "ls" && !(s.ls_key_count > 0)) return false;
-    if (activeTab === "missing" && !((s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0 && !s.zen_idb_exists)) return false;
+    if (activeTab === "ls" && !(usableCountsForSite(s).ls > 0)) return false;
+    if (activeTab === "missing" && !isSiteMissingOnTarget(s)) return false;
     if (activeTab === "selected" && !selectedDomains.has(s.base_domain)) return false;
     if (q) {
       const hitDom = s.base_domain.toLowerCase().includes(q);
@@ -16547,7 +17006,7 @@ function renderSitesTable() {
   });
 
   visibleList = filtered;
-  lastClickedIdx = -1;
+  if (lastClickedIdx >= filtered.length) lastClickedIdx = -1;
 
   const tbody = document.getElementById("sitesBody");
   const master = document.getElementById("masterCheck");
@@ -16603,7 +17062,7 @@ function renderSitesTable() {
     } else if (!incSess && (s.session_count || 0) > 0) {
       ckCell += '<span class="mono cell-sub">(' + s.session_count + ' 略)</span>';
     }
-    const strippedWafRow = document.getElementById("stripWafCookies").checked ? (s.waf_cookie_count || 0) : 0;
+    const strippedWafRow = uRow.strippedWaf || 0;
     if (strippedWafRow > 0) {
       ckCell += '<span class="mono cell-sub">(已剥离 ' + strippedWafRow + ' WAF)</span>';
     }
@@ -16622,8 +17081,8 @@ function renderSitesTable() {
 
     let zenBadge = "";
     const zCk = s.zen_existing_count || 0;
-    const zLs = s.zen_ls_key_count || 0;
-    if (zCk === 0 && zLs === 0 && !s.zen_idb_exists) {
+    const zLs = incLS ? (s.zen_ls_key_count || 0) : 0;
+    if (isSiteMissingOnTarget(s)) {
       zenBadge = '<span class="micro-tag"><span class="zen-badge-txt">未收录</span></span>';
     } else if (s.arc_has_newer) {
       zenBadge = '<span class="micro-tag" title="' + esc(currentSourceName) + ' 较新"><span class="status-dot is-warn"></span><span class="zen-badge-txt">' + esc(currentSourceName) + ' 较新</span></span>';
@@ -16705,8 +17164,9 @@ function applyRangeSelection(idx, nextChecked, shiftKey) {
   renderSitesTable();
 }
 
-function setViewMode(nextView) {
+function setViewMode(nextView, skipSave) {
   activeView = (nextView === "extensions") ? "extensions" : "sites";
+  if (!skipSave) saveWorkbenchViewToPrefs(activeView);
   const isExt = (activeView === "extensions");
   document.querySelectorAll("#viewModeTabs .seg-btn").forEach(function(b) {
     b.classList.toggle("is-active", b.dataset.view === activeView);
@@ -16729,6 +17189,7 @@ async function loadExtensionsCatalog(expectedOpSeq, clearOnError) {
   const profs = getCheckedProfiles();
   if (!profs.length) {
     allExtensions = [];
+    lastClickedExtIdx = -1;
     renderExtensionsTable();
     return true;
   }
@@ -16742,6 +17203,7 @@ async function loadExtensionsCatalog(expectedOpSeq, clearOnError) {
     });
     if (myExtsSeq !== extsReqSeq || (expectedOpSeq !== undefined && expectedOpSeq !== catalogOpSeq)) return false;
     allExtensions = res.extensions || [];
+    lastClickedExtIdx = -1;
     if (!initializedExtSelection) {
       selectedExtIds = new Set(
         allExtensions.filter(function(e) { return e.can_migrate && e.enabled; }).map(function(e) { return e.ext_key; })
@@ -16808,7 +17270,7 @@ function renderExtensionsTable() {
   });
 
   visibleExtList = filtered;
-  lastClickedExtIdx = -1;
+  if (lastClickedExtIdx >= filtered.length) lastClickedExtIdx = -1;
 
   const tbody = document.getElementById("extsBody");
   const master = document.getElementById("extMasterCheck");
@@ -16948,6 +17410,7 @@ function applyExtRangeSelection(idx, nextChecked, shiftKey) {
   if (idx < 0 || idx >= visibleExtList.length) return;
   if (!document.getElementById("includeExtensions").checked && nextChecked) {
     document.getElementById("includeExtensions").checked = true;
+    saveWorkbenchControlsToPrefs();
   }
   if (shiftKey && lastClickedExtIdx >= 0 && lastClickedExtIdx < visibleExtList.length) {
     const lo = Math.min(lastClickedExtIdx, idx);
@@ -16967,15 +17430,29 @@ function applyExtRangeSelection(idx, nextChecked, shiftKey) {
 
 function updateSummaryBar() {
   let siteCnt = 0, ckTotal = 0, lsTotal = 0;
-  const usablePoolCount = allSites.filter(function(s) { return usableCountsForSite(s).total > 0; }).length;
+  const usableByDomain = Object.create(null);
+  let usablePoolCount = 0;
   allSites.forEach(function(s) {
-    if (!selectedDomains.has(s.base_domain)) return;
     const u = usableCountsForSite(s);
     if (u.total <= 0) return;
+    usablePoolCount++;
+    usableByDomain[s.base_domain] = s;
+    if (!selectedDomains.has(s.base_domain)) return;
     siteCnt++;
     ckTotal += u.cookies;
     lsTotal += u.ls;
   });
+  let implicitSsoCnt = 0;
+  if (siteCnt > 0 && document.getElementById("autoLinkSso").checked) {
+    const extraSso = new Set();
+    allSites.forEach(function(s) {
+      if (!selectedDomains.has(s.base_domain) || !usableByDomain[s.base_domain]) return;
+      (s.sso_linked_domains || []).forEach(function(peer) {
+        if (usableByDomain[peer] && !selectedDomains.has(peer)) extraSso.add(peer);
+      });
+    });
+    implicitSsoCnt = extraSso.size;
+  }
 
   const incExt = document.getElementById("includeExtensions").checked;
   const migratableExts = allExtensions.filter(function(e) { return e.can_migrate; });
@@ -16988,7 +17465,8 @@ function updateSummaryBar() {
     });
   }
 
-  let summaryStr = "已选 " + siteCnt + " / " + usablePoolCount + " 站点 (" + ckTotal + " Cookie · " + lsTotal + " LS)";
+  const ssoNote = implicitSsoCnt > 0 ? (" +" + implicitSsoCnt + " SSO关联") : "";
+  let summaryStr = "已选 " + siteCnt + ssoNote + " / " + usablePoolCount + " 站点 (" + ckTotal + " Cookie · " + lsTotal + " LS)";
   if (incExt) {
     summaryStr += " · " + extCnt + " / " + migratableExts.length + " 拓展 (" + extCfgItems + " 项配置)";
   } else if (allExtensions.length > 0) {
@@ -17128,16 +17606,22 @@ async function pollLiveSelfJobUntilExitOrDone(jobId, fallbackSiteCount) {
     try {
       st = await api("/api/job_status", { job_id: jobId });
     } catch (e) {
+      if (e && e.code === "csrf_expired") {
+        clearPendingSelfJob(jobId);
+        setBusy(false, "none");
+        showNotice("error", e.message || "本地工作台服务已热更新，请刷新当前页面。");
+        return;
+      }
       continue;
     }
     if (!st || st.status === "running") continue;
     clearPendingSelfJob(jobId);
     if (st.status === "not_found") {
-      setBusy(false, false);
+      setBusy(false, "none");
       return;
     }
     if (st.status === "error") {
-      setBusy(false, false);
+      setBusy(false, "none");
       showNotice("error", st.error || "执行失败。");
       return;
     }
@@ -17476,6 +17960,7 @@ document.getElementById("targetBrowser").addEventListener("change", function(e) 
 document.getElementById("zenProfile").addEventListener("change", function(e) {
   if (busy) return;
   const profSel = e.target;
+  saveTargetProfileForBrowser(desiredTargetId || currentTargetId, profSel.value);
   const optTxt = (profSel.options && profSel.selectedIndex >= 0) ? (profSel.options[profSel.selectedIndex].textContent || "") : "";
   const shortProf = optTxt.split(" · ")[0] || "所选配置";
   refreshAll(
@@ -17533,10 +18018,23 @@ document.getElementById("openTargetBtn").addEventListener("click", async functio
   }
 });
 
+document.getElementById("conflictPolicy").addEventListener("change", saveWorkbenchControlsToPrefs);
+document.getElementById("autoQuitZen").addEventListener("change", saveWorkbenchControlsToPrefs);
+document.getElementById("installMissingExt").addEventListener("change", saveWorkbenchControlsToPrefs);
+document.getElementById("autoLinkSso").addEventListener("change", function() {
+  saveWorkbenchControlsToPrefs();
+  updateSummaryBar();
+});
+
 ["includeLocalStorage", "includeSession", "stripWafCookies", "convertPartitioned", "hideTrackers"].forEach(function(id) {
-  document.getElementById(id).addEventListener("change", renderSitesTable);
+  document.getElementById(id).addEventListener("change", function() {
+    lastClickedIdx = -1;
+    saveWorkbenchControlsToPrefs();
+    renderSitesTable();
+  });
 });
 document.getElementById("includeExtensions").addEventListener("change", function() {
+  saveWorkbenchControlsToPrefs();
   renderExtensionsTable();
   updateSummaryBar();
 });
@@ -17545,17 +18043,25 @@ document.getElementById("viewModeTabs").addEventListener("click", function(e) {
   if (!btn || !btn.dataset.view) return;
   setViewMode(btn.dataset.view);
 });
-document.getElementById("siteSearch").addEventListener("input", renderSitesTable);
-document.getElementById("searchClearBtn").addEventListener("click", function() {
-  document.getElementById("siteSearch").value = "";
+document.getElementById("siteSearch").addEventListener("input", function() {
+  lastClickedIdx = -1;
   renderSitesTable();
 });
-document.getElementById("siteSort").addEventListener("change", renderSitesTable);
+document.getElementById("searchClearBtn").addEventListener("click", function() {
+  document.getElementById("siteSearch").value = "";
+  lastClickedIdx = -1;
+  renderSitesTable();
+});
+document.getElementById("siteSort").addEventListener("change", function() {
+  lastClickedIdx = -1;
+  renderSitesTable();
+});
 
 document.getElementById("filterTabs").addEventListener("click", function(e) {
   const btn = e.target.closest(".seg-btn");
   if (!btn) return;
   activeTab = btn.dataset.tab;
+  lastClickedIdx = -1;
   document.querySelectorAll("#filterTabs .seg-btn").forEach(function(b) {
     b.classList.toggle("is-active", b === btn);
   });
@@ -17566,32 +18072,51 @@ document.querySelectorAll("[data-preset]").forEach(function(btn) {
   btn.addEventListener("click", function() {
     if (busy || catalogLoading) return;
     const mode = btn.dataset.preset;
-    if (mode === "none") selectedDomains.clear();
-    else if (mode === "auth") selectedDomains = new Set(allSites.filter(function(s) { return s.has_auth_signal && !s.is_tracker_domain && usableCountsForSite(s).total > 0; }).map(function(s) { return s.base_domain; }));
-    else if (mode === "ls") selectedDomains = new Set(allSites.filter(function(s) { return (s.ls_key_count || 0) > 0 && !s.is_tracker_domain && usableCountsForSite(s).total > 0; }).map(function(s) { return s.base_domain; }));
-    else if (mode === "missing") selectedDomains = new Set(allSites.filter(function(s) { return (s.zen_existing_count || 0) === 0 && (s.zen_ls_key_count || 0) === 0 && !s.zen_idb_exists && !s.is_tracker_domain && usableCountsForSite(s).total > 0; }).map(function(s) { return s.base_domain; }));
+    selectedDomains.clear();
+    if (mode === "auth") {
+      allSites.forEach(function(s) {
+        if (s.has_auth_signal && !s.is_tracker_domain && usableCountsForSite(s).total > 0) {
+          toggleDomainWithSso(s.base_domain, true);
+        }
+      });
+    } else if (mode === "ls") {
+      allSites.forEach(function(s) {
+        if (usableCountsForSite(s).ls > 0 && !s.is_tracker_domain && usableCountsForSite(s).total > 0) {
+          toggleDomainWithSso(s.base_domain, true);
+        }
+      });
+    } else if (mode === "missing") {
+      allSites.forEach(function(s) {
+        if (isSiteMissingOnTarget(s) && !s.is_tracker_domain && usableCountsForSite(s).total > 0) {
+          toggleDomainWithSso(s.base_domain, true);
+        }
+      });
+    }
     renderSitesTable();
   });
 });
 
 document.getElementById("btnSelectVis").addEventListener("click", function() {
   if (busy || catalogLoading) return;
-  visibleList.forEach(function(s) { selectedDomains.add(s.base_domain); });
+  visibleList.forEach(function(s) { toggleDomainWithSso(s.base_domain, true); });
   renderSitesTable();
 });
 document.getElementById("btnInvertVis").addEventListener("click", function() {
   if (busy || catalogLoading) return;
+  const toEnable = [];
+  const toDisable = [];
   visibleList.forEach(function(s) {
-    if (selectedDomains.has(s.base_domain)) selectedDomains.delete(s.base_domain);
-    else selectedDomains.add(s.base_domain);
+    if (selectedDomains.has(s.base_domain)) toDisable.push(s.base_domain);
+    else toEnable.push(s.base_domain);
   });
+  toDisable.forEach(function(bd) { selectedDomains.delete(bd); });
+  toEnable.forEach(function(bd) { toggleDomainWithSso(bd, true); });
   renderSitesTable();
 });
 document.getElementById("masterCheck").addEventListener("change", function(e) {
   if (busy || catalogLoading) return;
   visibleList.forEach(function(s) {
-    if (e.target.checked) selectedDomains.add(s.base_domain);
-    else selectedDomains.delete(s.base_domain);
+    toggleDomainWithSso(s.base_domain, Boolean(e.target.checked));
   });
   renderSitesTable();
 });
@@ -17620,16 +18145,24 @@ document.getElementById("sitesBody").addEventListener("click", function(e) {
   }
 });
 
-document.getElementById("extSearch").addEventListener("input", renderExtensionsTable);
-document.getElementById("extSearchClearBtn").addEventListener("click", function() {
-  document.getElementById("extSearch").value = "";
+document.getElementById("extSearch").addEventListener("input", function() {
+  lastClickedExtIdx = -1;
   renderExtensionsTable();
 });
-document.getElementById("extSort").addEventListener("change", renderExtensionsTable);
+document.getElementById("extSearchClearBtn").addEventListener("click", function() {
+  document.getElementById("extSearch").value = "";
+  lastClickedExtIdx = -1;
+  renderExtensionsTable();
+});
+document.getElementById("extSort").addEventListener("change", function() {
+  lastClickedExtIdx = -1;
+  renderExtensionsTable();
+});
 document.getElementById("extFilterTabs").addEventListener("click", function(e) {
   const btn = e.target.closest(".seg-btn");
   if (!btn) return;
   activeExtTab = btn.dataset.extTab || "all";
+  lastClickedExtIdx = -1;
   document.querySelectorAll("#extFilterTabs .seg-btn").forEach(function(b) {
     b.classList.toggle("is-active", b === btn);
   });
@@ -17641,6 +18174,7 @@ document.querySelectorAll("[data-ext-preset]").forEach(function(btn) {
     const mode = btn.dataset.extPreset;
     if (mode !== "none" && !document.getElementById("includeExtensions").checked) {
       document.getElementById("includeExtensions").checked = true;
+      saveWorkbenchControlsToPrefs();
     }
     if (mode === "none") selectedExtIds.clear();
     else if (mode === "all_mig") selectedExtIds = new Set(allExtensions.filter(function(e) { return e.can_migrate; }).map(function(e) { return e.ext_key; }));
@@ -17653,13 +18187,19 @@ document.querySelectorAll("[data-ext-preset]").forEach(function(btn) {
 });
 document.getElementById("btnExtSelectVis").addEventListener("click", function() {
   if (busy || catalogLoading) return;
-  if (!document.getElementById("includeExtensions").checked) document.getElementById("includeExtensions").checked = true;
+  if (!document.getElementById("includeExtensions").checked) {
+    document.getElementById("includeExtensions").checked = true;
+    saveWorkbenchControlsToPrefs();
+  }
   visibleExtList.forEach(function(e) { if (e.can_migrate) selectedExtIds.add(e.ext_key); });
   renderExtensionsTable();
 });
 document.getElementById("btnExtInvertVis").addEventListener("click", function() {
   if (busy || catalogLoading) return;
-  if (!document.getElementById("includeExtensions").checked) document.getElementById("includeExtensions").checked = true;
+  if (!document.getElementById("includeExtensions").checked) {
+    document.getElementById("includeExtensions").checked = true;
+    saveWorkbenchControlsToPrefs();
+  }
   visibleExtList.forEach(function(e) {
     if (!e.can_migrate) return;
     if (selectedExtIds.has(e.ext_key)) selectedExtIds.delete(e.ext_key);
@@ -17671,6 +18211,7 @@ document.getElementById("extMasterCheck").addEventListener("change", function(e)
   if (busy || catalogLoading) return;
   if (e.target.checked && !document.getElementById("includeExtensions").checked) {
     document.getElementById("includeExtensions").checked = true;
+    saveWorkbenchControlsToPrefs();
   }
   visibleExtList.forEach(function(ext) {
     if (!ext.can_migrate) return;
@@ -17713,10 +18254,12 @@ document.addEventListener("keydown", function(e) {
   } else if (e.key === "Escape" && document.activeElement === document.getElementById("siteSearch")) {
     document.getElementById("siteSearch").value = "";
     document.getElementById("siteSearch").blur();
+    lastClickedIdx = -1;
     renderSitesTable();
   } else if (e.key === "Escape" && document.activeElement === document.getElementById("extSearch")) {
     document.getElementById("extSearch").value = "";
     document.getElementById("extSearch").blur();
+    lastClickedExtIdx = -1;
     renderExtensionsTable();
   }
 });
@@ -17866,7 +18409,35 @@ document.getElementById("bundleFileInput").addEventListener("change", function(e
   };
   reader.readAsArrayBuffer(f);
 });
-document.getElementById("btnExport").addEventListener("click", async function() {
+function base64ToUint8Array(b64) {
+  const clean = String(b64 || "").replace(/[\r\n\s]/g, "");
+  if (typeof atob === "function") {
+    const bin = atob(clean);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i) & 0xff;
+    return out;
+  }
+  const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const lut = Object.create(null);
+  for (let i = 0; i < alpha.length; i++) lut[alpha.charAt(i)] = i;
+  const pad = clean.endsWith("==") ? 2 : (clean.endsWith("=") ? 1 : 0);
+  const byteLen = Math.max(0, Math.floor((clean.length * 3) / 4) - pad);
+  const out = new Uint8Array(byteLen);
+  let p = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    const c0 = lut[clean.charAt(i)] || 0;
+    const c1 = lut[clean.charAt(i + 1)] || 0;
+    const c2 = lut[clean.charAt(i + 2)] || 0;
+    const c3 = lut[clean.charAt(i + 3)] || 0;
+    const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+    if (p < byteLen) out[p++] = (n >> 16) & 0xff;
+    if (p < byteLen) out[p++] = (n >> 8) & 0xff;
+    if (p < byteLen) out[p++] = n & 0xff;
+  }
+  return out;
+}
+
+document.getElementById("btnExport").addEventListener("click", async function(e) {
   if (busy || catalogLoading) return;
   const profs = getCheckedProfiles();
   const chosen = allSites.filter(function(s) {
@@ -17880,10 +18451,18 @@ document.getElementById("btnExport").addEventListener("click", async function() 
     showNotice("warn", "请先勾选要导出的站点或拓展。");
     return;
   }
+  let exportPassphrase = null;
+  if (e && e.shiftKey) {
+    const pw = window.prompt("导出加密会话包 (.psb · 210,000 轮 PBKDF2-SHA256)：请输入保护口令（留空则导出明文 .json）：", "");
+    if (pw === null) return;
+    if (pw.length > 0) exportPassphrase = pw;
+  }
   setBusy(true, "export");
-  showNotice("warn", "正在读取并打包所选会话与拓展配置数据…");
+  showNotice("warn", exportPassphrase
+    ? "正在读取并使用 PBKDF2-SHA256 加密打包所选会话与拓展配置…"
+    : "正在读取并打包所选会话与拓展配置数据…");
   try {
-    const res = await api("/api/export", {
+    const exportPayload = {
       source_browser: loadedBundleData ? null : (currentSourceId || null),
       bundle_data: loadedBundleData,
       arc_profiles: profs,
@@ -17894,11 +18473,16 @@ document.getElementById("btnExport").addEventListener("click", async function() 
       selected_extension_ids: chosenExts,
       strip_waf_cookies: document.getElementById("stripWafCookies").checked,
       auto_link_sso: document.getElementById("autoLinkSso").checked
-    });
-    const blob = new Blob([JSON.stringify(res.bundle, null, 2)], { type: "application/json" });
+    };
+    if (exportPassphrase) exportPayload.passphrase = exportPassphrase;
+    const res = await api("/api/export", exportPayload);
+    const isPsb = Boolean(res && res.encrypted && res.psb_b64);
+    const blob = isPsb
+      ? new Blob([base64ToUint8Array(res.psb_b64)], { type: "application/octet-stream" })
+      : new Blob([JSON.stringify(res.bundle, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = res.filename || "browser-sessions-export.json";
+    a.download = res.filename || (isPsb ? "browser-sessions-export.psb" : "browser-sessions-export.json");
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -17906,7 +18490,7 @@ document.getElementById("btnExport").addEventListener("click", async function() 
     const expDesc = (chosen.length && chosenExts.length)
       ? (chosen.length + " 个站点与 " + chosenExts.length + " 个拓展/配置")
       : (chosenExts.length ? (chosenExts.length + " 个拓展及配置") : (chosen.length + " 个站点"));
-    showNotice("ok", "已导出 " + expDesc + " 的便携包 (" + (res.filename || "json") + ")。");
+    showNotice("ok", "已导出 " + expDesc + " 的" + (isPsb ? "加密会话包" : "便携包") + " (" + (res.filename || (isPsb ? "psb" : "json")) + ")。");
   } catch (err) {
     showNotice("error", err.message);
   } finally {
@@ -17960,6 +18544,7 @@ function detectPendingBootJobId() {
 
 async function bootWorkbench() {
   applyInitialSavedSelectPlaceholders();
+  applyInitialSavedWorkbenchPrefs();
   const jobId = detectPendingBootJobId();
   if (!jobId) {
     const saved = readSavedBrowserRoute();
@@ -17981,6 +18566,11 @@ async function bootWorkbench() {
       try {
         st = await api("/api/job_status", { job_id: jobId });
       } catch (e) {
+        if (e && e.code === "csrf_expired") {
+          clearPendingSelfJob(jobId);
+          showNotice("error", e.message || "本地工作台服务已热更新，请刷新当前页面。");
+          return;
+        }
         await new Promise(function(r) { setTimeout(r, 350); });
         continue;
       }
@@ -18007,14 +18597,16 @@ async function bootWorkbench() {
       });
       if (st.kind === "import" && st.report) {
         const tName = st.target_name || currentTargetName;
+        const rNote = st.report.target_relaunched ? ("，已自动重启 " + tName) : "";
         const eCnt = st.ext_count || ((st.report.extension_results || []).length);
         const sCnt = st.site_count || 0;
         const scopeDesc = (sCnt > 0 && eCnt > 0) ? (sCnt + " 个站点与 " + eCnt + " 个拓展/配置") : (eCnt > 0 ? (eCnt + " 个拓展及配置") : (sCnt + " 个站点会话"));
-        showNotice("ok", "迁移完成：所选 " + scopeDesc + " 已写入并通过完整性自检，已自动重启 " + tName + "。");
+        showNotice("ok", "迁移完成：所选 " + scopeDesc + " 已写入并通过完整性自检" + rNote + "。");
         renderReportPanel(st.report, sCnt, eCnt);
       } else if (st.kind === "rollback") {
         const tName = st.target_name || currentTargetName;
-        showNotice("ok", "已无损恢复至最近备份: " + (st.restored_from || "") + "（已自动重启 " + tName + "）");
+        const rbNote = st.target_relaunched ? ("（已自动重启 " + tName + "）") : "";
+        showNotice("ok", "已无损恢复至最近备份: " + (st.restored_from || "") + rbNote);
       }
       return;
     }
@@ -18098,7 +18690,25 @@ def create_gui_http_server(
                     except (BrokenPipeError, ConnectionResetError):
                         pass
                     return
-                self.send_error(404)
+                expired_html = (
+                    "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+                    "<title>拓展安装向导未生成或已过期</title>"
+                    "<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:40px;color:#1f2328;background:#f6f8fa;}"
+                    ".card{max-width:520px;margin:0 auto;background:#fff;border:1px solid #d0d7de;border-radius:10px;padding:24px;}"
+                    "h1{font-size:16px;margin:0 0 10px;}p{font-size:13px;line-height:1.6;color:#57606a;margin:0;}</style></head>"
+                    "<body><div class=\"card\"><h1>当前暂无待处理的拓展安装向导</h1>"
+                    "<p>最近一次迁移未产生需要手动确认安装的拓展，或临时向导文件已清理。请返回 browser-sessions 工作台重新执行拓展迁移。</p>"
+                    "</div></body></html>"
+                ).encode("utf-8")
+                try:
+                    self.send_response(404)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(expired_html)))
+                    self.end_headers()
+                    self.wfile.write(expired_html)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             if req_path != "/":
                 self.send_error(404)
@@ -18117,13 +18727,16 @@ def create_gui_http_server(
         def do_POST(self) -> None:
             tok_hdr = self.headers.get("X-C2F-Token") or self.headers.get("X-Arc2Zen-Token")
             if tok_hdr != csrf_token:
-                self._send_json(403, {"error": "Invalid CSRF token"})
+                self._send_json(403, {"error": "Invalid CSRF token", "code": "csrf_expired"})
                 return
             try:
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                     if length < 0:
                         raise ValueError("Negative Content-Length")
+                    if length > 256 * 1024 * 1024:
+                        self._send_json(413, {"error": "请求体超过 256 MiB 安全上限。", "code": "payload_too_large"})
+                        return
                     req = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
                 except (ValueError, UnicodeDecodeError) as parse_exc:
                     self._send_json(400, {"error": f"无效的 JSON 请求体: {parse_exc}", "code": "bad_json"})
@@ -18227,8 +18840,15 @@ def create_gui_http_server(
                         else (all_choices or [{"id": tgt_ep.browser_id, "name": tgt_ep.display_name, "engine": tgt_ep.engine, "root": str(tgt_ep.root_path)}])
                     )
 
+                    sel_zp: Optional[ZenProfile] = None
                     if tgt_ep.engine == "gecko":
-                        sel_zp = select_zen_profile(tgt_ep.gecko_profiles, req.get("zen_profile"))
+                        try:
+                            sel_zp = select_zen_profile(tgt_ep.gecko_profiles, req.get("zen_profile"))
+                        except MigrationError as zp_exc:
+                            if zp_exc.code == "zen_profile_not_found" and req.get("zen_profile"):
+                                sel_zp = select_zen_profile(tgt_ep.gecko_profiles, None)
+                            else:
+                                raise
                         sel_tgt_path = str(sel_zp.path)
                         tgt_running = is_zen_running(sel_zp.path)
                         single_g = len(tgt_ep.gecko_profiles) == 1
@@ -18268,8 +18888,7 @@ def create_gui_http_server(
                                 "match_reason": "从便携会话文件导入", "needs_creation": False,
                             })
                     elif src_ep and src_ep.engine == "chromium":
-                        if tgt_ep.engine == "gecko":
-                            sel_zp = select_zen_profile(tgt_ep.gecko_profiles, req.get("zen_profile"))
+                        if tgt_ep.engine == "gecko" and sel_zp is not None:
                             m_by = {m.arc_dir_name: m for m in build_profile_mappings(src_ep.chromium_profiles, sel_zp)}
                         else:
                             m_by = {}
@@ -18354,10 +18973,22 @@ def create_gui_http_server(
                             strip_waf_cookies=bool(req.get("strip_waf_cookies", True)),
                             auto_link_sso=bool(req.get("auto_link_sso", True)),
                         )
-                    safe_b = _encode_bundle_obj(b_dict)
                     bname = str((b_dict.get("source") or {}).get("browser_id") or "browser").replace("/", "-")
                     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-                    self._send_json(200, {"bundle": safe_b, "filename": f"sessions-{bname}-{stamp}.json"})
+                    exp_pw = req.get("passphrase")
+                    if isinstance(exp_pw, str) and len(exp_pw) > 0:
+                        psb_bytes = serialize_session_bundle_bytes(b_dict, passphrase=exp_pw)
+                        self._send_json(
+                            200,
+                            {
+                                "encrypted": True,
+                                "psb_b64": base64.b64encode(psb_bytes).decode("ascii"),
+                                "filename": f"sessions-{bname}-{stamp}.psb",
+                            },
+                        )
+                    else:
+                        safe_b = _encode_bundle_obj(b_dict)
+                        self._send_json(200, {"bundle": safe_b, "filename": f"sessions-{bname}-{stamp}.json"})
                 elif self.path == "/api/decode_bundle":
                     raw_b64 = str(req.get("raw_b64") or "")
                     if not raw_b64:
@@ -18433,8 +19064,7 @@ def create_gui_http_server(
                                     open_target_after=bool(req.get("open_target_after")),
                                     target_reopen_url=reopen_url,
                                 )
-                                if r_bg.pending_extension_guide:
-                                    latest_ext_guide_path[0] = r_bg.pending_extension_guide
+                                latest_ext_guide_path[0] = r_bg.pending_extension_guide or None
                                 rep_dict = {
                                     "dry_run": r_bg.dry_run,
                                     "zen_schema_version": r_bg.zen_schema_version,
@@ -18500,8 +19130,7 @@ def create_gui_http_server(
                     )
                     if not is_dry:
                         clear_runtime_caches()
-                    if rep.pending_extension_guide:
-                        latest_ext_guide_path[0] = rep.pending_extension_guide
+                    latest_ext_guide_path[0] = rep.pending_extension_guide or None
                     self._send_json(
                         200,
                         {
