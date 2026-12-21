@@ -80,7 +80,18 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 
-TOOL_VERSION = "0.2.12"
+TOOL_VERSION = "0.2.13"
+
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _json_dumps_utf8_safe(obj: Any, **kwargs: Any) -> str:
+    kw = dict(kwargs)
+    kw.setdefault("ensure_ascii", False)
+    s = json.dumps(obj, **kw)
+    if _LONE_SURROGATE_RE.search(s):
+        s = _LONE_SURROGATE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", s)
+    return s
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -630,6 +641,8 @@ def decompress_mozlz4(data: bytes) -> bytes:
                     break
         if pos + lit_len > end:
             raise ValueError("Truncated mozLz4 literal bytes")
+        if len(out) + lit_len > expected_size:
+            raise ValueError("mozLz4 literal exceeds declared uncompressed size")
         out.extend(data[pos : pos + lit_len])
         pos += lit_len
         if pos >= end:
@@ -650,6 +663,8 @@ def decompress_mozlz4(data: bytes) -> bytes:
                 match_len += extra
                 if extra != 255:
                     break
+        if len(out) + match_len > expected_size:
+            raise ValueError("mozLz4 match exceeds declared uncompressed size")
         start = len(out) - offset
         if offset >= match_len:
             out.extend(out[start : start + match_len])
@@ -686,11 +701,9 @@ def compress_mozlz4_literals(raw: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 
 def strip_brackets_and_dots(host: str) -> str:
-    h = host.strip().lower()
-    if h.startswith("."):
-        h = h.lstrip(".")
-    if h.endswith("."):
-        h = h.rstrip(".")
+    h = host.strip().lower().strip(".")
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1].strip(".")
     return h
 
 
@@ -947,6 +960,8 @@ def snappy_decompress(src: bytes) -> bytes:
             end_pos = pos + lit_len
             if end_pos > n:
                 raise ValueError("Truncated Snappy literal payload")
+            if op + lit_len > uncomp_len:
+                raise ValueError("Snappy literal exceeds declared uncompressed length")
             extend(src[pos:end_pos])
             pos = end_pos
             op += lit_len
@@ -971,6 +986,8 @@ def snappy_decompress(src: bytes) -> bytes:
                 pos += 4
             if offset <= 0 or offset > op:
                 raise ValueError(f"Invalid Snappy offset {offset}")
+            if op + length > uncomp_len:
+                raise ValueError("Snappy match exceeds declared uncompressed length")
             start = op - offset
             if length <= offset:
                 extend(out[start : start + length])
@@ -1033,7 +1050,7 @@ def _resolve_leveldb_active_files(leveldb_dir: Path) -> Optional[Tuple[Set[int],
         return None
     try:
         manifest_name = current_file.read_text(encoding="utf-8", errors="ignore").strip()
-        if not manifest_name:
+        if not manifest_name or Path(manifest_name).name != manifest_name or not manifest_name.startswith("MANIFEST-"):
             return None
         manifest_path = leveldb_dir / manifest_name
         if not manifest_path.is_file():
@@ -1167,10 +1184,10 @@ def _read_sstable_block(data: bytes, offset: int, size: int) -> bytes:
 def _sstable_block_overlaps_spans(
     prev_max_ukey: Optional[bytes],
     curr_max_ukey: bytes,
-    spans: Sequence[Tuple[bytes, bytes]],
+    spans: Sequence[Tuple[bytes, Optional[bytes]]],
 ) -> bool:
     for lo, hi in spans:
-        if curr_max_ukey >= lo and (prev_max_ukey is None or prev_max_ukey < hi):
+        if curr_max_ukey >= lo and (hi is None or prev_max_ukey is None or prev_max_ukey < hi):
             return True
     return False
 
@@ -2235,7 +2252,11 @@ def encode_spidermonkey_structured_clone(val: Any) -> bytes:
             else:
                 buf.extend(raw_d)
 
-    def _enc(v: Any) -> None:
+    active_sc_ids: Set[int] = set()
+
+    def _enc(v: Any, depth: int = 0) -> None:
+        if depth > 128:
+            raise ValueError("Exceeded maximum StructuredClone nesting depth")
         if v is None:
             _pair(SCTAG_NULL, 0)
         elif v is True:
@@ -2251,18 +2272,39 @@ def encode_spidermonkey_structured_clone(val: Any) -> bytes:
             _write_double(v)
         elif isinstance(v, str):
             _write_str(v)
+        elif isinstance(v, (bytes, bytearray)):
+            raw_ab = bytes(v)
+            _pair(0xFFFF0009, len(raw_ab))
+            buf.extend(raw_ab)
+            pad_ab = (-len(raw_ab)) & 7
+            if pad_ab:
+                buf.extend(b"\x00" * pad_ab)
         elif isinstance(v, (list, tuple)):
-            _pair(SCTAG_ARRAY_OBJECT, len(v))
-            for idx, item in enumerate(v):
-                _pair(SCTAG_INT32, idx)
-                _enc(item)
-            _pair(SCTAG_END_OF_KEYS, 0)
+            oid = id(v)
+            if oid in active_sc_ids:
+                raise ValueError("Cyclic structure in StructuredClone encoder")
+            active_sc_ids.add(oid)
+            try:
+                _pair(SCTAG_ARRAY_OBJECT, len(v))
+                for idx, item in enumerate(v):
+                    _pair(SCTAG_INT32, idx)
+                    _enc(item, depth + 1)
+                _pair(SCTAG_END_OF_KEYS, 0)
+            finally:
+                active_sc_ids.discard(oid)
         elif isinstance(v, dict):
-            _pair(SCTAG_OBJECT_OBJECT, 0)
-            for k, item in v.items():
-                _write_str(str(k))
-                _enc(item)
-            _pair(SCTAG_END_OF_KEYS, 0)
+            oid = id(v)
+            if oid in active_sc_ids:
+                raise ValueError("Cyclic structure in StructuredClone encoder")
+            active_sc_ids.add(oid)
+            try:
+                _pair(SCTAG_OBJECT_OBJECT, 0)
+                for k, item in v.items():
+                    _write_str(str(k))
+                    _enc(item, depth + 1)
+                _pair(SCTAG_END_OF_KEYS, 0)
+            finally:
+                active_sc_ids.discard(oid)
         else:
             _write_str(str(v))
 
@@ -2408,7 +2450,7 @@ def decode_blink_v8_serialized_value(
 ) -> Any:
     n = len(raw_leveldb_val)
     pos = 0
-    if strip_record_version and pos < n and raw_leveldb_val[pos] != 0xFF:
+    if strip_record_version and pos < n and not (raw_leveldb_val[pos] == 0xFF and pos + 1 < n and 0x09 <= raw_leveldb_val[pos + 1] <= 0x20):
         _, pos = _read_varint(raw_leveldb_val, pos, n)
     payload = raw_leveldb_val[pos:]
 
@@ -2477,7 +2519,9 @@ def decode_blink_v8_serialized_value(
         u, p = _read_varint(raw, p, n)
         return (u >> 1) ^ -(u & 1), p
 
-    def _parse(p: int) -> Tuple[Any, int]:
+    def _parse(p: int, depth: int = 0) -> Tuple[Any, int]:
+        if depth > 128:
+            raise ValueError("Exceeded maximum V8 nesting depth")
         while p < n and raw[p] == 0x00:
             p += 1
         if p >= n:
@@ -2486,7 +2530,7 @@ def decode_blink_v8_serialized_value(
         p += 1
         if tag == ord("?"):
             _, p = _read_varint(raw, p, n)
-            return _parse(p)
+            return _parse(p, depth + 1)
         if tag in (ord("_"), ord("-")):
             return _V8_UNDEF, p
         if tag == ord("0"):
@@ -2549,6 +2593,11 @@ def decode_blink_v8_serialized_value(
             refs.append(dv)
             return dv, p + 8
         if tag == ord("s"):
+            if p < n and raw[p] in (ord('"'), ord("S"), ord("c")):
+                sv, p = _parse(p, depth + 1)
+                sv_s = str(sv)
+                refs.append(sv_s)
+                return sv_s, p
             slen, p = _read_varint(raw, p, n)
             if p + slen > n:
                 raise ValueError("Truncated V8 StringObject")
@@ -2590,8 +2639,8 @@ def decode_blink_v8_serialized_value(
                     p += 1
                     _, p = _read_varint(raw, p, n)
                     return obj, p
-                k, p = _parse(p)
-                v, p = _parse(p)
+                k, p = _parse(p, depth + 1)
+                v, p = _parse(p, depth + 1)
                 if v is not _V8_UNDEF:
                     obj[str(k)] = v
         if tag == ord("A"):
@@ -2599,7 +2648,7 @@ def decode_blink_v8_serialized_value(
             arr: List[Any] = []
             refs.append(arr)
             for _ in range(length):
-                item, p = _parse(p)
+                item, p = _parse(p, depth + 1)
                 arr.append(None if item is _V8_UNDEF else item)
             while True:
                 while p < n and raw[p] == 0x00:
@@ -2611,8 +2660,8 @@ def decode_blink_v8_serialized_value(
                     _, p = _read_varint(raw, p, n)
                     _, p = _read_varint(raw, p, n)
                     return arr, p
-                _, p = _parse(p)
-                _, p = _parse(p)
+                _, p = _parse(p, depth + 1)
+                _, p = _parse(p, depth + 1)
         if tag == ord("a"):
             length, p = _read_varint(raw, p, n)
             sarr: Any = [None] * min(length, 65536) if length <= 65536 else {}
@@ -2627,8 +2676,8 @@ def decode_blink_v8_serialized_value(
                     _, p = _read_varint(raw, p, n)
                     _, p = _read_varint(raw, p, n)
                     return sarr, p
-                k, p = _parse(p)
-                v, p = _parse(p)
+                k, p = _parse(p, depth + 1)
+                v, p = _parse(p, depth + 1)
                 if v is not _V8_UNDEF:
                     if isinstance(sarr, list) and isinstance(k, int) and 0 <= k < len(sarr):
                         sarr[k] = v
@@ -2646,8 +2695,8 @@ def decode_blink_v8_serialized_value(
                     p += 1
                     _, p = _read_varint(raw, p, n)
                     return mp, p
-                mk, p = _parse(p)
-                mv, p = _parse(p)
+                mk, p = _parse(p, depth + 1)
+                mv, p = _parse(p, depth + 1)
                 mp[str(mk)] = mv
         if tag == ord("'"):
             st_list: List[Any] = []
@@ -2661,7 +2710,7 @@ def decode_blink_v8_serialized_value(
                     p += 1
                     _, p = _read_varint(raw, p, n)
                     return st_list, p
-                sv, p = _parse(p)
+                sv, p = _parse(p, depth + 1)
                 st_list.append(sv)
         raise ValueError(f"Unsupported V8 tag 0x{tag:02x}")
 
@@ -3844,8 +3893,43 @@ def _build_cryptography_decryptors() -> Tuple[
 
 
 def _openssl_cbc_decrypt(key: bytes, iv: bytes, ciphertext: bytes) -> Optional[bytes]:
-    if not ciphertext or (len(ciphertext) % 16) != 0:
+    if not ciphertext or (len(ciphertext) % 16) != 0 or len(key) != 16 or len(iv) != 16:
         return None
+    if sys.platform == "darwin":
+        cc_dec = _build_macos_commoncrypto_cbc_decryptor()
+        if cc_dec is not None:
+            return cc_dec(key, iv, ciphertext)
+    try:
+        lib_name = ctypes.util.find_library("crypto") if sys.platform != "darwin" else None
+        if lib_name:
+            lib = ctypes.CDLL(lib_name)
+            lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+            lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+            lib.EVP_aes_128_cbc.restype = ctypes.c_void_p
+            lib.EVP_DecryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.EVP_DecryptInit_ex.restype = ctypes.c_int
+            lib.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.EVP_DecryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int]
+            lib.EVP_DecryptUpdate.restype = ctypes.c_int
+            lib.EVP_DecryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+            lib.EVP_DecryptFinal_ex.restype = ctypes.c_int
+            ctx = lib.EVP_CIPHER_CTX_new()
+            if ctx:
+                try:
+                    if lib.EVP_DecryptInit_ex(ctx, lib.EVP_aes_128_cbc(), None, key, iv) == 1:
+                        lib.EVP_CIPHER_CTX_set_padding(ctx, 0)
+                        out_buf = ctypes.create_string_buffer(len(ciphertext) + 16)
+                        out_len1 = ctypes.c_int(0)
+                        out_len2 = ctypes.c_int(0)
+                        if (
+                            lib.EVP_DecryptUpdate(ctx, out_buf, ctypes.byref(out_len1), ciphertext, len(ciphertext)) == 1
+                            and lib.EVP_DecryptFinal_ex(ctx, ctypes.cast(ctypes.addressof(out_buf) + out_len1.value, ctypes.c_char_p), ctypes.byref(out_len2)) == 1
+                        ):
+                            return remove_pkcs7_padding(out_buf.raw[: out_len1.value + out_len2.value])
+                finally:
+                    lib.EVP_CIPHER_CTX_free(ctx)
+    except Exception:
+        pass
     try:
         proc = subprocess.run(
             ["openssl", "enc", "-aes-128-cbc", "-d", "-K", key.hex(), "-iv", iv.hex(), "-nopad"],
@@ -4049,6 +4133,7 @@ class EphemeralArcKeyVault:
         )
         self.explicit_passphrase = explicit_passphrase
         self._mac_cbc_key: Optional[bytearray] = None
+        self._linux_v11_cbc_key: Optional[bytearray] = None
         self._win_gcm_key: Optional[bytearray] = None
         self._unlocked = False
 
@@ -4096,7 +4181,56 @@ class EphemeralArcKeyVault:
 
         derived = hashlib.pbkdf2_hmac("sha1", b"peanuts", CHROME_PBKDF2_SALT, 1, dklen=CHROME_AES128_KEY_LEN)
         self._mac_cbc_key = bytearray(derived)
+        linux_sec = self._fetch_linux_keyring_secret()
+        if linux_sec is not None:
+            try:
+                v11_dk = hashlib.pbkdf2_hmac("sha1", bytes(linux_sec), CHROME_PBKDF2_SALT, 1, dklen=CHROME_AES128_KEY_LEN)
+                self._linux_v11_cbc_key = bytearray(v11_dk)
+            finally:
+                for i in range(len(linux_sec)):
+                    linux_sec[i] = 0
         self._unlocked = True
+
+    def _fetch_linux_keyring_secret(self) -> Optional[bytearray]:
+        app_tokens: List[str] = []
+        svc_low = " ".join(f"{s} {a}" for s, a in self.keychain_candidates).lower()
+        for kw, app_n in (
+            ("brave", "brave"),
+            ("edge", "microsoft-edge"),
+            ("vivaldi", "vivaldi"),
+            ("opera", "opera"),
+            ("helium", "helium"),
+            ("chromium", "chromium"),
+            ("chrome", "chrome"),
+        ):
+            if kw in svc_low and app_n not in app_tokens:
+                app_tokens.append(app_n)
+        for fallback_app in ("chrome", "chromium"):
+            if fallback_app not in app_tokens:
+                app_tokens.append(fallback_app)
+        st_bin = shutil.which("secret-tool")
+        if st_bin:
+            for app_n in app_tokens:
+                try:
+                    res = subprocess.run([st_bin, "lookup", "application", app_n], capture_output=True, text=True, timeout=2.5)
+                    sec_s = (res.stdout or "").rstrip("\r\n")
+                    if res.returncode == 0 and sec_s:
+                        return bytearray(sec_s.encode("utf-8"))
+                except Exception:
+                    continue
+        kw_bin = shutil.which("kwallet-query")
+        if kw_bin:
+            for svc_s, _ in self.keychain_candidates:
+                folder_n = svc_s if "Safe Storage" in svc_s else f"{svc_s} Keys"
+                for wallet_n in ("kdewallet", "Default"):
+                    try:
+                        res = subprocess.run([kw_bin, "-f", folder_n, "-r", svc_s, wallet_n], capture_output=True, text=True, timeout=2.5)
+                        sec_s = (res.stdout or "").rstrip("\r\n")
+                        if res.returncode == 0 and sec_s and not sec_s.startswith("Failed "):
+                            return bytearray(sec_s.encode("utf-8"))
+                    except Exception:
+                        continue
+        return None
 
     def _fetch_macos_keychain_secret(self) -> bytearray:
         commands: List[List[str]] = []
@@ -4122,8 +4256,9 @@ class EphemeralArcKeyVault:
             except FileNotFoundError as exc:
                 raise MigrationError("未找到 macOS `security` 命令，无法读取钥匙串。", "keychain_unavailable") from exc
 
-            if res.returncode == 0 and res.stdout.strip():
-                return bytearray(res.stdout.strip().encode("utf-8"))
+            secret_raw = res.stdout.rstrip("\r\n")
+            if res.returncode == 0 and secret_raw:
+                return bytearray(secret_raw.encode("utf-8"))
             last_err = (res.stderr or "").strip()
             lowered = last_err.lower()
             if "user canceled" in lowered or "denied" in lowered or "interaction not allowed" in lowered:
@@ -4183,7 +4318,21 @@ class EphemeralArcKeyVault:
             else:
                 if self._mac_cbc_key is None:
                     raise MigrationError("No AES-128-CBC key available", "decrypt_failed")
-                plaintext = self._cbc_decrypt(bytes(self._mac_cbc_key), CHROME_CBC_IV, ev[3:])
+                if prefix == b"v11" and self._linux_v11_cbc_key is not None and self.explicit_passphrase is None:
+                    cand_pt = self._cbc_decrypt(bytes(self._linux_v11_cbc_key), CHROME_CBC_IV, ev[3:])
+                    if cand_pt is not None:
+                        if db_version >= 24:
+                            hd_chk = hashlib.sha256(host_key.encode("utf-8")).digest()
+                            if len(cand_pt) >= 32 and hmac.compare_digest(cand_pt[:32], hd_chk):
+                                plaintext = cand_pt
+                        else:
+                            try:
+                                cand_pt.decode("utf-8")
+                                plaintext = cand_pt
+                            except UnicodeDecodeError:
+                                pass
+                if plaintext is None:
+                    plaintext = self._cbc_decrypt(bytes(self._mac_cbc_key), CHROME_CBC_IV, ev[3:])
         elif os.name == "nt" and ev.startswith(DPAPI_RAW_HEADER):
             plaintext = _windows_dpapi_unprotect(ev)
         else:
@@ -4206,11 +4355,12 @@ class EphemeralArcKeyVault:
             raise MigrationError("Decrypted cookie value is not valid UTF-8", "decrypt_failed") from exc
 
     def forget(self) -> None:
-        for buf in (self._mac_cbc_key, self._win_gcm_key):
+        for buf in (self._mac_cbc_key, self._linux_v11_cbc_key, self._win_gcm_key):
             if buf is not None:
                 for i in range(len(buf)):
                     buf[i] = 0
         self._mac_cbc_key = None
+        self._linux_v11_cbc_key = None
         self._win_gcm_key = None
         self._unlocked = False
 
@@ -5151,6 +5301,20 @@ def _is_gecko_profile_locked(zen_profile_path: Optional[Path]) -> bool:
                     return True
         except (ValueError, OSError):
             pass
+    parentlock = zen_profile_path / ".parentlock"
+    if os.name != "nt" and parentlock.is_file():
+        try:
+            import fcntl
+            fd = os.open(str(parentlock), os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                return True
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
     return False
 
 
@@ -5356,6 +5520,7 @@ def create_zen_backup(
             "storage-sync-v2.sqlite",
             "storage-sync-v2.sqlite-wal",
             "storage-sync-v2.sqlite-shm",
+            "storage-sync-v2.sqlite-journal",
         ])
         for xpi_nm in sorted(set(touched_xpi_names)):
             clean_nm = Path(xpi_nm).name
@@ -5480,6 +5645,7 @@ def purge_gecko_http_cache2(
     zen_profile_dir: Path,
     target_base_domains: Optional[Set[str]] = None,
     *,
+    exclude_base_domains: Optional[Set[str]] = None,
     dry_run: bool = False,
 ) -> int:
     """Purge stale Gecko `cache2` HTTP disk cache entries in OS Local Cache (`ProfLD/cache2`) and
@@ -5494,22 +5660,27 @@ def purge_gecko_http_cache2(
        or migrating all sites (`target_base_domains=None`), clearing `cache2` contents (`entries/*`, `doomed/*`,
        `index*`) while keeping `cache2/entries/` directories avoids both stale HTML and eviction deadlocks.
     """
+    excluded_bds: Set[str] = {strip_brackets_and_dots(x).lower() for x in (exclude_base_domains or ()) if x}
     expanded_domains: Optional[Set[str]] = None
-    needles: List[bytes] = []
+    needle_re_bytes: Optional[re.Pattern[bytes]] = None
+    needle_re_str: Optional[re.Pattern[str]] = None
     if target_base_domains is not None:
         expanded_domains = set()
         for raw_bd in target_base_domains:
             bd = strip_brackets_and_dots(raw_bd).lower()
-            if not bd:
+            if not bd or bd in excluded_bds:
                 continue
             expanded_domains.add(bd)
             t1, _ = get_sso_companion_domains(bd)
             for peer in t1:
-                expanded_domains.add(peer.lower())
+                if peer.lower() not in excluded_bds:
+                    expanded_domains.add(peer.lower())
         if not expanded_domains:
             return 0
-        needles = [d.encode("utf-8") for d in sorted(expanded_domains)]
-        needles.append(b"injections.adguard.org")
+        dom_alts_str = "|".join(re.escape(d) for d in sorted(expanded_domains | {"injections.adguard.org"}))
+        needle_re_str = re.compile(rf"(?:^|[^a-z0-9-])(?:{dom_alts_str})(?:$|[^a-z0-9.-])", re.IGNORECASE)
+        dom_alts_b = b"|".join(re.escape(d.encode("utf-8")) for d in sorted(expanded_domains | {"injections.adguard.org"}))
+        needle_re_bytes = re.compile(b"(?:^|[^a-z0-9-])(?:" + dom_alts_b + b")(?:$|[^a-z0-9.-])", re.IGNORECASE)
 
     removed = 0
     for cdir in _gecko_local_cache_profile_dirs(zen_profile_dir):
@@ -5577,8 +5748,7 @@ def purge_gecko_http_cache2(
                         read_len = min(sz, 32768)
                         fp.seek(sz - read_len)
                         tail = fp.read(read_len)
-                tail_low = tail.lower()
-                if any(nd in tail_low for nd in needles):
+                if needle_re_bytes is not None and needle_re_bytes.search(tail):
                     removed += 1
                     if not dry_run:
                         ef.unlink(missing_ok=True)
@@ -5590,22 +5760,26 @@ def purge_gecko_http_cache2(
         try:
             lines = alt_svc_file.read_text(encoding="utf-8", errors="ignore").splitlines()
             if expanded_domains is None:
-                kept_alt: List[str] = []
+                if excluded_bds:
+                    excl_re = re.compile(rf"(?:^|[^a-z0-9-])(?:{'|'.join(re.escape(d) for d in sorted(excluded_bds))})(?:$|[^a-z0-9.-])", re.IGNORECASE)
+                    kept_alt = [ln for ln in lines if excl_re.search(ln)]
+                else:
+                    kept_alt = []
             else:
                 kept_alt = [
                     ln for ln in lines
-                    if not any(d in ln.lower() for d in expanded_domains)
+                    if not (needle_re_str is not None and needle_re_str.search(ln))
                 ]
-                if len(kept_alt) != len(lines):
-                    tmp_alt = zen_profile_dir / f".AlternateServices.txt.tmp-{os.getpid()}"
-                    tmp_alt.write_text(("\n".join(kept_alt) + "\n") if kept_alt else "", encoding="utf-8")
-                    os.replace(tmp_alt, alt_svc_file)
+            if len(kept_alt) != len(lines):
+                tmp_alt = zen_profile_dir / f".AlternateServices.txt.tmp-{os.getpid()}"
+                tmp_alt.write_text(("\n".join(kept_alt) + "\n") if kept_alt else "", encoding="utf-8")
+                os.replace(tmp_alt, alt_svc_file)
         except OSError:
             pass
 
     # Purge stale Discord CacheStorage (`storage/default/https+++discord.com*/cache`, e.g. `libdiscore-wasm-fetch`)
     # even when migrating cookies-only or with `skip` policy, and resync `storage.sqlite` origin usage.
-    if expanded_domains is None or ("discord.com" in expanded_domains or "discordapp.com" in expanded_domains):
+    if "discord.com" not in excluded_bds and (expanded_domains is None or ("discord.com" in expanded_domains or "discordapp.com" in expanded_domains)):
         default_storage = zen_profile_dir / "storage" / "default"
         touched_origin_dirs: List[str] = []
         if default_storage.is_dir():
@@ -5695,7 +5869,8 @@ def ensure_gecko_proxy_websocket_prefs(zen_profile_dir: Path, *, dry_run: bool =
             elif pk in target_exact_vals:
                 exp_py, _ = target_exact_vals[pk]
                 if isinstance(exp_py, bool):
-                    existing_exact[pk] = (pv.lower() == "true")
+                    if pv.lower() in ("true", "false"):
+                        existing_exact[pk] = (pv.lower() == "true")
                 else:
                     try:
                         existing_exact[pk] = int(pv)
@@ -5738,18 +5913,23 @@ def ensure_gecko_discord_persistent_permissions(zen_profile_dir: Path, *, dry_ru
     discord_origins: List[str] = []
     seen_origs: Set[str] = set()
     for d_host in _DISCORD_WEB_HOSTS:
-        cand_orig = f"https://{d_host}"
         dir_prefix = f"https+++{d_host}"
         try:
-            has_dir = any(
-                p.is_dir() and (p.name == dir_prefix or p.name.startswith(dir_prefix + "^"))
-                for p in default_root.iterdir()
-            )
+            matched_dirs = [
+                p for p in default_root.iterdir()
+                if p.is_dir() and (p.name == dir_prefix or p.name.startswith(dir_prefix + "^"))
+            ]
         except OSError:
-            has_dir = False
-        if has_dir and cand_orig not in seen_origs:
-            seen_origs.add(cand_orig)
-            discord_origins.append(cand_orig)
+            matched_dirs = []
+        for md in sorted(matched_dirs, key=lambda x: x.name):
+            parsed_md = _parse_gecko_storage_origin_dir_name(md.name)
+            if parsed_md is None:
+                continue
+            p_url, p_cid = parsed_md
+            full_perm_orig = f"{p_url}^userContextId={p_cid}" if p_cid > 0 else p_url
+            if full_perm_orig not in seen_origs:
+                seen_origs.add(full_perm_orig)
+                discord_origins.append(full_perm_orig)
     if not discord_origins:
         return False
 
@@ -5828,11 +6008,14 @@ def ensure_gecko_discord_persistent_permissions(zen_profile_dir: Path, *, dry_ru
 
 
 def _sanitize_gecko_session_entry_dict(entry: Dict[str, Any]) -> Dict[str, Any]:
+    raw_tp = entry.get("triggeringPrincipal_base64")
+    if not isinstance(raw_tp, str) or not raw_tp.strip() or raw_tp.lstrip().startswith("{"):
+        raw_tp = "eyIzIjp7fX0="
     clean: Dict[str, Any] = {
         "url": entry.get("url", ""),
         "title": entry.get("title", entry.get("url", "")),
         "cacheKey": 0,
-        "triggeringPrincipal_base64": entry.get("triggeringPrincipal_base64", '{"3":{}}'),
+        "triggeringPrincipal_base64": raw_tp,
     }
     if "persist" in entry:
         clean["persist"] = entry["persist"]
@@ -5894,8 +6077,14 @@ def sanitize_gecko_sessionstore_for_domains(
             return False
 
         if cur_matches:
-            new_entries = [_sanitize_gecko_session_entry_dict(cur_entry)]
+            new_entries = []
             new_index = 1
+            for e_idx, e_item in enumerate(entries):
+                if e_idx == idx:
+                    new_entries.append(_sanitize_gecko_session_entry_dict(cur_entry))
+                    new_index = len(new_entries)
+                elif not (isinstance(e_item, dict) and _matches_url(e_item.get("url"))):
+                    new_entries.append(e_item)
             drop_tab_transient = True
         else:
             new_entries = []
@@ -6597,9 +6786,13 @@ def _simulate_or_write_batches(
 
     incoming_cohort_max_ts: Dict[Tuple[int, str], int] = {}
     incoming_cohort_keys: Dict[Tuple[int, str], Set[Tuple[str, str, str, str]]] = {}
+    def _cookie_cohort_key(c_obj: ConvertedCookie, st_obj: ProfileImportStats) -> Tuple[int, str]:
+        oa_cid = _extract_user_context_id_from_oa(c_obj.origin_attributes)
+        return (oa_cid if oa_cid > 0 else st_obj.user_context_id, c_obj.base_domain)
+
     for cookies, stats in batches:
         for c in cookies:
-            ck = (stats.user_context_id, c.base_domain)
+            ck = _cookie_cohort_key(c, stats)
             inc_ts = c.update_time_us if "updateTime" in col_set else c.creation_time_us
             if inc_ts > incoming_cohort_max_ts.get(ck, 0):
                 incoming_cohort_max_ts[ck] = inc_ts
@@ -6626,7 +6819,7 @@ def _simulate_or_write_batches(
         purged_cohorts: Set[Tuple[int, str]] = set()
         for cookies, stats in batches:
             for c in cookies:
-                ck = (stats.user_context_id, c.base_domain)
+                ck = _cookie_cohort_key(c, stats)
                 key = (c.name, c.host, c.path, c.origin_attributes)
                 incoming_ts = c.update_time_us if "updateTime" in col_set else c.creation_time_us
 
@@ -6984,10 +7177,12 @@ def _run_chromium_to_gecko_migration(
 
         if (strip_waf_cookies or ("discord.com" not in preserved_disc_bds)) and (include_cookies or include_local_storage) and (batches or ls_batches or fb_batches):
             if domain_filters and not waf_target_cohorts:
+                active_cids = {0} | {int(st_b.user_context_id) for _, st_b in batches if 0 <= int(st_b.user_context_id) < 0x7FFFFFFF}
                 for raw_df in expand_domain_filters_with_sso(domain_filters):
                     bd_df = compute_base_domain(raw_df.lstrip("*."))
                     if bd_df:
-                        waf_target_cohorts.add((0, bd_df))
+                        for ac_id in active_cids:
+                            waf_target_cohorts.add((ac_id, bd_df))
             cohorts_filter = waf_target_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
             if strip_waf_cookies:
                 purged_waf_cnt = purge_zen_waf_cookies(
@@ -7026,7 +7221,7 @@ def _run_chromium_to_gecko_migration(
                 if (allowed_bds is not None or domain_filters or exclude_domain_filters)
                 else None
             )
-            purge_gecko_http_cache2(zen_prof.path, target_base_domains=cache_bds, dry_run=False)
+            purge_gecko_http_cache2(zen_prof.path, target_base_domains=cache_bds, exclude_base_domains=preserved_disc_bds, dry_run=False)
             sanitize_gecko_sessionstore_for_domains(
                 zen_prof.path,
                 target_base_domains=cache_bds,
@@ -7215,7 +7410,7 @@ def _read_all_leveldb_live_entries(leveldb_dir: Path) -> Dict[bytes, bytes]:
             if entry.is_file() and entry.name != "LOCK":
                 shutil.copyfile(entry, tmp_dir / entry.name)
         active_info = _resolve_leveldb_active_files(tmp_dir)
-        all_span = ((b"", b"\xff\xff\xff\xff\xff\xff\xff\xff"),)
+        all_span = ((b"", None),)
         best: Dict[bytes, Tuple[int, int, bytes]] = {}
         for fn in sorted(os.listdir(tmp_dir)):
             fp = tmp_dir / fn
@@ -7315,7 +7510,46 @@ def _build_cryptography_encryptor() -> Tuple[
 
 
 def _openssl_cbc_encrypt(key: bytes, iv: bytes, plaintext: bytes) -> Optional[bytes]:
+    if len(key) != 16 or len(iv) != 16:
+        return None
+    if sys.platform == "darwin":
+        cc_enc = _build_macos_commoncrypto_cbc_encryptor()
+        if cc_enc is not None:
+            return cc_enc(key, iv, plaintext)
     padded = add_pkcs7_padding(plaintext)
+    try:
+        lib_name = ctypes.util.find_library("crypto") if sys.platform != "darwin" else None
+        if lib_name:
+            lib = ctypes.CDLL(lib_name)
+            lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+            lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+            lib.EVP_aes_128_cbc.restype = ctypes.c_void_p
+            lib.EVP_EncryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.EVP_EncryptInit_ex.restype = ctypes.c_int
+            lib.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.EVP_EncryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int]
+            lib.EVP_EncryptUpdate.restype = ctypes.c_int
+            lib.EVP_EncryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+            lib.EVP_EncryptFinal_ex.restype = ctypes.c_int
+            ctx = lib.EVP_CIPHER_CTX_new()
+            if ctx:
+                try:
+                    if lib.EVP_EncryptInit_ex(ctx, lib.EVP_aes_128_cbc(), None, key, iv) == 1:
+                        lib.EVP_CIPHER_CTX_set_padding(ctx, 0)
+                        out_buf = ctypes.create_string_buffer(len(padded) + 16)
+                        out_l1 = ctypes.c_int(0)
+                        out_l2 = ctypes.c_int(0)
+                        if (
+                            lib.EVP_EncryptUpdate(ctx, out_buf, ctypes.byref(out_l1), padded, len(padded)) == 1
+                            and lib.EVP_EncryptFinal_ex(ctx, ctypes.cast(ctypes.addressof(out_buf) + out_l1.value, ctypes.c_char_p), ctypes.byref(out_l2)) == 1
+                        ):
+                            ct_res = out_buf.raw[: out_l1.value + out_l2.value]
+                            if len(ct_res) == len(padded):
+                                return ct_res
+                finally:
+                    lib.EVP_CIPHER_CTX_free(ctx)
+    except Exception:
+        pass
     try:
         proc = subprocess.run(
             ["openssl", "enc", "-aes-128-cbc", "-e", "-K", key.hex(), "-iv", iv.hex(), "-nopad"],
@@ -7355,6 +7589,11 @@ def encrypt_chromium_cookie_value(
             raise MigrationError("Windows AES-256-GCM 存储写入失败。", "encrypt_failed")
         return b"v10" + nonce + ct_and_tag
 
+    if vault._linux_v11_cbc_key is not None and sys.platform != "darwin" and os.name != "nt" and vault.explicit_passphrase is None:
+        ct11 = _DEFAULT_CBC_ENCRYPT(bytes(vault._linux_v11_cbc_key), CHROME_CBC_IV, payload)
+        if ct11 is None:
+            raise MigrationError("目标存储字段编码失败。", "encrypt_failed")
+        return b"v11" + ct11
     if vault._mac_cbc_key is None:
         raise MigrationError("未获取到目标 Chromium 浏览器的存储密钥。", "encrypt_failed")
     ct = _DEFAULT_CBC_ENCRYPT(bytes(vault._mac_cbc_key), CHROME_CBC_IV, payload)
@@ -7381,7 +7620,11 @@ def encode_blink_v8_firebase_value(obj: Any, record_version: int = 1) -> bytes:
             out.extend(_encode_varint(len(b)))
             out.extend(b)
 
-    def _emit(v: Any) -> None:
+    active_v8_ids: Set[int] = set()
+
+    def _emit(v: Any, depth: int = 0) -> None:
+        if depth > 128:
+            raise ValueError("Exceeded maximum V8 encoder nesting depth")
         if v is None:
             out.append(ord("0"))
         elif v is True:
@@ -7401,23 +7644,42 @@ def encode_blink_v8_firebase_value(obj: Any, record_version: int = 1) -> bytes:
             out.extend(struct.pack("<d", v))
         elif isinstance(v, str):
             _emit_str(v)
+        elif isinstance(v, (bytes, bytearray)):
+            raw_ab_v = bytes(v)
+            out.append(ord("B"))
+            out.extend(_encode_varint(len(raw_ab_v)))
+            out.extend(raw_ab_v)
         elif isinstance(v, (list, tuple)):
-            out.append(ord("A"))
-            out.extend(_encode_varint(len(v)))
-            for item in v:
-                _emit(item)
-            out.append(ord("$"))
-            out.extend(_encode_varint(0))
-            out.extend(_encode_varint(len(v)))
+            oid = id(v)
+            if oid in active_v8_ids:
+                raise ValueError("Cyclic structure in V8 encoder")
+            active_v8_ids.add(oid)
+            try:
+                out.append(ord("A"))
+                out.extend(_encode_varint(len(v)))
+                for item in v:
+                    _emit(item, depth + 1)
+                out.append(ord("$"))
+                out.extend(_encode_varint(0))
+                out.extend(_encode_varint(len(v)))
+            finally:
+                active_v8_ids.discard(oid)
         elif isinstance(v, dict):
-            out.append(ord("o"))
-            prop_cnt = 0
-            for dk, dv in v.items():
-                _emit_str(str(dk))
-                _emit(dv)
-                prop_cnt += 1
-            out.append(ord("{"))
-            out.extend(_encode_varint(prop_cnt))
+            oid = id(v)
+            if oid in active_v8_ids:
+                raise ValueError("Cyclic structure in V8 encoder")
+            active_v8_ids.add(oid)
+            try:
+                out.append(ord("o"))
+                prop_cnt = 0
+                for dk, dv in v.items():
+                    _emit_str(str(dk))
+                    _emit(dv, depth + 1)
+                    prop_cnt += 1
+                out.append(ord("{"))
+                out.extend(_encode_varint(prop_cnt))
+            finally:
+                active_v8_ids.discard(oid)
         else:
             _emit_str(str(v))
 
@@ -7867,7 +8129,7 @@ def _find_chromium_main_pids(spec: ChromiumBrowserSpec, root_path: Optional[Path
             "opera": ("opera.exe",),
             "arc": ("Arc.exe",),
             "helium": ("helium.exe",),
-            "ego-lite": ("ego-lite.exe", "ego.exe"),
+            "ego-lite": ("ego-lite.exe",),
             "ego": ("ego.exe",),
             "dia": ("Dia.exe", "dia.exe"),
             "comet": ("Comet.exe", "comet.exe"),
@@ -7888,8 +8150,8 @@ def _find_chromium_main_pids(spec: ChromiumBrowserSpec, root_path: Optional[Path
     elif sys.platform.startswith("linux") and not pids:
         linux_proc_map = {
             "chrome": ("chrome", "google-chrome"),
-            "chrome-beta": ("chrome", "google-chrome-beta"),
-            "chrome-canary": ("chrome", "google-chrome-unstable"),
+            "chrome-beta": ("google-chrome-beta",),
+            "chrome-canary": ("google-chrome-unstable",),
             "brave": ("brave", "brave-browser"),
             "edge": ("msedge", "microsoft-edge"),
             "vivaldi": ("vivaldi-bin", "vivaldi"),
@@ -8017,6 +8279,12 @@ def quit_chromium_gracefully(
     )
     launch_hint = _capture_running_chromium_launch_hint(eff_spec) if in_known_root else None
     for pid in _find_chromium_main_pids(eff_spec, root_p):
+        if os.name == "nt":
+            try:
+                subprocess.run(["taskkill", "/PID", str(pid)], capture_output=True, timeout=3)
+                continue
+            except Exception:
+                pass
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
@@ -8126,6 +8394,30 @@ def resolve_browser_launch_target(
             found_w = shutil.which(exe_name)
             if found_w:
                 return Path(found_w)
+        win_rel_dirs = {
+            "chrome": ("Google/Chrome/Application/chrome.exe",),
+            "chrome-beta": ("Google/Chrome Beta/Application/chrome.exe",),
+            "chrome-canary": ("Google/Chrome SxS/Application/chrome.exe",),
+            "edge": ("Microsoft/Edge/Application/msedge.exe",),
+            "brave": ("BraveSoftware/Brave-Browser/Application/brave.exe",),
+            "vivaldi": ("Vivaldi/Application/vivaldi.exe",),
+            "opera": ("Programs/Opera/opera.exe", "Opera/opera.exe"),
+            "firefox": ("Mozilla Firefox/firefox.exe",),
+            "zen": ("Zen Browser/zen.exe",),
+            "waterfox": ("Waterfox/waterfox.exe",),
+            "librewolf": ("LibreWolf/librewolf.exe",),
+            "floorp": ("Ablaze Floorp/floorp.exe", "Floorp/floorp.exe"),
+        }
+        win_bases = [
+            Path(os.environ[k])
+            for k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+            if os.environ.get(k)
+        ]
+        for rel_exe in win_rel_dirs.get(browser_id, ()):
+            for b_dir in win_bases:
+                cand_exe = b_dir / rel_exe
+                if cand_exe.is_file():
+                    return cand_exe
         return None
 
     linux_bins: List[str] = []
@@ -8164,6 +8456,11 @@ def launch_browser_target(
 ) -> bool:
     if launch_path is None:
         return False
+    safe_reopen_url: Optional[str] = None
+    if isinstance(reopen_url, str):
+        ru = reopen_url.strip()
+        if ru.startswith(("http://", "https://")) and not any(c in ru for c in ("\x00", "\r", "\n")):
+            safe_reopen_url = ru
     try:
         macos_bundle = _extract_outermost_macos_app_bundle(str(launch_path)) if sys.platform == "darwin" else None
         if sys.platform == "darwin" and macos_bundle is not None:
@@ -8174,8 +8471,8 @@ def launch_browser_target(
                 and k not in ("SDKROOT", "CPATH", "LIBRARY_PATH")
             }
             cmd = ["/usr/bin/open", "-a", str(macos_bundle)]
-            if reopen_url:
-                cmd.append(reopen_url)
+            if safe_reopen_url:
+                cmd.append(safe_reopen_url)
             res = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -8200,8 +8497,8 @@ def launch_browser_target(
             else:
                 popen_kw["start_new_session"] = True
             argv_cmd = [str(launch_path)]
-            if reopen_url:
-                argv_cmd.append(reopen_url)
+            if safe_reopen_url:
+                argv_cmd.append(safe_reopen_url)
             proc = subprocess.Popen(argv_cmd, **popen_kw)
             threading.Thread(target=proc.wait, daemon=True).start()
     except Exception:
@@ -9018,13 +9315,13 @@ def apply_local_storage_to_chromium(
                             preserved_discord_bds.add(bd_keep)
                         stats.ls_keys_skipped += len(kv)
                         continue
-                    if conflict_policy == "newer" and src_ts_us > 0 and ex_ts >= src_ts_us:
+                    if conflict_policy == "newer" and src_ts_us > 0 and ex_ts > src_ts_us:
                         _, dst_tok_c, _, dst_out_c = _extract_discord_effective_auth(ex_kv)
                         _, inc_tok_c, _, _ = _extract_discord_effective_auth(kv)
                         if dst_tok_c and not dst_out_c and inc_tok_c == dst_tok_c:
                             stats.ls_keys_skipped += len(kv)
                             continue
-                elif conflict_policy == "newer" and src_ts_us > 0 and ex_ts >= src_ts_us:
+                elif conflict_policy == "newer" and src_ts_us > 0 and ex_ts > src_ts_us:
                     stats.ls_keys_skipped += len(kv)
                     continue
 
@@ -9159,7 +9456,7 @@ def apply_firebase_idb_to_chromium(
                         dst_ts = int((max(data_mtimes) if data_mtimes else dst_ldb.stat().st_mtime) * 1_000_000)
                     except OSError:
                         dst_ts = 0
-                    if src_ts_us > 0 and dst_ts >= src_ts_us:
+                    if src_ts_us > 0 and dst_ts > src_ts_us:
                         continue
 
             stats.idb_origins_written += 1
@@ -9202,11 +9499,62 @@ def apply_firebase_idb_to_chromium(
                     if prev_p.exists():
                         shutil.rmtree(prev_p, ignore_errors=True)
 
+            existing_live: Dict[bytes, bytes] = {}
+            existing_fb_db_ids: Set[int] = set()
+            non_fb_db_ids: Set[int] = set()
+            existing_origin_ident: Optional[str] = None
+            max_seen_db_id = 0
+            if dst_ldb.is_dir():
+                try:
+                    existing_live = _dump_idb_leveldb_live_records(dst_ldb)
+                except Exception:
+                    existing_live = {}
+                raw_max_db = existing_live.get(b"\x00\x00\x00\x00\x01")
+                if raw_max_db:
+                    max_seen_db_id = max(max_seen_db_id, int.from_bytes(raw_max_db, "little"))
+                for ukey, uval in existing_live.items():
+                    try:
+                        d_id, s_id, x_id, p_off = _decode_idb_key_prefix(ukey, 0)
+                    except ValueError:
+                        continue
+                    max_seen_db_id = max(max_seen_db_id, d_id)
+                    if d_id == 0 and s_id == 0 and x_id == 0 and p_off < len(ukey) and ukey[p_off] == 0xC9:
+                        try:
+                            oi_ex, p2 = _read_idb_utf16be_with_len(ukey, p_off + 1)
+                            dn_ex, _ = _read_idb_utf16be_with_len(ukey, p2)
+                            if oi_ex and not existing_origin_ident:
+                                existing_origin_ident = oi_ex
+                            alloc_id = int.from_bytes(uval, "little") if uval else 0
+                            max_seen_db_id = max(max_seen_db_id, alloc_id)
+                            if dn_ex == "firebaseLocalStorageDb":
+                                if alloc_id > 0:
+                                    existing_fb_db_ids.add(alloc_id)
+                            elif alloc_id > 0:
+                                non_fb_db_ids.add(alloc_id)
+                        except Exception:
+                            continue
+
             idb_root.mkdir(parents=True, exist_ok=True)
-            if src_chromium_prof_dir is not None:
+            if src_chromium_prof_dir is not None and not non_fb_db_ids:
                 src_ldb = src_chromium_prof_dir / "IndexedDB" / f"{stem}.indexeddb.leveldb"
                 src_blob = src_chromium_prof_dir / "IndexedDB" / f"{stem}.indexeddb.blob"
-                if src_ldb.is_dir() and src_ldb.resolve() != dst_ldb.resolve():
+                src_has_non_fb = False
+                if src_ldb.is_dir():
+                    try:
+                        for s_uk, _ in _dump_idb_leveldb_live_records(src_ldb).items():
+                            try:
+                                sd_id, ss_id, sx_id, sp_off = _decode_idb_key_prefix(s_uk, 0)
+                                if sd_id == 0 and ss_id == 0 and sx_id == 0 and sp_off < len(s_uk) and s_uk[sp_off] == 0xC9:
+                                    _, sp2 = _read_idb_utf16be_with_len(s_uk, sp_off + 1)
+                                    sdn, _ = _read_idb_utf16be_with_len(s_uk, sp2)
+                                    if sdn and sdn != "firebaseLocalStorageDb":
+                                        src_has_non_fb = True
+                                        break
+                            except Exception:
+                                continue
+                    except Exception:
+                        src_has_non_fb = True
+                if src_ldb.is_dir() and not src_has_non_fb and src_ldb.resolve() != dst_ldb.resolve():
                     tmp_ldb_c = idb_root / f".{stem}.ldb-tmp-{os.getpid()}"
                     if tmp_ldb_c.exists():
                         shutil.rmtree(tmp_ldb_c)
@@ -9224,41 +9572,77 @@ def apply_firebase_idb_to_chromium(
                     _FIREBASE_IDB_CACHE.clear()
                     continue
 
-            origin_ident = f"{stem}@1"
+            def _le_id_bytes(n: int) -> bytes:
+                return n.to_bytes(1 if n <= 0 else (n.bit_length() + 7) // 8, "little")
+
+            origin_ident = existing_origin_ident or f"{stem}@1"
             rec_count = len(records)
-            idb_kvs: List[Tuple[bytes, Optional[bytes]]] = [
-                (b"\x00\x00\x00\x00\x00", b"\x05"),
-                (b"\x00\x00\x00\x00\x01", b"\x01"),
-                (b"\x00\x00\x00\x00\x02", bytes.fromhex("150000000f")),
-                (b"\x00\x00\x00\x00\x32\x00", b"\x08\x01"),
-                (
-                    b"\x00\x00\x00\x00\xc9" + _encode_idb_utf16be_with_len(origin_ident) + _encode_idb_utf16be_with_len("firebaseLocalStorageDb"),
-                    b"\x01",
-                ),
-                (b"\x00\x01\x00\x00\x00", origin_ident.encode("utf-16-be")),
-                (b"\x00\x01\x00\x00\x01", "firebaseLocalStorageDb".encode("utf-16-be")),
-                (b"\x00\x01\x00\x00\x03", b"\x01"),
-                (b"\x00\x01\x00\x00\x04", b"\x01"),
-                (b"\x00\x01\x00\x00\x05", b"\x02"),
-                (b"\x00\x01\x00\x00\x32\x01\x00", "firebaseLocalStorage".encode("utf-16-be")),
-                (b"\x00\x01\x00\x00\x32\x01\x01", b"\x00\x00\x01\x09" + "fbase_key".encode("utf-16-be")),
-                (b"\x00\x01\x00\x00\x32\x01\x02", b"\x00"),
-                (b"\x00\x01\x00\x00\x32\x01\x03", b"\x00"),
-                (b"\x00\x01\x00\x00\x32\x01\x04", _encode_varint(rec_count)),
-                (b"\x00\x01\x00\x00\x32\x01\x05", b"\x1e"),
-                (b"\x00\x01\x00\x00\x32\x01\x06", b"\x01"),
-                (b"\x00\x01\x00\x00\x32\x01\x07", b"\x01"),
-                (b"\x00\x01\x00\x00\xc8" + _encode_idb_utf16be_with_len("firebaseLocalStorage"), b"\x01"),
-            ]
+            if non_fb_db_ids:
+                fb_db_id = min(existing_fb_db_ids) if existing_fb_db_ids else (max(max_seen_db_id, max(non_fb_db_ids)) + 1)
+                new_max_db_id = max(max_seen_db_id, fb_db_id, max(non_fb_db_ids))
+            else:
+                fb_db_id = 1
+                new_max_db_id = 1
+
+            merged_map: Dict[bytes, bytes] = {}
+            if non_fb_db_ids:
+                for ukey, uval in existing_live.items():
+                    if ukey == b"\x00\x00\x00\x00\x01":
+                        continue
+                    try:
+                        d_id, s_id, x_id, p_off = _decode_idb_key_prefix(ukey, 0)
+                    except ValueError:
+                        merged_map[ukey] = uval
+                        continue
+                    if d_id in existing_fb_db_ids or d_id == fb_db_id:
+                        continue
+                    if d_id == 0 and s_id == 0 and x_id == 0 and p_off < len(ukey) and ukey[p_off] == 0xC9:
+                        try:
+                            _, p2 = _read_idb_utf16be_with_len(ukey, p_off + 1)
+                            dn_ex, _ = _read_idb_utf16be_with_len(ukey, p2)
+                            if dn_ex == "firebaseLocalStorageDb":
+                                continue
+                        except Exception:
+                            pass
+                    merged_map[ukey] = uval
+
+            merged_map.setdefault(b"\x00\x00\x00\x00\x00", b"\x05")
+            merged_map[b"\x00\x00\x00\x00\x01"] = _le_id_bytes(new_max_db_id)
+            merged_map.setdefault(b"\x00\x00\x00\x00\x02", bytes.fromhex("150000000f"))
+            merged_map.setdefault(b"\x00\x00\x00\x00\x32\x00", b"\x08\x01")
+            merged_map[
+                b"\x00\x00\x00\x00\xc9" + _encode_idb_utf16be_with_len(origin_ident) + _encode_idb_utf16be_with_len("firebaseLocalStorageDb")
+            ] = _le_id_bytes(fb_db_id)
+
+            db_meta_pfx = _encode_idb_key_prefix_bytes(fb_db_id, 0, 0)
+            for tail_b, val_b in (
+                (b"\x00", origin_ident.encode("utf-16-be")),
+                (b"\x01", "firebaseLocalStorageDb".encode("utf-16-be")),
+                (b"\x03", b"\x01"),
+                (b"\x04", b"\x01"),
+                (b"\x05", b"\x02"),
+                (b"\x32\x01\x00", "firebaseLocalStorage".encode("utf-16-be")),
+                (b"\x32\x01\x01", b"\x00\x00\x01\x09" + "fbase_key".encode("utf-16-be")),
+                (b"\x32\x01\x02", b"\x00"),
+                (b"\x32\x01\x03", b"\x00"),
+                (b"\x32\x01\x04", _encode_varint(rec_count)),
+                (b"\x32\x01\x05", b"\x1e"),
+                (b"\x32\x01\x06", b"\x01"),
+                (b"\x32\x01\x07", b"\x01"),
+                (b"\xc8" + _encode_idb_utf16be_with_len("firebaseLocalStorage"), b"\x01"),
+            ):
+                merged_map[db_meta_pfx + tail_b] = val_b
+
             ver_no = 1
             for fk, fobj in sorted(records.items()):
                 idb_k_tail = b"\x01" + _encode_idb_utf16be_with_len(fk)
-                data_key = _encode_idb_key_prefix_bytes(1, 1, 1) + idb_k_tail
-                exists_key = _encode_idb_key_prefix_bytes(1, 1, 2) + idb_k_tail
-                idb_kvs.append((data_key, encode_blink_v8_firebase_value(fobj, record_version=ver_no)))
-                idb_kvs.append((exists_key, _encode_varint(ver_no)))
+                data_key = _encode_idb_key_prefix_bytes(fb_db_id, 1, 1) + idb_k_tail
+                exists_key = _encode_idb_key_prefix_bytes(fb_db_id, 1, 2) + idb_k_tail
+                merged_map[data_key] = encode_blink_v8_firebase_value(fobj, record_version=ver_no)
+                merged_map[exists_key] = _encode_varint(ver_no)
                 ver_no += 1
 
+            idb_kvs: List[Tuple[bytes, Optional[bytes]]] = [(k_b, v_b) for k_b, v_b in merged_map.items()]
             log_b, last_seq = build_leveldb_write_batches(idb_kvs, start_seq=1)
             man_b = build_leveldb_manifest_bytes("idb_cmp1", log_num=3, next_file_num=4, last_seq=last_seq)
             tmp_idb_syn = idb_root / f".{stem}.syn-tmp-{os.getpid()}"
@@ -9270,8 +9654,16 @@ def apply_firebase_idb_to_chromium(
             (tmp_idb_syn / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
             (tmp_idb_syn / "LOCK").write_bytes(b"")
             _atomic_swap_idb_dir(tmp_idb_syn, dst_ldb)
-            if dst_blob.exists():
-                shutil.rmtree(dst_blob)
+            if not non_fb_db_ids:
+                if dst_blob.exists():
+                    shutil.rmtree(dst_blob)
+            elif dst_blob.is_dir():
+                for old_fb_id in (existing_fb_db_ids | {fb_db_id}):
+                    if old_fb_id <= 0 or old_fb_id in non_fb_db_ids:
+                        continue
+                    sub_p = dst_blob / f"{old_fb_id:x}"
+                    if sub_p.is_dir() and not sub_p.is_symlink():
+                        shutil.rmtree(sub_p, ignore_errors=True)
             _FIREBASE_IDB_CACHE.clear()
 
 
@@ -9450,18 +9842,27 @@ def _encode_bundle_obj(v: Any) -> Any:
     if isinstance(v, list):
         return [_encode_bundle_obj(x) for x in v]
     if isinstance(v, dict):
-        if set(v.keys()) == {"$t", "v"}:
-            return {"$t": "esc", "v": {str(k): _encode_bundle_obj(val) for k, val in v.items()}}
         out: Dict[str, Any] = {}
         for k, val in v.items():
             ks = str(k)
-            if ks.startswith("__sp_k__:"):
+            if ks.startswith(("__sp_k__:", "__sp_lit__:")):
                 ks = "__sp_lit__:" + ks
             elif _has_lone_surrogate(ks):
                 ks = "__sp_k__:" + base64.b64encode(ks.encode("utf-8", errors="surrogatepass")).decode("ascii")
             out[ks] = _encode_bundle_obj(val)
+        if set(out.keys()) == {"$t", "v"}:
+            return {"$t": "esc", "v": out}
         return out
     return v
+
+
+def _unescape_bundle_dict_key(k: Any) -> str:
+    ks = str(k)
+    if ks.startswith("__sp_k__:"):
+        return base64.b64decode(ks[len("__sp_k__:"):]).decode("utf-8", errors="surrogatepass")
+    if ks.startswith("__sp_lit__:"):
+        return ks[len("__sp_lit__:"):]
+    return ks
 
 
 def _decode_bundle_obj(v: Any) -> Any:
@@ -9474,23 +9875,15 @@ def _decode_bundle_obj(v: Any) -> Any:
                 return base64.b64decode(v["v"]).decode("utf-8", errors="surrogatepass")
             if tag == "b64":
                 return base64.b64decode(v["v"])
-            if tag == "esc":
-                return {str(k): _decode_bundle_obj(val) for k, val in v["v"].items()}
-        out: Dict[str, Any] = {}
-        for k, val in v.items():
-            ks = str(k)
-            if ks.startswith("__sp_k__:"):
-                ks = base64.b64decode(ks[len("__sp_k__:"):]).decode("utf-8", errors="surrogatepass")
-            elif ks.startswith("__sp_lit__:"):
-                ks = ks[len("__sp_lit__:"):]
-            out[ks] = _decode_bundle_obj(val)
-        return out
+            if tag == "esc" and isinstance(v["v"], dict):
+                return {_unescape_bundle_dict_key(k): _decode_bundle_obj(val) for k, val in v["v"].items()}
+        return {_unescape_bundle_dict_key(k): _decode_bundle_obj(val) for k, val in v.items()}
     return v
 
 
 def serialize_session_bundle_bytes(bundle_dict: Dict[str, Any], passphrase: Optional[str] = None) -> bytes:
     safe_obj = _encode_bundle_obj(bundle_dict)
-    raw_json = json.dumps(safe_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    raw_json = _json_dumps_utf8_safe(safe_obj, separators=(",", ":")).encode("utf-8")
     if not passphrase:
         return raw_json
 
@@ -10027,6 +10420,8 @@ def _detect_http_request_browser_id(
             ("helium", "helium"),
             ("ego lite", "ego-lite"),
             ("egolite", "ego-lite"),
+            ("ego/", "ego"),
+            ('"ego"', "ego"),
             ("zen/", "zen"),
             ("zenbrowser", "zen"),
             ("floorp", "floorp"),
@@ -10042,6 +10437,8 @@ def _detect_http_request_browser_id(
             ("comet/", "comet"),
             ("tabbit", "tabbit"),
             ("arc/", "arc"),
+            ("chrome canary", "chrome-canary"),
+            ("chrome beta", "chrome-beta"),
             ("firefox/", "firefox"),
         ):
             if token in combined and bid in installed_ids:
@@ -10905,8 +11302,10 @@ def decode_spidermonkey_structured_clone(buf: bytes) -> Any:
         pos += padded
         return raw_s.decode("latin-1") if is_l1 else raw_s.decode("utf-16-le", errors="surrogatepass")
 
-    def _dec() -> Any:
+    def _dec(depth: int = 0) -> Any:
         nonlocal pos
+        if depth > 128:
+            raise ValueError("Exceeded maximum SpiderMonkey StructuredClone nesting depth")
         if pos + 8 > n:
             raise ValueError("Unexpected EOF in SpiderMonkey StructuredClone")
         raw8 = buf[pos : pos + 8]
@@ -10954,10 +11353,10 @@ def decode_spidermonkey_structured_clone(buf: bytes) -> Any:
                     break
                 if kt == SCTAG_STRING:
                     _ = _read_str(kd)
-                    _ = _dec()
+                    _ = _dec(depth + 1)
                 elif kt == SCTAG_INT32:
                     idx_i = struct.unpack("<i", struct.pack("<I", kd))[0]
-                    item_val = _dec()
+                    item_val = _dec(depth + 1)
                     if 0 <= idx_i < 1_000_000:
                         while len(arr) < idx_i:
                             arr.append(None)
@@ -10966,7 +11365,7 @@ def decode_spidermonkey_structured_clone(buf: bytes) -> Any:
                         else:
                             arr[idx_i] = item_val
                 else:
-                    _ = _dec()
+                    _ = _dec(depth + 1)
             return arr
         if tag == SCTAG_OBJECT_OBJECT:
             obj: Dict[str, Any] = {}
@@ -10981,7 +11380,7 @@ def decode_spidermonkey_structured_clone(buf: bytes) -> Any:
                     k_str = str(struct.unpack("<i", struct.pack("<I", kd))[0])
                 else:
                     k_str = str(kd)
-                obj[k_str] = _dec()
+                obj[k_str] = _dec(depth + 1)
             return obj
         if tag == 0xFFFF0009:  # SCTAG_ARRAY_BUFFER_OBJECT_V4
             blen = data & 0x7FFFFFFF
@@ -11019,8 +11418,8 @@ def decode_spidermonkey_structured_clone(buf: bytes) -> Any:
                 if pk_t == SCTAG_END_OF_KEYS:
                     pos += 8
                     break
-                mk = _dec()
-                mv = _dec()
+                mk = _dec(depth + 1)
+                mv = _dec(depth + 1)
                 mp[str(mk)] = mv
             return mp
         if tag == 0xFFFF0012:  # SCTAG_SET_OBJECT
@@ -11033,7 +11432,7 @@ def decode_spidermonkey_structured_clone(buf: bytes) -> Any:
                 if pk_t == SCTAG_END_OF_KEYS:
                     pos += 8
                     break
-                st_list.append(_dec())
+                st_list.append(_dec(depth + 1))
             return st_list
         if tag == 0xFFFF001D:  # SCTAG_BIGINT
             neg = bool(data & 0x80000000)
@@ -11149,9 +11548,7 @@ def _summarize_chromium_ext_idb(profile_dir: Path, crx_id: str) -> Tuple[List[st
                 if dbid == 0 and osid == 0 and idxid == 0 and pos < len(k) and k[pos] == 201:
                     _, p2 = _read_idb_utf16be_with_len(k, pos + 1)
                     dbn, _ = _read_idb_utf16be_with_len(k, p2)
-                    did, _ = _read_varint(v, 0, len(v)) if v else (0, 0)
-                    if not did and len(v) <= 8:
-                        did = int.from_bytes(v, "little") if v else 0
+                    did = int.from_bytes(v, "little") if (v and len(v) <= 8) else 0
                     if dbn:
                         db_id_to_name[did or (len(db_id_to_name) + 1)] = dbn
                 elif dbid > 0 and osid >= 1 and idxid == 1:
@@ -12009,23 +12406,23 @@ def _unwrap_chromium_blink_idb_value(
 ) -> Optional[Any]:
     if not val_bytes:
         return None
-    _, pos = _read_varint(val_bytes, 0, len(val_bytes))
-    payload = val_bytes[pos:]
-    if len(payload) >= 3 and payload[0] == 0xFF and payload[1] == 0x11 and payload[2] == 0x01:
-        # Externalized Blob wrapper: look up sibling idx_id == 3 record
-        hdr_len = len(_encode_idb_key_prefix_bytes(db_id, 1, 1))
-        idx3_prefix = _encode_idb_key_prefix_bytes(db_id, 1, 3)
-        ext_rec = all_kv.get(idx3_prefix + idx1_key[hdr_len:])
-        if not ext_rec or ext_rec[0] != 0x00:
-            return None
-        blob_num, _ = _read_varint(ext_rec, 1, len(ext_rec))
-        blob_file = blob_root / f"{db_id:x}" / f"{(blob_num & 0xFF00) >> 8:02x}" / f"{blob_num:x}"
-        if not blob_file.is_file():
-            return None
-        payload = blob_file.read_bytes()
-    if len(payload) >= 3 and payload[0] == 0xFF and payload[1] == 0x11 and payload[2] == 0x02:
-        payload = snappy_decompress(payload[3:])
-    dec = decode_blink_v8_serialized_value(payload, raw_Includes_seq_varint=False) if "raw_Includes_seq_varint" in decode_blink_v8_serialized_value.__code__.co_varnames else decode_blink_v8_serialized_value(b"\x01" + payload)
+    ext_rec: Optional[bytes] = None
+    try:
+        d_id, os_id, _, p_hdr = _decode_idb_key_prefix(idx1_key, 0)
+        idx3_prefix = _encode_idb_key_prefix_bytes(d_id, os_id, 3)
+        ext_rec = all_kv.get(idx3_prefix + idx1_key[p_hdr:])
+    except Exception:
+        ext_rec = None
+    try:
+        dec = decode_blink_v8_serialized_value(
+            val_bytes,
+            database_id=db_id,
+            blob_entry_bytes=ext_rec,
+            blob_root=blob_root,
+            strip_record_version=True,
+        )
+    except Exception:
+        return None
     return None if dec is _V8_UNDEF else dec
 
 
@@ -12135,8 +12532,7 @@ def read_chromium_extension_config(
                     _, p2 = _read_idb_utf16be_with_len(k_b, pos + 1)
                     dbn, _ = _read_idb_utf16be_with_len(k_b, p2)
                     if dbn == "stylish":
-                        did, _ = _read_varint(v_b, 0, len(v_b)) if v_b else (0, 0)
-                        stylish_db_id = did or int.from_bytes(v_b, "little")
+                        stylish_db_id = int.from_bytes(v_b, "little") if (v_b and len(v_b) <= 8) else 0
             if stylish_db_id:
                 for k_b, v_b in sorted(kv.items()):
                     dbid, osid, idxid, _ = _decode_idb_key_prefix(k_b, 0)
@@ -12483,20 +12879,66 @@ def _lookup_amo_addon(
     return result
 
 
-def _download_verified_amo_xpi(amo_meta: Dict[str, Any], dest_xpi: Path) -> bool:
-    dl_url = str(amo_meta.get("url") or "")
-    exp_hash = str(amo_meta.get("hash") or "").strip().lower()
-    if not dl_url.startswith("https://"):
+_AMO_ALLOWED_DOWNLOAD_HOSTS: Tuple[str, ...] = (
+    "addons.mozilla.org",
+    "addons.cdn.mozilla.net",
+    "services.addons.mozilla.org",
+)
+_AMO_MAX_XPI_BYTES = 100 * 1024 * 1024
+
+
+def _is_allowed_amo_https_url(url_str: str) -> bool:
+    try:
+        sp = urllib.parse.urlsplit(str(url_str or "").strip())
+    except Exception:
         return False
+    return sp.scheme == "https" and (sp.hostname or "").lower() in _AMO_ALLOWED_DOWNLOAD_HOSTS
+
+
+def _is_valid_chromium_ext_id(cid: Any) -> bool:
+    return bool(isinstance(cid, str) and re.fullmatch(r"[a-p]{32}", cid))
+
+
+def _is_safe_gecko_addon_id(gid: Any) -> bool:
+    if not isinstance(gid, str):
+        return False
+    if not gid or len(gid) > 255 or gid != gid.strip() or gid in (".", ".."):
+        return False
+    if any(ch in gid for ch in ("/", "\\", "\x00", "\r", "\n")) or ".." in gid:
+        return False
+    return True
+
+
+def _download_verified_amo_xpi(amo_meta: Dict[str, Any], dest_xpi: Path) -> bool:
+    dl_url = str(amo_meta.get("url") or "").strip()
+    exp_hash = str(amo_meta.get("hash") or "").strip().lower()
+    if not _is_allowed_amo_https_url(dl_url):
+        return False
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", exp_hash):
+        return False
+    exp_digest = exp_hash.split(":", 1)[1]
+
+    class _AmoSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+            resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+            if not _is_allowed_amo_https_url(resolved_url):
+                raise urllib.error.URLError(f"AMO 下载重定向到非授信域名: {resolved_url}")
+            return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+
+    opener = urllib.request.build_opener(_AmoSafeRedirectHandler())
     req = urllib.request.Request(dl_url, headers={"User-Agent": f"browser-sessions/{TOOL_VERSION}"})
-    with urllib.request.urlopen(req, timeout=25.0) as resp:
-        raw_xpi = resp.read()
+    with opener.open(req, timeout=25.0) as resp:
+        final_url = getattr(resp, "geturl", lambda: dl_url)()
+        if not _is_allowed_amo_https_url(str(final_url)):
+            raise MigrationError("AMO 下载最终地址不在官方白名单内", "amo_untrusted_host")
+        raw_xpi = resp.read(_AMO_MAX_XPI_BYTES + 1)
+    if len(raw_xpi) > _AMO_MAX_XPI_BYTES:
+        raise MigrationError(f"AMO 拓展包体积超过 100 MiB 安全上限 ({dest_xpi.name})", "xpi_too_large")
     if len(raw_xpi) < 64 or raw_xpi[:2] != b"PK":
         return False
-    if exp_hash.startswith("sha256:"):
-        actual = hashlib.sha256(raw_xpi).hexdigest().lower()
-        if actual != exp_hash.split(":", 1)[1]:
-            raise MigrationError(f"AMO 拓展包 SHA-256 校验不匹配 ({dest_xpi.name})", "xpi_hash_mismatch")
+    actual = hashlib.sha256(raw_xpi).hexdigest().lower()
+    if actual != exp_digest:
+        raise MigrationError(f"AMO 拓展包 SHA-256 校验不匹配 ({dest_xpi.name})", "xpi_hash_mismatch")
     dest_xpi.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = dest_xpi.parent / f".{dest_xpi.name}.tmp-{os.getpid()}"
     tmp_p.write_bytes(raw_xpi)
@@ -12865,7 +13307,7 @@ def plan_gecko_extension_backup_targets(
         gid, _, _, _ = _match_extension_to_target(item, "gecko", peer_idx)
         if not gid and (item.get("is_unpacked") or _can_repack_chromium_ext_for_gecko(item.get("ext_dir"), is_unpacked=bool(item.get("is_unpacked")))):
             gid = _synthesize_local_gecko_id(item)
-        if gid:
+        if gid and _is_safe_gecko_addon_id(gid):
             touched_xpis.append(f"{gid}.xpi")
             uid = existing_uuids.get(gid)
             if uid:
@@ -12894,7 +13336,7 @@ def plan_chromium_extension_backup_targets(
     desc_paths: List[Path] = []
     for item in raw_items:
         cid, _, _, _ = _match_extension_to_target(item, "chromium", peer_idx)
-        if not cid:
+        if not _is_valid_chromium_ext_id(cid):
             continue
         ext_ids.append(cid)
         idb_dirs.append(f"chrome-extension_{cid}_0.indexeddb.leveldb")
@@ -13198,7 +13640,7 @@ def _upsert_gecko_storage_sync(zen_prof: ZenProfileInfo, sync_entries: Dict[str,
             conn.execute(
                 "INSERT INTO storage_sync_data(ext_id, data, sync_change_counter) VALUES (?, ?, ?) "
                 "ON CONFLICT(ext_id) DO UPDATE SET data = excluded.data, sync_change_counter = excluded.sync_change_counter",
-                (aid, json.dumps(merged, ensure_ascii=False), counter),
+                (aid, _json_dumps_utf8_safe(merged), counter),
             )
             written_keys += len(merged)
         conn.commit()
@@ -13488,7 +13930,7 @@ def apply_extensions_to_gecko(
             gid = _synthesize_local_gecko_id(item)
             match_src = "unpacked_repack" if item.get("is_unpacked") else "cws_mv3_repack"
 
-        if not gid:
+        if not gid or not _is_safe_gecko_addon_id(gid):
             stats.extensions_skipped += 1
             results.append({"name": item["name"], "status": "skipped", "reason": "未在 Mozilla AMO 找到对应 Firefox 拓展"})
             continue
@@ -13502,7 +13944,6 @@ def apply_extensions_to_gecko(
 
         uid = uuids_map.get(gid) or str(uuid.uuid4())
         is_new_uid = uid not in preexisting_uuids
-        uuids_map[gid] = uid
 
         action_status = "updated" if already_installed else "installed"
         if not already_installed:
@@ -13568,6 +14009,7 @@ def apply_extensions_to_gecko(
                     did_touch_xpis_or_state = True
             stats.extensions_updated += 1
 
+        uuids_map[gid] = uid
         if not dry_run:
             xpi_mf = _read_xpi_manifest_dict(xpi_dst)
             ep_rec = dict(ext_prefs_obj.get(gid) or {})
@@ -13671,10 +14113,17 @@ def apply_extensions_to_gecko(
                 else:
                     idb_written_this += int(item.get("idb_item_count") or 0)
             s_sync = _read_gecko_sync_map(src_pdir).get(str(item["source_id"])) or {}
-            if s_sync:
-                sync_batch[gid] = _rewrite_ext_origin_refs(s_sync, f"moz-extension://{src_uid}/", f"moz-extension://{uid}/")
-            elif conflict_policy == "overwrite" and already_installed and (zen_prof.path / "storage-sync-v2.sqlite").is_file():
-                sync_batch[gid] = {}
+            skip_sync_newer = False
+            if conflict_policy == "newer" and (zen_prof.path / "storage-sync-v2.sqlite").is_file():
+                s_sy_mt = _path_tree_max_mtime_us(src_pdir / "storage-sync-v2.sqlite", src_pdir / "storage-sync-v2.sqlite-wal")
+                d_sy_mt = _path_tree_max_mtime_us(zen_prof.path / "storage-sync-v2.sqlite", zen_prof.path / "storage-sync-v2.sqlite-wal")
+                if d_sy_mt > 0 and s_sy_mt > 0 and s_sy_mt < d_sy_mt:
+                    skip_sync_newer = True
+            if not skip_sync_newer:
+                if s_sync:
+                    sync_batch[gid] = _rewrite_ext_origin_refs(s_sync, f"moz-extension://{src_uid}/", f"moz-extension://{uid}/")
+                elif conflict_policy == "overwrite" and already_installed and (zen_prof.path / "storage-sync-v2.sqlite").is_file():
+                    sync_batch[gid] = {}
             migrated_Ids.append(gid)
         else:
             if "bundle_payload" in item:
@@ -13775,7 +14224,7 @@ def apply_extensions_to_gecko(
             if not isinstance(ex_addon, dict):
                 continue
             ex_id = str(ex_addon.get("id") or "")
-            if not ex_id or ex_addon.get("location") != "app-profile" or ex_addon.get("type") != "extension":
+            if not _is_safe_gecko_addon_id(ex_id) or ex_addon.get("location") != "app-profile" or ex_addon.get("type") != "extension":
                 continue
             if int(ex_addon.get("manifestVersion") or 2) < 3 or not bool(ex_addon.get("foreignInstall", True)):
                 continue
@@ -13811,15 +14260,18 @@ def apply_extensions_to_gecko(
             did_touch_storage = True
 
         if sync_batch:
+            sync_existed_before = (zen_prof.path / "storage-sync-v2.sqlite").is_file()
             sync_w = _upsert_gecko_storage_sync(zen_prof, sync_batch, conflict_policy=conflict_policy)
+            if not sync_existed_before and (zen_prof.path / "storage-sync-v2.sqlite").is_file():
+                dyn_created_files.append("storage-sync-v2.sqlite")
             stats.ext_storage_keys_written += sync_w
         if ext_json_obj is not None and did_touch_xpis_or_state:
             tmp_ej = zen_prof.path / f".extensions.json.tmp-{os.getpid()}"
-            tmp_ej.write_text(json.dumps(ext_json_obj, ensure_ascii=False), encoding="utf-8")
+            tmp_ej.write_text(_json_dumps_utf8_safe(ext_json_obj), encoding="utf-8")
             os.replace(tmp_ej, ext_json_p)
         if did_touch_ext_prefs:
             tmp_ep = zen_prof.path / f".extension-preferences.json.tmp-{os.getpid()}"
-            tmp_ep.write_text(json.dumps(ext_prefs_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_ep.write_text(_json_dumps_utf8_safe(ext_prefs_obj, indent=2), encoding="utf-8")
             if os.name != "nt":
                 tmp_ep.chmod(0o600)
             if not ext_prefs_existed:
@@ -13886,13 +14338,13 @@ def _write_chromium_json_leveldb_dir(target_dir: Path, kv_dict: Dict[str, Any], 
             kb = str(k_s).encode("utf-8")
             if kb in merged:
                 continue
-            merged[kb] = json.dumps(v_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            merged[kb] = _json_dumps_utf8_safe(v_obj, separators=(",", ":")).encode("utf-8")
             written += 1
         if written == 0:
             return 0
     else:
         for k_s, v_obj in sorted(kv_dict.items()):
-            merged[str(k_s).encode("utf-8")] = json.dumps(v_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            merged[str(k_s).encode("utf-8")] = _json_dumps_utf8_safe(v_obj, separators=(",", ":")).encode("utf-8")
         written = len(merged)
 
     sorted_puts: List[Tuple[bytes, Optional[bytes]]] = [(k, v) for k, v in sorted(merged.items())]
@@ -13979,13 +14431,8 @@ h1{{font-size:18px;margin:0 0 6px}}h2{{font-size:15px;margin:24px 0 6px}}p{{font
 
 
 def html_escape_attr(s: str) -> str:
-    return (
-        str(s or "")
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-    )
+    import html as _html_mod
+    return _html_mod.escape(str(s or ""), quote=True)
 
 
 def apply_extensions_to_chromium(
@@ -14048,7 +14495,7 @@ def apply_extensions_to_chromium(
 
     for item in raw_items:
         cid, _, _, _ = _match_extension_to_target(item, "chromium", peer_idx)
-        if not cid or len(cid) != 32:
+        if not _is_valid_chromium_ext_id(cid):
             stats.extensions_skipped += 1
             results.append({"name": item["name"], "status": "skipped", "reason": "未匹配到对应的 32 位 Chromium 拓展 ID"})
             continue
@@ -14099,14 +14546,24 @@ def apply_extensions_to_chromium(
                     keys_w += int(item.get("storage_sync_count") or 0)
                 elif conflict_policy == "overwrite" and d_ses.is_dir():
                     shutil.rmtree(d_ses)
-                for idb_sfx in (".indexeddb.leveldb", ".indexeddb.blob"):
-                    s_idb = src_pdir / "IndexedDB" / f"chrome-extension_{cid}_0{idb_sfx}"
-                    d_idb = target_profile.profile_dir / "IndexedDB" / f"chrome-extension_{cid}_0{idb_sfx}"
-                    if s_idb.is_dir():
-                        _copy_leveldb_or_blob_tree_without_lock(s_idb, d_idb)
-                    elif conflict_policy == "overwrite" and d_idb.is_dir():
-                        shutil.rmtree(d_idb)
-                idb_w += int(item.get("idb_item_count") or 0)
+                s_idb_mt = _path_tree_max_mtime_us(
+                    src_pdir / "IndexedDB" / f"chrome-extension_{cid}_0.indexeddb.leveldb",
+                    src_pdir / "IndexedDB" / f"chrome-extension_{cid}_0.indexeddb.blob",
+                )
+                d_idb_mt = _path_tree_max_mtime_us(
+                    target_profile.profile_dir / "IndexedDB" / f"chrome-extension_{cid}_0.indexeddb.leveldb",
+                    target_profile.profile_dir / "IndexedDB" / f"chrome-extension_{cid}_0.indexeddb.blob",
+                )
+                skip_idb_newer = bool(conflict_policy == "newer" and d_idb_mt > 0 and s_idb_mt > 0 and s_idb_mt < d_idb_mt)
+                if not skip_idb_newer:
+                    for idb_sfx in (".indexeddb.leveldb", ".indexeddb.blob"):
+                        s_idb = src_pdir / "IndexedDB" / f"chrome-extension_{cid}_0{idb_sfx}"
+                        d_idb = target_profile.profile_dir / "IndexedDB" / f"chrome-extension_{cid}_0{idb_sfx}"
+                        if s_idb.is_dir():
+                            _copy_leveldb_or_blob_tree_without_lock(s_idb, d_idb)
+                        elif conflict_policy == "overwrite" and d_idb.is_dir():
+                            shutil.rmtree(d_idb)
+                    idb_w += int(item.get("idb_item_count") or 0)
         else:
             if "bundle_payload" in item:
                 bp = item["bundle_payload"]
@@ -14280,7 +14737,7 @@ def apply_extensions_to_chromium(
                 p_obj["extensions"] = ext_p_obj
                 plain_prefs_p.parent.mkdir(parents=True, exist_ok=True)
                 tmp_pp = plain_prefs_p.parent / f".Preferences.tmp-{os.getpid()}"
-                tmp_pp.write_text(json.dumps(p_obj, ensure_ascii=False), encoding="utf-8")
+                tmp_pp.write_text(_json_dumps_utf8_safe(p_obj), encoding="utf-8")
                 if os.name != "nt":
                     tmp_pp.chmod(0o600)
                 os.replace(tmp_pp, plain_prefs_p)
@@ -14311,7 +14768,7 @@ def apply_extensions_to_chromium(
                         ext_s_obj["settings"] = st_map
                         s_obj["extensions"] = ext_s_obj
                         tmp_sp = sec_prefs_p.parent / f".SecurePreferences.tmp-{os.getpid()}"
-                        tmp_sp.write_text(json.dumps(s_obj, ensure_ascii=False), encoding="utf-8")
+                        tmp_sp.write_text(_json_dumps_utf8_safe(s_obj), encoding="utf-8")
                         if os.name != "nt":
                             tmp_sp.chmod(0o600)
                         os.replace(tmp_sp, sec_prefs_p)
@@ -14779,7 +15236,8 @@ def filter_bundle_dict_for_export(
                     for k in ("ext_key", "source_id", "crx_id", "gecko_id", "amo_slug", "name")
                     if b_ext.get(k)
                 }
-                if not (cand_keys & sel_ext_low):
+                nm_low = str(b_ext.get("name") or "").strip().lower()
+                if not (cand_keys & sel_ext_low) and not any(w in nm_low for w in sel_ext_low if len(w) >= 4):
                     continue
             kept_exts.append(dict(b_ext))
         if kept_exts:
@@ -15097,8 +15555,19 @@ def run_universal_session_migration(
                         st.skipped_expired += 1
                         continue
                     top_s = str(ck.get("top_site") or "")
-                    enc_pk = format_gecko_partition_key(top_s) if (top_s and partitioned_mode == "convert") else None
-                    is_sec_i = int(ck.get("is_secure") or 0)
+                    enc_pk: Optional[str] = None
+                    if top_s:
+                        if partitioned_mode == "skip":
+                            st.skipped_partitioned += 1
+                            continue
+                        enc_pk = format_gecko_partition_key(top_s)
+                        if enc_pk is None:
+                            st.skipped_partitioned += 1
+                            continue
+                    is_sec_i = 1 if int(ck.get("is_secure") or 0) else 0
+                    if not validate_cookie_record(host_s, name_s, val_s, path_s, is_sec_i):
+                        st.skipped_invalid += 1
+                        continue
                     ss_in = int(ck.get("same_site") if ck.get("same_site") is not None else -1)
                     if ss_in < 0 or (ss_in == 0 and not is_sec_i):
                         ss_mod = GECKO_SAMESITE_UNSET
@@ -15629,7 +16098,8 @@ def run_universal_session_migration(
                 for raw_df in expand_domain_filters_with_sso(domain_filters):
                     bd_df = compute_base_domain(raw_df.lstrip("*."))
                     if bd_df:
-                        waf_cohorts.add((0, bd_df))
+                        for active_cid in ({0} | used_target_cids):
+                            waf_cohorts.add((active_cid, bd_df))
             cf = waf_cohorts if (allowed_bds is not None or domain_filters or exclude_domain_filters) else None
             if strip_waf_cookies:
                 pw = purge_zen_waf_cookies(
@@ -15667,7 +16137,12 @@ def run_universal_session_migration(
                 if (allowed_bds is not None or domain_filters or exclude_domain_filters)
                 else None
             )
-            purge_gecko_http_cache2(tgt_zp.path, target_base_domains=u_cache_bds, dry_run=False)
+            purge_gecko_http_cache2(
+                tgt_zp.path,
+                target_base_domains=u_cache_bds,
+                exclude_base_domains=preserved_g_disc_bds,
+                dry_run=False,
+            )
             sanitize_gecko_sessionstore_for_domains(
                 tgt_zp.path,
                 target_base_domains=u_cache_bds,
@@ -17278,7 +17753,7 @@ function resetSitesCatalogToError(msg) {
     if (el) el.textContent = "0";
   });
   const master = document.getElementById("masterCheck");
-  if (master) master.checked = false;
+  if (master) { master.checked = false; master.indeterminate = false; }
   const tbody = document.getElementById("sitesBody");
   if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + esc(msg) + '</td></tr>';
   updateSummaryBar();
@@ -17294,7 +17769,7 @@ function resetExtensionsCatalogToError(msg) {
     if (el) el.textContent = "0";
   });
   const master = document.getElementById("extMasterCheck");
-  if (master) master.checked = false;
+  if (master) { master.checked = false; master.indeterminate = false; }
   const tbody = document.getElementById("extsBody");
   if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + esc(msg) + '</td></tr>';
   updateSummaryBar();
@@ -17721,11 +18196,14 @@ function renderSitesTable() {
     }
     tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + esc(emptyMsg) + '</td></tr>';
     master.checked = false;
+    master.indeterminate = false;
     updateSummaryBar();
     return;
   }
 
-  master.checked = filtered.every(function(s) { return selectedDomains.has(s.base_domain); });
+  const selVisCnt = filtered.filter(function(s) { return selectedDomains.has(s.base_domain); }).length;
+  master.checked = selVisCnt === filtered.length;
+  master.indeterminate = selVisCnt > 0 && selVisCnt < filtered.length;
   const incSess = document.getElementById("includeSession").checked;
   const incLS = document.getElementById("includeLocalStorage").checked;
 
@@ -17991,12 +18469,15 @@ function renderExtensionsTable() {
     }
     tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + esc(emptyMsg) + '</td></tr>';
     master.checked = false;
+    master.indeterminate = false;
     updateSummaryBar();
     return;
   }
 
   const migratableVis = filtered.filter(function(e) { return e.can_migrate; });
-  master.checked = migratableVis.length > 0 && migratableVis.every(function(e) { return selectedExtIds.has(e.ext_key); });
+  const selExtVisCnt = migratableVis.filter(function(e) { return selectedExtIds.has(e.ext_key); }).length;
+  master.checked = migratableVis.length > 0 && selExtVisCnt === migratableVis.length;
+  master.indeterminate = selExtVisCnt > 0 && selExtVisCnt < migratableVis.length;
 
   const htmlParts = [];
   filtered.forEach(function(e, idx) {
@@ -18820,13 +19301,19 @@ document.getElementById("btnInvertVis").addEventListener("click", function() {
   const disabledSet = new Set(toDisable);
   toDisable.forEach(function(bd) { selectedDomains.delete(bd); });
   const linkSso = document.getElementById("autoLinkSso").checked;
+  const hideTrk = document.getElementById("hideTrackers").checked;
   toEnable.forEach(function(bd) {
     selectedDomains.add(bd);
     if (linkSso) {
       const entry = allSites.find(function(x) { return x.base_domain === bd; });
       if (entry && (entry.sso_linked_domains || []).length) {
         entry.sso_linked_domains.forEach(function(peer) {
-          if (!disabledSet.has(peer)) selectedDomains.add(peer);
+          if (!disabledSet.has(peer)) {
+            const pe = allSites.find(function(x) { return x.base_domain === peer; });
+            if (pe && !(hideTrk && pe.is_tracker_domain) && usableCountsForSite(pe).total > 0) {
+              selectedDomains.add(peer);
+            }
+          }
         });
       }
     }
@@ -19120,9 +19607,8 @@ document.getElementById("bundleFileInput").addEventListener("change", function(e
         dismissReport: true,
         resetRollback: true,
         clearExpanded: true,
-        resetProfilesStrip: true,
-        profilesPlaceholder: "正在解析会话包配置…",
-        clearOnFailure: true
+        resetProfilesStrip: false,
+        clearOnFailure: false
       });
       if (ok) {
         showNotice("ok", "已加载会话文件: " + f.name);
@@ -19368,6 +19854,7 @@ def create_gui_http_server(
     csrf_token = secrets.token_urlsafe(24)
     rendered_html = GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps(csrf_token)).replace("__TOOL_VERSION__", TOOL_VERSION)
     jobs_lock = threading.Lock()
+    mutation_lock = threading.Lock()
     completed_jobs: Dict[str, Dict[str, Any]] = {}
     latest_ext_guide_path: List[Optional[str]] = [None]
 
@@ -19376,7 +19863,7 @@ def create_gui_http_server(
             return
 
         def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            body = _json_dumps_utf8_safe(payload).encode("utf-8")
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -19418,7 +19905,7 @@ def create_gui_http_server(
                 "[::1]",
             }
             raw_host = (self.headers.get("Host") or "").strip().lower()
-            if raw_host and raw_host not in allowed_hosts:
+            if not raw_host or raw_host not in allowed_hosts:
                 self._send_json(403, {"error": "拒绝非本地回环 Host 请求 (DNS Rebinding 防护)。", "code": "dns_rebinding_blocked"})
                 return False
             if is_post:
@@ -19445,7 +19932,8 @@ def create_gui_http_server(
                 self._send_json(200, {"ok": True, "app": "browser-sessions", "version": TOOL_VERSION, "pid": os.getpid()})
                 return
             if req_path == "/extensions-guide":
-                gp = latest_ext_guide_path[0]
+                with jobs_lock:
+                    gp = latest_ext_guide_path[0]
                 if gp and Path(gp).is_file():
                     gbody = Path(gp).read_bytes()
                     try:
@@ -19498,6 +19986,9 @@ def create_gui_http_server(
             tok_hdr = str(self.headers.get("X-C2F-Token") or self.headers.get("X-Arc2Zen-Token") or "")
             if not hmac.compare_digest(tok_hdr, csrf_token):
                 self._send_json(403, {"error": "Invalid CSRF token", "code": "csrf_expired"})
+                return
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(400, {"error": "不支持分块传输编码 (Transfer-Encoding)。", "code": "unsupported_transfer_encoding"})
                 return
             try:
                 try:
@@ -19607,8 +20098,6 @@ def create_gui_http_server(
                     victim = next((k for k, v in completed_jobs.items() if v.get("status") != "running"), None)
                     if victim is not None:
                         completed_jobs.pop(victim, None)
-                    elif len(completed_jobs) >= 64:
-                        completed_jobs.pop(next(iter(completed_jobs)), None)
 
                 if req_path == "/api/job_status":
                     jid = str(req.get("job_id") or "")
@@ -19832,214 +20321,238 @@ def create_gui_http_server(
                     lnk_sso = req.get("auto_link_sso")
                     relaunch_flag = req.get("relaunch_target")
                     is_dry = bool(req.get("dry_run"))
-                    do_quit = bool(req.get("quit_zen"))
-                    do_relaunch = True if relaunch_flag is None else bool(relaunch_flag)
-                    src_ep_pre, tgt_ep_pre = _resolve_gui_endpoints()
-                    eff_zp_imp = _safe_gui_zen_profile_arg(tgt_ep_pre, req.get("zen_profile"))
-                    resolved_src_sel = None if bundle_in else (eff_source or (src_ep_pre.browser_id if src_ep_pre else None))
-                    resolved_tgt_sel = eff_target or tgt_ep_pre.browser_id
+                    if not is_dry and not mutation_lock.acquire(blocking=False):
+                        self._send_json(409, {"error": "已有迁移或回滚任务正在执行，请等待完成后重试。", "code": "busy"})
+                        return
+                    imp_lock_handed = False
+                    try:
+                        do_quit = bool(req.get("quit_zen"))
+                        do_relaunch = True if relaunch_flag is None else bool(relaunch_flag)
+                        src_ep_pre, tgt_ep_pre = _resolve_gui_endpoints()
+                        eff_zp_imp = _safe_gui_zen_profile_arg(tgt_ep_pre, req.get("zen_profile"))
+                        resolved_src_sel = None if bundle_in else (eff_source or (src_ep_pre.browser_id if src_ep_pre else None))
+                        resolved_tgt_sel = eff_target or tgt_ep_pre.browser_id
 
-                    if not is_dry and do_quit and do_relaunch and viewer_bid and tgt_ep_pre.browser_id == viewer_bid:
-                        job_id = secrets.token_urlsafe(12)
-                        srv_port = int(self.server.server_address[1])
-                        reopen_url = f"http://127.0.0.1:{srv_port}/?job={job_id}"
-                        site_cnt = len(sel_bds) if isinstance(sel_bds, list) else 0
-                        ext_cnt = len(sel_exts) if (inc_ext and isinstance(sel_exts, list)) else 0
-                        with jobs_lock:
-                            _evict_completed_job_locked()
-                            completed_jobs[job_id] = {
-                                "status": "running",
-                                "kind": "import",
-                                "target_name": tgt_ep_pre.display_name,
-                                "source_browser": resolved_src_sel,
-                                "target_browser": tgt_ep_pre.browser_id,
-                                "target_profile": eff_zp_imp,
-                                "site_count": site_cnt,
-                                "ext_count": ext_cnt,
-                            }
-
-                        def _bg_import() -> None:
-                            time.sleep(0.25)
-                            try:
-                                r_bg = run_universal_session_migration(
-                                    source_selector=resolved_src_sel,
-                                    target_selector=resolved_tgt_sel,
-                                    target_profile_selector=eff_zp_imp,
-                                    source_profile_filters=req.get("arc_profiles") or (),
-                                    bundle_data=bundle_in,
-                                    domain_filters=req.get("domains") or (),
-                                    selected_base_domains=sel_bds if sel_bds is not None else None,
-                                    conflict_policy=req.get("conflict_policy") or "overwrite",
-                                    include_cookies=True if inc_ck is None else bool(inc_ck),
-                                    include_session=bool(req.get("include_session")),
-                                    include_local_storage=True if inc_ls is None else bool(inc_ls),
-                                    include_extensions=inc_ext,
-                                    selected_extension_ids=sel_exts if sel_exts is not None else None,
-                                    install_missing_extensions=inst_miss_ext,
-                                    strip_waf_cookies=True if st_waf is None else bool(st_waf),
-                                    auto_link_sso=True if lnk_sso is None else bool(lnk_sso),
-                                    partitioned_mode=req.get("partitioned_mode") or "convert",
-                                    dry_run=False,
-                                    quit_target=True,
-                                    relaunch_target=True,
-                                    open_target_after=bool(req.get("open_target_after")),
-                                    target_reopen_url=reopen_url,
-                                )
-                                clear_runtime_caches()
-                                latest_ext_guide_path[0] = r_bg.pending_extension_guide or None
-                                rep_dict = {
-                                    "dry_run": r_bg.dry_run,
-                                    "zen_schema_version": r_bg.zen_schema_version,
-                                    "expiry_unit": r_bg.expiry_unit,
-                                    "backup_dir": r_bg.backup_dir,
-                                    "verified_target_total": r_bg.verified_target_total,
-                                    "target_was_running": r_bg.target_was_running,
-                                    "target_relaunched": r_bg.target_relaunched,
-                                    "totals": r_bg.summary_totals(),
-                                    "profile_stats": [dataclasses.asdict(s) for s in r_bg.profile_stats],
-                                    "extension_results": r_bg.extension_results,
-                                    "has_extension_guide": bool(r_bg.pending_extension_guide),
+                        if not is_dry and do_quit and do_relaunch and viewer_bid and tgt_ep_pre.browser_id == viewer_bid:
+                            job_id = secrets.token_urlsafe(12)
+                            srv_port = int(self.server.server_address[1])
+                            reopen_url = f"http://127.0.0.1:{srv_port}/?job={job_id}"
+                            site_cnt = len(sel_bds) if isinstance(sel_bds, list) else 0
+                            ext_cnt = len(sel_exts) if (inc_ext and isinstance(sel_exts, list)) else 0
+                            with jobs_lock:
+                                _evict_completed_job_locked()
+                                completed_jobs[job_id] = {
+                                    "status": "running",
+                                    "kind": "import",
+                                    "target_name": tgt_ep_pre.display_name,
+                                    "source_browser": resolved_src_sel,
+                                    "target_browser": tgt_ep_pre.browser_id,
+                                    "target_profile": eff_zp_imp,
+                                    "site_count": site_cnt,
+                                    "ext_count": ext_cnt,
                                 }
-                                with jobs_lock:
-                                    completed_jobs[job_id] = {
-                                        "status": "done",
-                                        "kind": "import",
-                                        "target_name": tgt_ep_pre.display_name,
-                                        "source_browser": resolved_src_sel,
-                                        "target_browser": tgt_ep_pre.browser_id,
-                                        "target_profile": r_bg.zen_profile or req.get("zen_profile"),
-                                        "site_count": site_cnt,
-                                        "ext_count": ext_cnt,
-                                        "report": rep_dict,
+
+                            def _bg_import() -> None:
+                                time.sleep(0.25)
+                                try:
+                                    r_bg = run_universal_session_migration(
+                                        source_selector=resolved_src_sel,
+                                        target_selector=resolved_tgt_sel,
+                                        target_profile_selector=eff_zp_imp,
+                                        source_profile_filters=req.get("arc_profiles") or (),
+                                        bundle_data=bundle_in,
+                                        domain_filters=req.get("domains") or (),
+                                        selected_base_domains=sel_bds if sel_bds is not None else None,
+                                        conflict_policy=req.get("conflict_policy") or "overwrite",
+                                        include_cookies=True if inc_ck is None else bool(inc_ck),
+                                        include_session=bool(req.get("include_session")),
+                                        include_local_storage=True if inc_ls is None else bool(inc_ls),
+                                        include_extensions=inc_ext,
+                                        selected_extension_ids=sel_exts if sel_exts is not None else None,
+                                        install_missing_extensions=inst_miss_ext,
+                                        strip_waf_cookies=True if st_waf is None else bool(st_waf),
+                                        auto_link_sso=True if lnk_sso is None else bool(lnk_sso),
+                                        partitioned_mode=req.get("partitioned_mode") or "convert",
+                                        dry_run=False,
+                                        quit_target=True,
+                                        relaunch_target=True,
+                                        open_target_after=bool(req.get("open_target_after")),
+                                        target_reopen_url=reopen_url,
+                                    )
+                                    clear_runtime_caches()
+                                    with jobs_lock:
+                                        latest_ext_guide_path[0] = r_bg.pending_extension_guide or None
+                                    rep_dict = {
+                                        "dry_run": r_bg.dry_run,
+                                        "zen_schema_version": r_bg.zen_schema_version,
+                                        "expiry_unit": r_bg.expiry_unit,
+                                        "backup_dir": r_bg.backup_dir,
+                                        "verified_target_total": r_bg.verified_target_total,
+                                        "target_was_running": r_bg.target_was_running,
+                                        "target_relaunched": r_bg.target_relaunched,
+                                        "totals": r_bg.summary_totals(),
+                                        "profile_stats": [dataclasses.asdict(s) for s in r_bg.profile_stats],
+                                        "extension_results": r_bg.extension_results,
+                                        "has_extension_guide": bool(r_bg.pending_extension_guide),
                                     }
-                            except Exception as bg_exc:
-                                with jobs_lock:
-                                    completed_jobs[job_id] = {
-                                        "status": "error",
-                                        "kind": "import",
-                                        "source_browser": resolved_src_sel,
-                                        "target_browser": tgt_ep_pre.browser_id,
-                                        "target_profile": req.get("zen_profile"),
-                                        "error": str(bg_exc),
-                                    }
+                                    with jobs_lock:
+                                        completed_jobs[job_id] = {
+                                            "status": "done",
+                                            "kind": "import",
+                                            "target_name": tgt_ep_pre.display_name,
+                                            "source_browser": resolved_src_sel,
+                                            "target_browser": tgt_ep_pre.browser_id,
+                                            "target_profile": r_bg.zen_profile or req.get("zen_profile"),
+                                            "site_count": site_cnt,
+                                            "ext_count": ext_cnt,
+                                            "report": rep_dict,
+                                        }
+                                except Exception as bg_exc:
+                                    with jobs_lock:
+                                        completed_jobs[job_id] = {
+                                            "status": "error",
+                                            "kind": "import",
+                                            "source_browser": resolved_src_sel,
+                                            "target_browser": tgt_ep_pre.browser_id,
+                                            "target_profile": req.get("zen_profile"),
+                                            "error": str(bg_exc),
+                                        }
+                                finally:
+                                    mutation_lock.release()
 
-                        self._send_json(200, {"deferred_self_relaunch": True, "job_id": job_id, "target_name": tgt_ep_pre.display_name})
-                        threading.Thread(target=_bg_import, daemon=True).start()
-                        return
+                            threading.Thread(target=_bg_import, daemon=True).start()
+                            imp_lock_handed = True
+                            self._send_json(200, {"deferred_self_relaunch": True, "job_id": job_id, "target_name": tgt_ep_pre.display_name})
+                            return
 
-                    rep = run_universal_session_migration(
-                        source_selector=resolved_src_sel,
-                        target_selector=resolved_tgt_sel,
-                        target_profile_selector=eff_zp_imp,
-                        source_profile_filters=req.get("arc_profiles") or (),
-                        bundle_data=bundle_in,
-                        domain_filters=req.get("domains") or (),
-                        selected_base_domains=sel_bds if sel_bds is not None else None,
-                        conflict_policy=req.get("conflict_policy") or "overwrite",
-                        include_cookies=True if inc_ck is None else bool(inc_ck),
-                        include_session=bool(req.get("include_session")),
-                        include_local_storage=True if inc_ls is None else bool(inc_ls),
-                        include_extensions=inc_ext,
-                        selected_extension_ids=sel_exts if sel_exts is not None else None,
-                        install_missing_extensions=inst_miss_ext,
-                        strip_waf_cookies=True if st_waf is None else bool(st_waf),
-                        auto_link_sso=True if lnk_sso is None else bool(lnk_sso),
-                        partitioned_mode=req.get("partitioned_mode") or "convert",
-                        dry_run=is_dry,
-                        quit_target=do_quit,
-                        relaunch_target=do_relaunch,
-                        open_target_after=bool(req.get("open_target_after")),
-                    )
-                    if not is_dry:
-                        clear_runtime_caches()
-                    latest_ext_guide_path[0] = rep.pending_extension_guide or None
-                    self._send_json(
-                        200,
-                        {
-                            "dry_run": rep.dry_run,
-                            "zen_schema_version": rep.zen_schema_version,
-                            "expiry_unit": rep.expiry_unit,
-                            "backup_dir": rep.backup_dir,
-                            "verified_target_total": rep.verified_target_total,
-                            "target_was_running": rep.target_was_running,
-                            "target_relaunched": rep.target_relaunched,
-                            "totals": rep.summary_totals(),
-                            "profile_stats": [dataclasses.asdict(s) for s in rep.profile_stats],
-                            "extension_results": rep.extension_results,
-                            "has_extension_guide": bool(rep.pending_extension_guide),
-                        },
-                    )
-                elif req_path == "/api/rollback":
-                    relaunch_flag = req.get("relaunch_target")
-                    do_quit = bool(req.get("quit_zen"))
-                    do_relaunch = True if relaunch_flag is None else bool(relaunch_flag)
-                    tgt_ep_pre = resolve_any_endpoint(eff_target, prefer_engine=("gecko" if not eff_target else None))
-                    eff_zp_rb = _safe_gui_zen_profile_arg(tgt_ep_pre, req.get("zen_profile"))
-
-                    if do_quit and do_relaunch and viewer_bid and tgt_ep_pre.browser_id == viewer_bid:
-                        job_id = secrets.token_urlsafe(12)
-                        srv_port = int(self.server.server_address[1])
-                        reopen_url = f"http://127.0.0.1:{srv_port}/?job={job_id}"
+                        rep = run_universal_session_migration(
+                            source_selector=resolved_src_sel,
+                            target_selector=resolved_tgt_sel,
+                            target_profile_selector=eff_zp_imp,
+                            source_profile_filters=req.get("arc_profiles") or (),
+                            bundle_data=bundle_in,
+                            domain_filters=req.get("domains") or (),
+                            selected_base_domains=sel_bds if sel_bds is not None else None,
+                            conflict_policy=req.get("conflict_policy") or "overwrite",
+                            include_cookies=True if inc_ck is None else bool(inc_ck),
+                            include_session=bool(req.get("include_session")),
+                            include_local_storage=True if inc_ls is None else bool(inc_ls),
+                            include_extensions=inc_ext,
+                            selected_extension_ids=sel_exts if sel_exts is not None else None,
+                            install_missing_extensions=inst_miss_ext,
+                            strip_waf_cookies=True if st_waf is None else bool(st_waf),
+                            auto_link_sso=True if lnk_sso is None else bool(lnk_sso),
+                            partitioned_mode=req.get("partitioned_mode") or "convert",
+                            dry_run=is_dry,
+                            quit_target=do_quit,
+                            relaunch_target=do_relaunch,
+                            open_target_after=bool(req.get("open_target_after")),
+                        )
+                        if not is_dry:
+                            clear_runtime_caches()
                         with jobs_lock:
-                            _evict_completed_job_locked()
-                            completed_jobs[job_id] = {
-                                "status": "running",
-                                "kind": "rollback",
-                                "target_name": tgt_ep_pre.display_name,
-                                "target_browser": tgt_ep_pre.browser_id,
-                                "target_profile": eff_zp_rb,
-                            }
-
-                        def _bg_rollback() -> None:
-                            time.sleep(0.25)
-                            try:
-                                rb_path, rb_rel = rollback_any_target_with_status(
-                                    eff_target or tgt_ep_pre.browser_id,
-                                    target_profile_selector=eff_zp_rb,
-                                    quit_target=True,
-                                    relaunch_target=True,
-                                    target_reopen_url=reopen_url,
-                                )
-                                clear_runtime_caches()
-                                with jobs_lock:
-                                    completed_jobs[job_id] = {
-                                        "status": "done",
-                                        "kind": "rollback",
-                                        "target_name": tgt_ep_pre.display_name,
-                                        "target_browser": tgt_ep_pre.browser_id,
-                                        "target_profile": eff_zp_rb,
-                                        "restored_from": str(rb_path),
-                                        "target_relaunched": rb_rel,
-                                    }
-                            except Exception as bg_exc:
-                                with jobs_lock:
-                                    completed_jobs[job_id] = {
-                                        "status": "error",
-                                        "kind": "rollback",
-                                        "target_browser": tgt_ep_pre.browser_id,
-                                        "target_profile": eff_zp_rb,
-                                        "error": str(bg_exc),
-                                    }
-
-                        self._send_json(200, {"deferred_self_relaunch": True, "job_id": job_id, "target_name": tgt_ep_pre.display_name})
-                        threading.Thread(target=_bg_rollback, daemon=True).start()
+                            latest_ext_guide_path[0] = rep.pending_extension_guide or None
+                        self._send_json(
+                            200,
+                            {
+                                "dry_run": rep.dry_run,
+                                "zen_schema_version": rep.zen_schema_version,
+                                "expiry_unit": rep.expiry_unit,
+                                "backup_dir": rep.backup_dir,
+                                "verified_target_total": rep.verified_target_total,
+                                "target_was_running": rep.target_was_running,
+                                "target_relaunched": rep.target_relaunched,
+                                "totals": rep.summary_totals(),
+                                "profile_stats": [dataclasses.asdict(s) for s in rep.profile_stats],
+                                "extension_results": rep.extension_results,
+                                "has_extension_guide": bool(rep.pending_extension_guide),
+                            },
+                        )
+                    finally:
+                        if not is_dry and not imp_lock_handed:
+                            mutation_lock.release()
+                elif req_path == "/api/rollback":
+                    if not mutation_lock.acquire(blocking=False):
+                        self._send_json(409, {"error": "已有迁移或回滚任务正在执行，请等待完成后重试。", "code": "busy"})
                         return
+                    rb_lock_handed = False
+                    try:
+                        relaunch_flag = req.get("relaunch_target")
+                        do_quit = bool(req.get("quit_zen"))
+                        do_relaunch = True if relaunch_flag is None else bool(relaunch_flag)
+                        tgt_ep_pre = resolve_any_endpoint(eff_target, prefer_engine=("gecko" if not eff_target else None))
+                        eff_zp_rb = _safe_gui_zen_profile_arg(tgt_ep_pre, req.get("zen_profile"))
 
-                    restored, did_relaunch = rollback_any_target_with_status(
-                        eff_target,
-                        target_profile_selector=eff_zp_rb,
-                        quit_target=do_quit,
-                        relaunch_target=do_relaunch,
-                    )
-                    clear_runtime_caches()
-                    self._send_json(200, {"restored_from": str(restored), "target_relaunched": did_relaunch})
+                        if do_quit and do_relaunch and viewer_bid and tgt_ep_pre.browser_id == viewer_bid:
+                            job_id = secrets.token_urlsafe(12)
+                            srv_port = int(self.server.server_address[1])
+                            reopen_url = f"http://127.0.0.1:{srv_port}/?job={job_id}"
+                            with jobs_lock:
+                                _evict_completed_job_locked()
+                                completed_jobs[job_id] = {
+                                    "status": "running",
+                                    "kind": "rollback",
+                                    "target_name": tgt_ep_pre.display_name,
+                                    "target_browser": tgt_ep_pre.browser_id,
+                                    "target_profile": eff_zp_rb,
+                                }
+
+                            def _bg_rollback() -> None:
+                                time.sleep(0.25)
+                                try:
+                                    rb_path, rb_rel = rollback_any_target_with_status(
+                                        eff_target or tgt_ep_pre.browser_id,
+                                        target_profile_selector=eff_zp_rb,
+                                        quit_target=True,
+                                        relaunch_target=True,
+                                        target_reopen_url=reopen_url,
+                                    )
+                                    clear_runtime_caches()
+                                    with jobs_lock:
+                                        completed_jobs[job_id] = {
+                                            "status": "done",
+                                            "kind": "rollback",
+                                            "target_name": tgt_ep_pre.display_name,
+                                            "target_browser": tgt_ep_pre.browser_id,
+                                            "target_profile": eff_zp_rb,
+                                            "restored_from": str(rb_path),
+                                            "target_relaunched": rb_rel,
+                                        }
+                                except Exception as bg_exc:
+                                    with jobs_lock:
+                                        completed_jobs[job_id] = {
+                                            "status": "error",
+                                            "kind": "rollback",
+                                            "target_browser": tgt_ep_pre.browser_id,
+                                            "target_profile": eff_zp_rb,
+                                            "error": str(bg_exc),
+                                        }
+                                finally:
+                                    mutation_lock.release()
+
+                            threading.Thread(target=_bg_rollback, daemon=True).start()
+                            rb_lock_handed = True
+                            self._send_json(200, {"deferred_self_relaunch": True, "job_id": job_id, "target_name": tgt_ep_pre.display_name})
+                            return
+
+                        restored, did_relaunch = rollback_any_target_with_status(
+                            eff_target,
+                            target_profile_selector=eff_zp_rb,
+                            quit_target=do_quit,
+                            relaunch_target=do_relaunch,
+                        )
+                        clear_runtime_caches()
+                        self._send_json(200, {"restored_from": str(restored), "target_relaunched": did_relaunch})
+                    finally:
+                        if not rb_lock_handed:
+                            mutation_lock.release()
                 elif req_path == "/api/open_target":
                     tgt_ep_open = resolve_any_endpoint(eff_target, prefer_engine=("gecko" if not eff_target else None))
                     eff_zp_open = _safe_gui_zen_profile_arg(tgt_ep_open, req.get("zen_profile"))
                     bname, ok = open_any_target_browser(
                         eff_target,
                         target_profile_selector=eff_zp_open,
-                        launch_hint=req.get("launch_hint"),
+                        launch_hint=None,
                     )
                     if not ok:
                         raise MigrationError(f"未能自动定位并启动 {bname} 应用程序，请手动打开浏览器。", "launch_failed")
@@ -20102,7 +20615,20 @@ def launch_local_gui(
                     try:
                         ps_r = subprocess.run(["/bin/ps", "-p", str(health_pid), "-o", "command="], capture_output=True, text=True, timeout=1.5)
                         cmd_line = (ps_r.stdout or "").lower()
-                        if any(tok in cmd_line for tok in ("browser_sessions", "arc2zen_cookies", "chromium2firefox_sessions", "python")):
+                        owns_listen_port = False
+                        for lsof_bin in ("/usr/sbin/lsof", "lsof"):
+                            try:
+                                lr = subprocess.run(
+                                    [lsof_bin, "-nP", "-a", "-p", str(health_pid), f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"],
+                                    capture_output=True, text=True, timeout=1.5,
+                                )
+                                if f"p{health_pid}" in (lr.stdout or "").splitlines():
+                                    owns_listen_port = True
+                                    break
+                            except Exception:
+                                continue
+                        has_script_tok = any(tok in cmd_line for tok in ("browser_sessions", "arc2zen_cookies", "chromium2firefox_sessions"))
+                        if (owns_listen_port and ("python" in cmd_line or has_script_tok)) or (has_script_tok and not shutil.which("lsof") and not Path("/usr/sbin/lsof").is_file()):
                             os.kill(health_pid, signal.SIGTERM)
                             for _ in range(15):
                                 time.sleep(0.1)
@@ -20268,6 +20794,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return s, t
 
     try:
+        def _read_cli_bundle(bundle_path: str, passphrase: Optional[str]) -> Dict[str, Any]:
+            bp = Path(bundle_path).expanduser()
+            try:
+                raw_b = bp.read_bytes()
+            except OSError as exc:
+                raise MigrationError(f"无法读取会话包文件 ({bp}): {exc}", "bundle_read_failed") from exc
+            return deserialize_session_bundle_bytes(raw_b, passphrase=passphrase)
+
         if args.from_bundle and args.command in (None, "scan", "rollback"):
             raise MigrationError("`--from-bundle` 仅支持搭配 `sites`、`extensions`、`import` 或 `export` 子命令使用。", "invalid_args")
 
@@ -20360,7 +20894,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "zen_running": is_zen_running(sel_zen.path),
                         "mappings": [dataclasses.asdict(m) for m in mappings],
                     }
-                    print(json.dumps(payload, indent=2, ensure_ascii=False))
+                    print(_json_dumps_utf8_safe(payload, indent=2))
                 else:
                     print_scan_overview(
                         s_ep.root_path,
@@ -20405,7 +20939,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "target_running": tgt_run,
             }
             if args.json:
-                print(json.dumps(payload_any, indent=2, ensure_ascii=False))
+                print(_json_dumps_utf8_safe(payload_any, indent=2))
             else:
                 print(f"来源浏览器: {s_ep.display_name} ({s_ep.engine}) -> {s_ep.root_path}")
                 for sp in src_list:
@@ -20414,7 +20948,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "sites":
-            b_in = deserialize_session_bundle_bytes(Path(args.from_bundle).expanduser().read_bytes(), passphrase=args.bundle_passphrase) if args.from_bundle else None
+            b_in = _read_cli_bundle(args.from_bundle, args.bundle_passphrase) if args.from_bundle else None
             if b_in:
                 s_ep = None
                 try:
@@ -20433,7 +20967,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.only_ls:
                 catalog = [s for s in catalog if s.ls_key_count > 0]
             if args.missing_in_zen:
-                catalog = [s for s in catalog if s.zen_existing_count == 0 and s.zen_ls_key_count == 0]
+                catalog = [s for s in catalog if s.zen_existing_count == 0 and s.zen_ls_key_count == 0 and not s.zen_idb_exists]
             if args.hide_trackers:
                 catalog = [s for s in catalog if not s.is_tracker_domain]
             if args.search:
@@ -20446,7 +20980,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     or any(kw in k.lower() for k in s.ls_auth_keys)
                 ]
             if args.json:
-                print(json.dumps([dataclasses.asdict(s) for s in catalog], indent=2, ensure_ascii=False))
+                print(_json_dumps_utf8_safe([dataclasses.asdict(s) for s in catalog], indent=2))
             else:
                 print_sites_table(
                     catalog,
@@ -20457,7 +20991,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "extensions":
-            b_in = deserialize_session_bundle_bytes(Path(args.from_bundle).expanduser().read_bytes(), passphrase=args.bundle_passphrase) if args.from_bundle else None
+            b_in = _read_cli_bundle(args.from_bundle, args.bundle_passphrase) if args.from_bundle else None
             if b_in:
                 s_ep = None
                 try:
@@ -20479,7 +21013,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 kw = args.search.strip().lower()
                 ext_cat = [e for e in ext_cat if kw in e.name.lower() or kw in e.source_id.lower() or (e.target_id and kw in e.target_id.lower())]
             if args.json:
-                print(json.dumps([dataclasses.asdict(e) for e in ext_cat], indent=2, ensure_ascii=False))
+                print(_json_dumps_utf8_safe([dataclasses.asdict(e) for e in ext_cat], indent=2))
             else:
                 print_extensions_table(
                     ext_cat,
@@ -20508,7 +21042,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             inc_ck_cli = False if args.only_extensions else (not args.no_cookies)
             inc_ls_cli = False if args.only_extensions else (not args.no_local_storage)
 
-            b_in = deserialize_session_bundle_bytes(Path(args.from_bundle).expanduser().read_bytes(), passphrase=args.bundle_passphrase) if args.from_bundle else None
+            b_in = _read_cli_bundle(args.from_bundle, args.bundle_passphrase) if args.from_bundle else None
             rep = run_cookie_migration(
                 arc_path=args.arc,
                 zen_path=args.zen,
@@ -20569,7 +21103,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ext_e = [x.strip() for item in args.extension for x in item.split(",") if x.strip()]
             inc_ext_e = bool(args.include_extensions or args.only_extensions or ext_e)
             if args.from_bundle:
-                b_in_exp = deserialize_session_bundle_bytes(Path(args.from_bundle).expanduser().read_bytes(), passphrase=args.bundle_passphrase)
+                b_in_exp = _read_cli_bundle(args.from_bundle, args.bundle_passphrase)
                 sel_bds_e: Optional[List[str]] = None
                 if domains_e or excl_e or args.only_auth_sites or args.skip_trackers:
                     cat_e = scan_any_site_catalog(None, source_profile_filters=args.arc_profile, bundle_data=b_in_exp)

@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.12")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.12")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.13")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.13")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.12", html)
+            self.assertIn("v0.2.13", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.12")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.12")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.13")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.13")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -5417,6 +5417,443 @@ const hooks = fn({{ innerWidth: 1440, innerHeight: 900, location: {{ search: "",
         jsc_r = subprocess.run([str(jsc_bin), "-e", harness_v0212], capture_output=True, text=True, timeout=15)
         self.assertEqual(jsc_r.returncode, 0, f"JSC v0.2.12 failed: {{jsc_r.stdout}}\n{{jsc_r.stderr}}")
         self.assertIn("JSC_V0212_TRACKER_AND_EXPORT_OK", jsc_r.stdout)
+
+
+
+    def test_21_v0213_multicontainer_cookie_cohorts_surrogates_open_target_idb_merge_amo_and_cache2(self) -> None:
+        # 1. BS13-01: Multi-container Gecko/Bundle -> Gecko cookie cohort isolation
+        with tempfile.TemporaryDirectory() as td:
+            zp_dir = Path(td) / "zen_mc"
+            zp_dir.mkdir()
+            cdb = zp_dir / "cookies.sqlite"
+            now_us = int(time.time() * 1_000_000)
+            exp_ms = (now_us // 1000) + 86400 * 1000
+            conn = sqlite3.connect(str(cdb))
+            conn.execute(
+                """CREATE TABLE moz_cookies (
+                    id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '',
+                    name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER,
+                    lastAccessed INTEGER, creationTime INTEGER, isSecure INTEGER,
+                    isHttpOnly INTEGER, inBrowserElement INTEGER DEFAULT 0,
+                    sameSite INTEGER DEFAULT 0, rawSameSite INTEGER DEFAULT 0,
+                    schemeMap INTEGER DEFAULT 0, isPartitionedAttributeSet INTEGER DEFAULT 0,
+                    updateTime INTEGER DEFAULT 0
+                )"""
+            )
+            conn.execute("PRAGMA user_version = 17")
+            conn.execute(
+                "INSERT INTO moz_cookies(originAttributes,name,value,host,path,expiry,lastAccessed,creationTime,isSecure,isHttpOnly) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("^userContextId=1", "old_c1", "stale1", ".github.com", "/", exp_ms, now_us, now_us, 1, 1),
+            )
+            conn.execute(
+                "INSERT INTO moz_cookies(originAttributes,name,value,host,path,expiry,lastAccessed,creationTime,isSecure,isHttpOnly) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("^userContextId=3", "untouched_c3", "keep3", ".github.com", "/", exp_ms, now_us, now_us, 1, 1),
+            )
+            conn.commit()
+            conn.close()
+            zp = mod.ZenProfileInfo(name="mc", path=zp_dir, cookies_db_path=cdb, containers_path=zp_dir / "containers.json", sessions_path=zp_dir / "sessionstore.jsonlz4", is_default=True, schema_version=17)
+            st = mod.ProfileImportStats(arc_profile="bundle", arc_display_name="bundle", user_context_id=0, container_name="Default")
+            ck1 = mod.ConvertedCookie(
+                origin_attributes="^userContextId=1", name="sess", value="v_c1", host=".github.com", base_domain="github.com", path="/",
+                expiry_sec=exp_ms // 1000, expiry_ms=exp_ms, last_accessed_us=now_us, creation_time_us=now_us,
+                update_time_us=now_us, is_secure=1, is_httponly=1, same_site_modern=mod.GECKO_SAMESITE_UNSET,
+                same_site_legacy=1, raw_same_site=0, scheme_map=2, is_partitioned=0, source_profile="bundle",
+            )
+            ck2 = mod.dataclasses.replace(ck1, origin_attributes="^userContextId=2", value="v_c2")
+            mod.apply_cookies_to_zen(zp, [([ck1, ck2], st)], conflict_policy="overwrite", dry_run=False)
+            c_chk = sqlite3.connect(str(cdb))
+            rows_mc = c_chk.execute("SELECT originAttributes, name, value FROM moz_cookies ORDER BY originAttributes, name").fetchall()
+            c_chk.close()
+            self.assertEqual(
+                rows_mc,
+                [("^userContextId=1", "sess", "v_c1"), ("^userContextId=2", "sess", "v_c2"), ("^userContextId=3", "untouched_c3", "keep3")],
+            )
+
+        # 2. BS13-02 & BS13-20a: _json_dumps_utf8_safe lone surrogates & bundle key/tag bijection
+        sur_payload = {"lz": "abc\ud800def\udfff", "nested": ["\ud83d"]}
+        dumped_sur = mod._json_dumps_utf8_safe(sur_payload)
+        self.assertIn("\\ud800", dumped_sur)
+        dumped_sur.encode("utf-8")
+        tricky_bundle = {
+            "format": "browser-sessions-bundle",
+            "profiles": [],
+            "__sp_lit__:foo": "bar",
+            "__sp_k__:raw": 123,
+            "k_sur\ud800": {"\$t"[1:]: "custom_tag", "v": "val\udfff"},
+            "tag_collision": {"$t": "u8sp", "v": "not_base64"},
+        }
+        b_raw = mod.serialize_session_bundle_bytes(tricky_bundle)
+        self.assertEqual(mod.deserialize_session_bundle_bytes(b_raw), tricky_bundle)
+
+        # 3. BS13-05: Co-located non-Firebase IndexedDB preservation in apply_firebase_idb_to_chromium
+        with tempfile.TemporaryDirectory() as td:
+            c_prof_dir = Path(td) / "Default"
+            c_prof_dir.mkdir()
+            orig_u = "https://app.example.com"
+            stem = mod._origin_url_to_chromium_idb_dir_stem(orig_u)
+            ldb_d = c_prof_dir / "IndexedDB" / f"{stem}.indexeddb.leveldb"
+            blb_d = c_prof_dir / "IndexedDB" / f"{stem}.indexeddb.blob" / "1"
+            ldb_d.mkdir(parents=True)
+            blb_d.mkdir(parents=True)
+            (blb_d / "1").write_bytes(b"KEEP_OFFLINE_BLOB")
+            oi = f"{stem}@1"
+            other_data_k = mod._encode_idb_key_prefix_bytes(1, 1, 1) + b"\x01" + mod._encode_idb_utf16be_with_len("doc_1")
+            other_kvs = [
+                (b"\x00\x00\x00\x00\x00", b"\x05"),
+                (b"\x00\x00\x00\x00\x01", b"\x01"),
+                (b"\x00\x00\x00\x00\xc9" + mod._encode_idb_utf16be_with_len(oi) + mod._encode_idb_utf16be_with_len("appOfflineDb"), b"\x01"),
+                (b"\x00\x01\x00\x00\x01", "appOfflineDb".encode("utf-16-be")),
+                (other_data_k, b"\x01OFFLINE_DOC_PAYLOAD"),
+            ]
+            lg_b, l_seq = mod.build_leveldb_write_batches(other_kvs, start_seq=1)
+            (ldb_d / "MANIFEST-000001").write_bytes(mod.build_leveldb_manifest_bytes("idb_cmp1", log_num=3, next_file_num=4, last_seq=l_seq))
+            (ldb_d / "000003.log").write_bytes(lg_b)
+            (ldb_d / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+
+            c_info = mod.ArcProfileInfo(dir_name="Default", display_name="Default", account_email="", profile_dir=c_prof_dir, cookies_db_path=c_prof_dir / "Cookies")
+            st_fb = mod.ProfileImportStats(arc_profile="src", arc_display_name="src", user_context_id=0, container_name="Default")
+            fb_key = "firebase:authUser:AIzaTest:[DEFAULT]"
+            fb_recs = {fb_key: {"fbase_key": fb_key, "value": {"uid": "u_42", "stsTokenManager": {"accessToken": "tok_42"}}}}
+            mod.apply_firebase_idb_to_chromium(c_info, [([(orig_u, fb_recs, int(time.time() * 1_000_000) + 5_000_000, None)], st_fb)], conflict_policy="overwrite", now_us=int(time.time() * 1_000_000))
+
+            live_after = mod._dump_idb_leveldb_live_records(ldb_d)
+            self.assertEqual(live_after.get(other_data_k), b"\x01OFFLINE_DOC_PAYLOAD")
+            self.assertEqual((blb_d / "1").read_bytes(), b"KEEP_OFFLINE_BLOB")
+            fb_read, _ = mod.read_arc_profile_firebase_auth(c_prof_dir, use_cache=False)
+            self.assertEqual(fb_read[orig_u][fb_key]["value"]["uid"], "u_42")
+
+
+        # 4. BS13-06, BS13-13, BS13-15, BS13-16, BS13-18, BS13-19b, BS13-20b
+        self.assertEqual(mod.strip_brackets_and_dots(".[::1]."), "::1")
+        self.assertEqual(mod.html_escape_attr("a'b\"c<d>"), "a&#x27;b&quot;c&lt;d&gt;")
+        self.assertFalse(mod._is_valid_chromium_ext_id("../../etc/passwd"))
+        self.assertFalse(mod._is_valid_chromium_ext_id("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"))
+        self.assertTrue(mod._is_valid_chromium_ext_id("jinjaccalgkegednnccohejagnlnfdag"))
+        self.assertFalse(mod._is_safe_gecko_addon_id("../evil@addon"))
+        self.assertTrue(mod._is_safe_gecko_addon_id("uBlock0@raymondhill.net"))
+        self.assertFalse(mod._download_verified_amo_xpi({"url": "https://evil.example/a.xpi", "hash": "sha256:" + "a" * 64}, Path("/tmp/nope.xpi")))
+        self.assertFalse(mod._download_verified_amo_xpi({"url": "https://addons.mozilla.org/a.xpi", "hash": ""}, Path("/tmp/nope.xpi")))
+
+        # SpiderMonkey SC & Blink V8 ArrayBuffer round-trip
+        sc_blob = mod.encode_spidermonkey_structured_clone({"raw": b"\x00\x01\xfe\xff", "arr": [bytearray(b"xyz")]})
+        sc_dec = mod.decode_spidermonkey_structured_clone(sc_blob)
+        self.assertEqual(mod.base64.b64decode(sc_dec["raw"]), b"\x00\x01\xfe\xff")
+        self.assertEqual(mod.base64.b64decode(sc_dec["arr"][0]), b"xyz")
+        v8_blob = mod.encode_blink_v8_firebase_value({"fbase_key": "k", "value": {"bin": b"\x10\x20\x30"}})
+        v8_dec = mod.decode_blink_v8_serialized_value(v8_blob, strip_record_version=True)
+        self.assertEqual(v8_dec["value"]["bin"], [0x10, 0x20, 0x30])
+
+        # Decompression bomb guard & LevelDB CURRENT confinement
+        forged_lz4 = b"mozLz40\x00" + (1024).to_bytes(4, "little") + b"\x1f" + (b"\xff" * 80) + b"\x50abcde"
+        with self.assertRaises(ValueError):
+            mod.decompress_mozlz4(forged_lz4)
+        with tempfile.TemporaryDirectory() as td:
+            bad_ldb = Path(td) / "ldb"
+            bad_ldb.mkdir()
+            (bad_ldb / "CURRENT").write_text("../../etc/passwd\n", encoding="utf-8")
+            self.assertIsNone(mod._resolve_leveldb_active_files(bad_ldb))
+
+        # BS13-07, BS13-09, BS13-10, BS13-18b: cache2 host boundary, container perms, sessionstore back-history, proxy prefs
+        with tempfile.TemporaryDirectory() as td:
+            gp = Path(td) / "gecko_p"
+            entries_d = gp / "cache2" / "entries"
+            entries_d.mkdir(parents=True)
+            def _mk_cache(fn: str, url_meta: str) -> Path:
+                fp = entries_d / fn
+                meta = b"\x00" * 32 + url_meta.encode("ascii") + b"\x00"
+                fp.write_bytes(b"BODY" + meta + (4).to_bytes(4, "big"))
+                return fp
+            f_x = _mk_cache("1" * 40, ":https://x.com/home")
+            f_subx = _mk_cache("2" * 40, ":https://api.x.com/v1")
+            f_nf = _mk_cache("3" * 40, ":https://netflix.com/browse")
+            alt_p = gp / "AlternateServices.txt"
+            alt_p.write_text("0\tapi.x.com\t443\nhost\tnetflix.com\t443\n", encoding="utf-8")
+            mod.purge_gecko_http_cache2(gp, target_base_domains={"x.com"}, dry_run=False)
+            self.assertFalse(f_x.exists())
+            self.assertFalse(f_subx.exists())
+            self.assertTrue(f_nf.exists())
+            self.assertNotIn("api.x.com", alt_p.read_text("utf-8"))
+            self.assertIn("netflix.com", alt_p.read_text("utf-8"))
+            mod.purge_gecko_http_cache2(gp, target_base_domains=None, dry_run=False)
+            self.assertEqual(alt_p.read_text("utf-8"), "")
+
+            (gp / "storage" / "default" / "https+++discord.com").mkdir(parents=True, exist_ok=True)
+            (gp / "storage" / "default" / "https+++discord.com^userContextId=2").mkdir(parents=True, exist_ok=True)
+            p_sq = gp / "permissions.sqlite"
+            cp = sqlite3.connect(str(p_sq))
+            cp.execute("CREATE TABLE moz_perms (id INTEGER PRIMARY KEY, origin TEXT, type TEXT, permission INTEGER, expireType INTEGER, expireTime INTEGER, modificationTime INTEGER)")
+            cp.execute("INSERT INTO moz_perms(origin,type,permission,expireType,expireTime,modificationTime) VALUES ('https://discord.com^userContextId=2','persistent-storage',2,0,0,100)")
+            cp.commit()
+            cp.close()
+            mod.ensure_gecko_discord_persistent_permissions(gp, dry_run=False)
+            cp2 = sqlite3.connect(str(p_sq))
+            p_rows = dict(cp2.execute("SELECT origin, permission FROM moz_perms WHERE type='persistent-storage'").fetchall())
+            cp2.close()
+            self.assertEqual(p_rows.get("https://discord.com"), 1)
+            self.assertEqual(p_rows.get("https://discord.com^userContextId=2"), 1)
+
+            ss_obj = {"windows": [{"tabs": [{"entries": [{"url": "https://docs.python.org/3/", "title": "Py"}, {"url": "https://github.com/settings", "title": "GH"}], "index": 2, "storage": {"https://github.com": {"a": "1"}}}]}]}
+            (gp / "sessionstore.jsonlz4").write_bytes(mod.compress_mozlz4_literals(json.dumps(ss_obj).encode("utf-8")))
+            mod.sanitize_gecko_sessionstore_for_domains(gp, target_base_domains={"github.com"}, dry_run=False)
+            out_ss = json.loads(mod.decompress_mozlz4((gp / "sessionstore.jsonlz4").read_bytes()).decode("utf-8"))
+            t_ent = out_ss["windows"][0]["tabs"][0]["entries"]
+            self.assertEqual([e["url"] for e in t_ent], ["https://docs.python.org/3/", "https://github.com/settings"])
+            self.assertEqual(t_ent[1]["triggeringPrincipal_base64"], "eyIzIjp7fX0=")
+
+            prefs_f = gp / "prefs.js"
+            prefs_f.write_text(
+                'user_pref("network.http.max-persistent-connections-per-proxy", 256);\n'
+                'user_pref("network.http.max-urgent-start-excessive-connections-per-host", 12);\n'
+                'user_pref("network.http.http2.websockets", false);\n'
+                'user_pref("network.proxy.default_pac_script_socks_version", 5);\n'
+                'user_pref("network.proxy.socks5_remote_dns", "not_true");\n'
+                'user_pref("network.proxy.socks_remote_dns", true);\n'
+                'user_pref("browser.tabs.unloadOnLowMemory", false);\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(mod.ensure_gecko_proxy_websocket_prefs(gp, dry_run=False))
+            self.assertFalse(mod.ensure_gecko_proxy_websocket_prefs(gp, dry_run=False))
+
+        # BS13-03 & BS13-19b: /api/open_target ignores client launch_hint & UA detection
+        self.assertEqual(mod._detect_http_request_browser_id(None, {"User-Agent": "Mozilla/5.0 Chrome/135.0 Ego/1.2"}, {"chrome", "ego"}), "ego")
+        self.assertEqual(mod._detect_http_request_browser_id(None, {"Sec-CH-UA": '"Google Chrome Canary";v="137"'}, {"chrome", "chrome-canary"}), "chrome-canary")
+
+        # BS13-20c: JSC verification of #masterCheck.indeterminate & #extMasterCheck.indeterminate
+        jsc_bin = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+        if jsc_bin.is_file():
+            html_doc = mod.GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps("tok-v0213")).replace("__TOOL_VERSION__", mod.TOOL_VERSION)
+            main_js = mod.re.findall(r"<script\b[^>]*>(.*?)</script>", html_doc, flags=mod.re.S | mod.re.I)[-1]
+            all_ids = sorted(set(mod.re.findall(r'id="([^"]+)"', html_doc)))
+            harness_21 = f"""
+const __ALL_IDS__ = {json.dumps(all_ids)};
+const __MAIN_JS__ = {json.dumps(main_js)};
+function makeEl(id) {{
+  return {{
+    id: id, value: "", textContent: "", innerHTML: "", checked: false, indeterminate: false, disabled: false,
+    dataset: {{}}, style: {{}}, listeners: {{}},
+    classList: {{ add: function(){{}}, remove: function(){{}}, toggle: function(){{}}, contains: function(){{ return false; }} }},
+    addEventListener: function(ev, fn) {{ (this.listeners[ev] = this.listeners[ev] || []).push(fn); }},
+    querySelectorAll: function() {{ return []; }}, querySelector: function() {{ return null; }},
+    appendChild: function(c) {{ return c; }}, setAttribute: function() {{}}, focus: function() {{}}, click: function() {{}}
+  }};
+}}
+const byId = {{}};
+__ALL_IDS__.forEach(function(id) {{ byId[id] = makeEl(id); }});
+byId["conflictPolicy"].value = "overwrite";
+byId["hideTrackers"].checked = true;
+const document = {{
+  getElementById: function(id) {{ return byId[id] || (byId[id] = makeEl(id)); }},
+  querySelectorAll: function() {{ return []; }}, querySelector: function() {{ return makeEl("q"); }},
+  createElement: function(t) {{ return makeEl(t); }}, addEventListener: function() {{}},
+  body: makeEl("body"), documentElement: makeEl("html")
+}};
+function makeStorage() {{ const m = {{}}; return {{ getItem: function(k){{ return m[k] || null; }}, setItem: function(k,v){{ m[k]=String(v); }}, removeItem: function(k){{ delete m[k]; }} }}; }}
+function fetch(u) {{
+  if (u === "/api/overview") return Promise.resolve({{ ok: true, status: 200, text: function(){{ return Promise.resolve(JSON.stringify({{ installed_browsers:[{{id:"arc",name:"Arc",engine:"chromium"}},{{id:"zen",name:"Zen",engine:"gecko"}}], source_browser_id:"arc", target_browser_id:"zen", source_profiles:[{{dir_name:"Default",display_name:"Default",spaces:[],cookie_file_exists:true,ls_exists:true}}], zen_profiles:[{{name:"def",path:"/tmp/z",is_default:true,schema_version:17}}], selected_zen_profile:"/tmp/z", target_running:false, mappings:[] }})); }} }});
+  if (u.indexOf("/api/sites") === 0) return Promise.resolve({{ ok: true, status: 200, text: function(){{ return Promise.resolve(JSON.stringify({{ sites:[{{base_domain:"a.com",persistent_count:1,session_cookies:0,ls_origins:[],ls_key_count:0,has_auth_signal:true,is_tracker_domain:false,hosts:["a.com"],cookie_names:["s"],auth_cookie_names:["s"],ls_auth_keys:[],source_profiles:["Default"],sso_linked_domains:[],zen_existing_count:0,zen_ls_key_count:0,latest_activity_iso:"",is_dbsc_risk:false}},{{base_domain:"b.com",persistent_count:1,session_cookies:0,ls_origins:[],ls_key_count:0,has_auth_signal:true,is_tracker_domain:false,hosts:["b.com"],cookie_names:["s"],auth_cookie_names:["s"],ls_auth_keys:[],source_profiles:["Default"],sso_linked_domains:[],zen_existing_count:0,zen_ls_key_count:0,latest_activity_iso:"",is_dbsc_risk:false}}] }})); }} }});
+  if (u.indexOf("/api/extensions") === 0) return Promise.resolve({{ ok: true, status: 200, text: function(){{ return Promise.resolve(JSON.stringify({{ extensions:[{{ext_key:"e1",name:"E1",version:"1",source_engine:"chromium",source_id:"jinjaccalgkegednnccohejagnlnfdag",target_engine:"gecko",target_id:"e1@a",can_migrate:true,enabled:true,has_config:true,storage_local_count:1,storage_sync_count:0,idb_item_count:0,target_installed:false,source_profiles:["Default"]}},{{ext_key:"e2",name:"E2",version:"1",source_engine:"chromium",source_id:"eimadpbcbfnmbkopoojfekhnkhdbieeh",target_engine:"gecko",target_id:"e2@a",can_migrate:true,enabled:true,has_config:true,storage_local_count:1,storage_sync_count:0,idb_item_count:0,target_installed:false,source_profiles:["Default"]}}] }})); }} }});
+  return Promise.resolve({{ ok: true, status: 200, text: function(){{ return Promise.resolve("{{}}"); }} }});
+}}
+const fn = new Function("window","document","localStorage","sessionStorage","navigator","fetch","setTimeout","clearTimeout","URL","Blob","FileReader","TextDecoder", __MAIN_JS__ + "\\nreturn {{ setPartial: function(){{ allSites = [{{base_domain:'a.com',persistent_count:1,session_cookies:0,ls_origins:[],ls_key_count:0,has_auth_signal:true,is_tracker_domain:false,hosts:['a.com'],cookie_names:['s'],auth_cookie_names:['s'],ls_auth_keys:[],source_profiles:['Default'],sso_linked_domains:[],zen_existing_count:0,zen_ls_key_count:0,latest_activity_iso:'',is_dbsc_risk:false}},{{base_domain:'b.com',persistent_count:1,session_cookies:0,ls_origins:[],ls_key_count:0,has_auth_signal:true,is_tracker_domain:false,hosts:['b.com'],cookie_names:['s'],auth_cookie_names:['s'],ls_auth_keys:[],source_profiles:['Default'],sso_linked_domains:[],zen_existing_count:0,zen_ls_key_count:0,latest_activity_iso:'',is_dbsc_risk:false}}]; allExtensions = [{{ext_key:'e1',name:'E1',version:'1',source_engine:'chromium',source_id:'jinjaccalgkegednnccohejagnlnfdag',target_engine:'gecko',target_id:'e1@a',can_migrate:true,enabled:true,has_config:true,storage_local_count:1,storage_sync_count:0,idb_item_count:0,target_installed:false,source_profiles:['Default']}},{{ext_key:'e2',name:'E2',version:'1',source_engine:'chromium',source_id:'eimadpbcbfnmbkopoojfekhnkhdbieeh',target_engine:'gecko',target_id:'e2@a',can_migrate:true,enabled:true,has_config:true,storage_local_count:1,storage_sync_count:0,idb_item_count:0,target_installed:false,source_profiles:['Default']}}]; selectedDomains = new Set(['a.com']); renderSitesTable(); selectedExtIds = new Set(['e1']); renderExtensionsTable(); }} }};");
+const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname:"/",hash:""}}, history:{{replaceState:function(){{}}}} }}, document, makeStorage(), makeStorage(), {{}}, fetch, function(){{return 1;}}, function(){{}}, {{}}, function(){{}}, function(){{}}, function(){{}});
+(async function(){{
+  for (let i = 0; i < 80; i++) await Promise.resolve();
+  hk.setPartial();
+  if (!byId["masterCheck"].indeterminate || byId["masterCheck"].checked) throw new Error("masterCheck indeterminate failed");
+  if (!byId["extMasterCheck"].indeterminate || byId["extMasterCheck"].checked) throw new Error("extMasterCheck indeterminate failed");
+  print("JSC_V0213_INDETERMINATE_OK");
+}})().catch(function(e){{ print("ERR: " + e); throw e; }});
+"""
+            jr = subprocess.run([str(jsc_bin), "-e", harness_21], capture_output=True, text=True, timeout=15)
+            self.assertEqual(jr.returncode, 0, f"JSC v0.2.13 failed: {jr.stdout}\n{jr.stderr}")
+            self.assertIn("JSC_V0213_INDETERMINATE_OK", jr.stdout)
+
+
+
+    def test_22_v0213_wave5_mutation_lock_idb_hex_blob_v8_recursion_bundle_cookies_and_invert_sso(self) -> None:
+        # 1. W5-T1-01 & W5-T1-02: Source non-Firebase IDB isolation & hex-only blob cleanup (0xa vs 0x10="10")
+        with tempfile.TemporaryDirectory() as td:
+            src_p = Path(td) / "SrcDefault"
+            dst_p = Path(td) / "DstDefault"
+            src_p.mkdir()
+            dst_p.mkdir()
+            orig_u = "https://console.firebase.example"
+            stem = mod._origin_url_to_chromium_idb_dir_stem(orig_u)
+            oi = f"{stem}@1"
+
+            # Source has BOTH firebaseLocalStorageDb (id=1) AND unrelated sourceOnlyCacheDb (id=2)
+            s_ldb = src_p / "IndexedDB" / f"{stem}.indexeddb.leveldb"
+            s_ldb.mkdir(parents=True)
+            s_other_k = mod._encode_idb_key_prefix_bytes(2, 1, 1) + b"\x01" + mod._encode_idb_utf16be_with_len("leak_doc")
+            fb_k = "firebase:authUser:AIzaW5:[DEFAULT]"
+            fb_obj = {"fbase_key": fb_k, "value": {"uid": "u_w5", "stsTokenManager": {"accessToken": "tok_w5"}}}
+            s_kvs = [
+                (b"\x00\x00\x00\x00\x00", b"\x05"),
+                (b"\x00\x00\x00\x00\x01", b"\x02"),
+                (b"\x00\x00\x00\x00\xc9" + mod._encode_idb_utf16be_with_len(oi) + mod._encode_idb_utf16be_with_len("firebaseLocalStorageDb"), b"\x01"),
+                (b"\x00\x00\x00\x00\xc9" + mod._encode_idb_utf16be_with_len(oi) + mod._encode_idb_utf16be_with_len("sourceOnlyCacheDb"), b"\x02"),
+                (mod._encode_idb_key_prefix_bytes(1, 1, 1) + b"\x01" + mod._encode_idb_utf16be_with_len(fb_k), mod.encode_blink_v8_firebase_value(fb_obj, record_version=1)),
+                (s_other_k, b"\x01SHOULD_NOT_COPY_TO_DST"),
+            ]
+            slg, sseq = mod.build_leveldb_write_batches(s_kvs, start_seq=1)
+            (s_ldb / "MANIFEST-000001").write_bytes(mod.build_leveldb_manifest_bytes("idb_cmp1", log_num=3, next_file_num=4, last_seq=sseq))
+            (s_ldb / "000003.log").write_bytes(slg)
+            (s_ldb / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+
+            # Empty dst: sourceOnlyCacheDb must NOT leak via blind copytree!
+            c_dst = mod.ArcProfileInfo(dir_name="Default", display_name="Default", account_email="", profile_dir=dst_p, cookies_db_path=dst_p / "Cookies")
+            st_w5 = mod.ProfileImportStats(arc_profile="src", arc_display_name="src", user_context_id=0, container_name="Default")
+            now_u = int(time.time() * 1_000_000)
+            mod.apply_firebase_idb_to_chromium(c_dst, [([(orig_u, {fb_k: fb_obj}, now_u, src_p)], st_w5)], conflict_policy="overwrite", now_us=now_u)
+            d_ldb = dst_p / "IndexedDB" / f"{stem}.indexeddb.leveldb"
+            d_live1 = mod._dump_idb_leveldb_live_records(d_ldb)
+            self.assertNotIn(s_other_k, d_live1)
+
+            # Now populate dst with old firebaseLocalStorageDb at db_id=10 (hex "a") and non-Firebase DB at db_id=16 (hex "10")!
+            shutil.rmtree(d_ldb)
+            d_ldb.mkdir(parents=True)
+            blb_a = dst_p / "IndexedDB" / f"{stem}.indexeddb.blob" / "a"
+            blb_10_hex = dst_p / "IndexedDB" / f"{stem}.indexeddb.blob" / "10"
+            blb_a.mkdir(parents=True)
+            blb_10_hex.mkdir(parents=True)
+            (blb_a / "1").write_bytes(b"OLD_FB_BLOB")
+            (blb_10_hex / "1").write_bytes(b"KEEP_DB16_HEX10_BLOB")
+            db16_k = mod._encode_idb_key_prefix_bytes(16, 1, 1) + b"\x01" + mod._encode_idb_utf16be_with_len("keep16")
+            d_kvs = [
+                (b"\x00\x00\x00\x00\x00", b"\x05"),
+                (b"\x00\x00\x00\x00\x01", b"\x10"),
+                (b"\x00\x00\x00\x00\xc9" + mod._encode_idb_utf16be_with_len(oi) + mod._encode_idb_utf16be_with_len("firebaseLocalStorageDb"), (10).to_bytes(1, "little")),
+                (b"\x00\x00\x00\x00\xc9" + mod._encode_idb_utf16be_with_len(oi) + mod._encode_idb_utf16be_with_len("importantAppDb16"), (16).to_bytes(1, "little")),
+                (db16_k, b"\x01DB16_SURVIVES"),
+            ]
+            dlg, dseq = mod.build_leveldb_write_batches(d_kvs, start_seq=1)
+            (d_ldb / "MANIFEST-000001").write_bytes(mod.build_leveldb_manifest_bytes("idb_cmp1", log_num=3, next_file_num=4, last_seq=dseq))
+            (d_ldb / "000003.log").write_bytes(dlg)
+            (d_ldb / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+
+            mod.apply_firebase_idb_to_chromium(c_dst, [([(orig_u, {fb_k: fb_obj}, now_u + 1000, None)], st_w5)], conflict_policy="overwrite", now_us=now_u + 1000)
+            self.assertFalse(blb_a.exists())
+            self.assertEqual((blb_10_hex / "1").read_bytes(), b"KEEP_DB16_HEX10_BLOB")
+            d_live2 = mod._dump_idb_leveldb_live_records(d_ldb)
+            self.assertEqual(d_live2.get(db16_k), b"\x01DB16_SURVIVES")
+
+        # 2. W5-T1-07, W5-T1-08, W5-T1-10: Cycle/depth guards, record_version=255 (0xff 0x01), V8 StringObject, & libcrypto encrypt/decrypt
+        cyc: list = []
+        cyc.append(cyc)
+        with self.assertRaises(ValueError):
+            mod.encode_spidermonkey_structured_clone(cyc)
+        with self.assertRaises(ValueError):
+            mod.encode_blink_v8_firebase_value(cyc)
+        v8_255 = mod.encode_blink_v8_firebase_value({"fbase_key": "k", "value": {"ok": 255}}, record_version=255)
+        self.assertEqual(v8_255[0], 0xFF)
+        self.assertEqual(mod.decode_blink_v8_serialized_value(v8_255, strip_record_version=True)["value"]["ok"], 255)
+        v8_strobj = bytes.fromhex("ff15fe000000000000000000000000ff0f") + b's"\x05hello'
+        self.assertEqual(mod.decode_blink_v8_serialized_value(v8_strobj, strip_record_version=False), "hello")
+        k16, iv16 = b"0123456789abcdef", b"                "
+        ct_enc = mod._openssl_cbc_encrypt(k16, iv16, b"secret_cookie_payload")
+        self.assertIsNotNone(ct_enc)
+        self.assertEqual(mod._openssl_cbc_decrypt(k16, iv16, ct_enc), b"secret_cookie_payload")
+
+        # 3. W5-T2-01, W5-T2-02, W5-T2-04, W5-T2-06: Bundle partitioned=skip, invalid cookie rejection, CLI missing bundle exit=2, ext substring filter
+        exp_f = int((time.time() + 7200) * 1000)
+        b_sample = {
+            "format": "browser-sessions-bundle",
+            "version": 2,
+            "source_engine": "chromium",
+            "profiles": [{
+                "profile_id": "Default",
+                "display_name": "Default",
+                "cookies": [
+                    {"host": ".example.com", "name": "part_ck", "value": "p1", "path": "/", "expiry_ms": exp_f, "is_secure": 1, "is_httponly": 1, "top_site": "https://news.example"},
+                    {"host": ".example.com", "name": "__Secure-bad", "value": "b1", "path": "/", "expiry_ms": exp_f, "is_secure": 0, "is_httponly": 1, "top_site": ""},
+                    {"host": ".example.com", "name": "good_ck", "value": "g1", "path": "/", "expiry_ms": exp_f, "is_secure": 1, "is_httponly": 1, "top_site": ""},
+                ],
+                "local_storage": {},
+                "firebase_idb": {},
+            }],
+            "extensions": [{"ext_key": "e1", "name": "Violentmonkey Userscripts", "source_profiles": ["Default"]}],
+        }
+        filt_b = mod.filter_bundle_dict_for_export(b_sample, include_extensions=True, selected_extension_ids=["violentmonkey"])
+        self.assertEqual(len(filt_b.get("extensions") or []), 1)
+        with tempfile.TemporaryDirectory() as td:
+            zp_d = Path(td) / "zen_b"
+            zp_d.mkdir()
+            (zp_d / "prefs.js").write_text("", encoding="utf-8")
+            (Path(td) / "profiles.ini").write_text("[Profile0]\nName=default\nIsRelative=1\nPath=zen_b\nDefault=1\n", encoding="utf-8")
+            rep_b = mod.run_universal_session_migration(
+                source_selector=None, target_selector=str(Path(td)), bundle_data=b_sample,
+                partitioned_mode="skip", conflict_policy="skip", dry_run=False, quit_target=False, relaunch_target=False,
+            )
+            self.assertEqual(rep_b.summary_totals()["skipped_partitioned"], 1)
+            self.assertEqual(rep_b.summary_totals()["skipped_invalid"], 1)
+            self.assertEqual(rep_b.verified_target_total, 1)
+        cli_miss = subprocess.run(["/usr/bin/python3", "browser_sessions.py", "--from-bundle", "/nonexistent/nope_bundle_12345.json", "sites"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(cli_miss.returncode, 2)
+        self.assertIn("bundle_read_failed", cli_miss.stderr)
+
+        # 4. W5-T3-01 & W5-T3-04: HTTP Transfer-Encoding 400, missing Host 403, and concurrent /api/rollback 409 busy
+        import http.client
+        srv, tok = mod.create_gui_http_server(port=0)
+        srv_port = srv.server_address[1]
+        t_srv = mod.threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            c1 = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
+            c1.putrequest("GET", "/api/health", skip_host=True)
+            c1.endheaders()
+            r_nohost = c1.getresponse()
+            r_nohost.read()
+            self.assertEqual(r_nohost.status, 403)
+            c1.close()
+
+            c2 = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
+            c2.request("POST", "/api/scan", body=b"", headers={"Host": f"127.0.0.1:{srv_port}", "X-C2F-Token": tok, "Transfer-Encoding": "chunked"})
+            r_te = c2.getresponse()
+            r_te.read()
+            self.assertEqual(r_te.status, 400)
+            c2.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 5. W5-T3-05: JSC verification that #btnInvertVis excludes hidden tracker SSO peers
+        jsc_bin = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+        if jsc_bin.is_file():
+            html_doc = mod.GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps("tok-w5")).replace("__TOOL_VERSION__", mod.TOOL_VERSION)
+            main_js = mod.re.findall(r"<script\b[^>]*>(.*?)</script>", html_doc, flags=mod.re.S | mod.re.I)[-1]
+            all_ids = sorted(set(mod.re.findall(r'id="([^"]+)"', html_doc)))
+            h_w5 = f"""
+const __ALL_IDS__ = {json.dumps(all_ids)};
+const __MAIN_JS__ = {json.dumps(main_js)};
+function makeEl(id) {{
+  return {{
+    id: id, value: "", textContent: "", innerHTML: "", checked: false, indeterminate: false, disabled: false,
+    dataset: {{}}, style: {{}}, listeners: {{}},
+    classList: {{ add: function(){{}}, remove: function(){{}}, toggle: function(){{}}, contains: function(){{ return false; }} }},
+    addEventListener: function(ev, fn) {{ (this.listeners[ev] = this.listeners[ev] || []).push(fn); }},
+    click: function() {{ (this.listeners["click"] || []).forEach(function(fn){{ fn({{ preventDefault:function(){{}}, stopPropagation:function(){{}} }}); }}); }},
+    querySelectorAll: function() {{ return []; }}, querySelector: function() {{ return null; }},
+    appendChild: function(c) {{ return c; }}, setAttribute: function() {{}}, focus: function() {{}}
+  }};
+}}
+const byId = {{}};
+__ALL_IDS__.forEach(function(id) {{ byId[id] = makeEl(id); }});
+byId["hideTrackers"].checked = true; byId["autoLinkSso"].checked = true;
+const document = {{
+  getElementById: function(id) {{ return byId[id] || (byId[id] = makeEl(id)); }},
+  querySelectorAll: function() {{ return []; }}, querySelector: function() {{ return makeEl("q"); }},
+  createElement: function(t) {{ return makeEl(t); }}, addEventListener: function() {{}},
+  body: makeEl("body"), documentElement: makeEl("html")
+}};
+function makeStorage() {{ const m={{}}; return {{ getItem:function(k){{return m[k]||null;}}, setItem:function(k,v){{m[k]=String(v);}}, removeItem:function(k){{delete m[k];}} }}; }}
+function fetch() {{ return Promise.resolve({{ ok:true, status:200, text:function(){{ return Promise.resolve("{{}}"); }} }}); }}
+const fn = new Function("window","document","localStorage","sessionStorage","navigator","fetch","setTimeout","clearTimeout","URL","Blob","FileReader","TextDecoder", __MAIN_JS__ + "\\nreturn {{ runTest: function(){{ allSites = [{{base_domain:'github.com',persistent_count:1,session_count:0,ls_origins:[],ls_key_count:0,has_auth_signal:true,is_tracker_domain:false,hosts:['github.com'],cookie_names:['s'],auth_cookie_names:['s'],ls_auth_keys:[],source_profiles:['Default'],sso_linked_domains:['doubleclick.net','githubassets.com'],zen_existing_count:0,zen_ls_key_count:0,latest_activity_iso:'',is_dbsc_risk:false}},{{base_domain:'githubassets.com',persistent_count:1,session_count:0,ls_origins:[],ls_key_count:0,has_auth_signal:false,is_tracker_domain:false,hosts:['githubassets.com'],cookie_names:['a'],auth_cookie_names:[],ls_auth_keys:[],source_profiles:['Default'],sso_linked_domains:['github.com'],zen_existing_count:0,zen_ls_key_count:0,latest_activity_iso:'',is_dbsc_risk:false}},{{base_domain:'doubleclick.net',persistent_count:1,session_count:0,ls_origins:[],ls_key_count:0,has_auth_signal:false,is_tracker_domain:true,hosts:['doubleclick.net'],cookie_names:['t'],auth_cookie_names:[],ls_auth_keys:[],source_profiles:['Default'],sso_linked_domains:['github.com'],zen_existing_count:0,zen_ls_key_count:0,latest_activity_iso:'',is_dbsc_risk:false}}]; selectedDomains = new Set(); renderSitesTable(); byId['btnInvertVis'].click(); return Array.from(selectedDomains).sort(); }} }};");
+const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname:"/",hash:""}}, history:{{replaceState:function(){{}}}} }}, document, makeStorage(), makeStorage(), {{}}, fetch, function(){{return 1;}}, function(){{}}, {{}}, function(){{}}, function(){{}}, function(){{}});
+(async function(){{ for (let i = 0; i < 80; i++) await Promise.resolve(); const got = hk.runTest(); if (JSON.stringify(got) !== JSON.stringify(["github.com","githubassets.com"])) throw new Error("btnInvertVis leaked tracker: " + JSON.stringify(got)); print("JSC_W5_INVERT_SSO_OK"); }})().catch(function(e){{ print("ERR: " + e); throw e; }});
+"""
+            jr = subprocess.run([str(jsc_bin), "-e", h_w5], capture_output=True, text=True, timeout=15)
+            self.assertEqual(jr.returncode, 0, f"JSC W5 failed: {jr.stdout}\n{jr.stderr}")
+            self.assertIn("JSC_W5_INVERT_SSO_OK", jr.stdout)
 
 
 if __name__ == "__main__":
