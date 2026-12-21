@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
-TOOL_VERSION = "0.2.7"
+TOOL_VERSION = "0.2.8"
 CHROMIUM_EPOCH_OFFSET_US = 11_644_473_600_000_000
 MAX_UNIX_SECONDS = 253_402_300_799  # 9999-12-31T23:59:59Z
 MAX_UNIX_MILLIS = MAX_UNIX_SECONDS * 1000
@@ -15166,7 +15166,10 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
   display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px;
   background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 4px;
   font-size: 11.5px; color: var(--ink-secondary); white-space: nowrap; max-width: 285px; overflow: hidden;
-  margin-left: auto;
+  margin-left: auto; transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.status-badge.is-updating {
+  background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-ink);
 }
 #zenStatusText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-muted); flex-shrink: 0; display: inline-block; }
@@ -15189,6 +15192,8 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 .btn-danger-armed { background: var(--danger-bg); color: var(--danger-ink); border-color: var(--danger-border); }
 .btn-subtle { height: 24px; padding: 0 8px; font-size: 11.5px; color: var(--ink-secondary); background: transparent; border-color: transparent; }
 .btn-subtle:hover:not(:disabled) { color: var(--ink); background: var(--surface-subtle); border-color: var(--border); }
+.btn-subtle.is-active { color: var(--ink); background: var(--surface-subtle); border-color: var(--border-strong); font-weight: 500; }
+#refreshBtn.is-loading .svg-icon { animation: spin 0.65s linear infinite; }
 
 .svg-icon {
   width: 13.5px; height: 13.5px; stroke: currentColor; stroke-width: 1.5;
@@ -15239,7 +15244,8 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
   display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0;
 }
 .strip-title { color: var(--ink-muted); font-size: 11.5px; font-weight: 500; white-space: nowrap; flex-shrink: 0; }
-.profiles-list { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; flex: 1; max-height: 68px; overflow-y: auto; }
+.profiles-list { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; flex: 1; max-height: 68px; overflow-y: auto; transition: opacity 0.12s ease; }
+.profiles-list.is-loading { opacity: 0.52; pointer-events: none; }
 
 .prof-chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px;
@@ -15268,7 +15274,35 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 .check-label:hover { color: var(--ink); }
 .check-label input[type="checkbox"] { margin: 0; width: 13.5px; height: 13.5px; accent-color: var(--ink); cursor: pointer; flex-shrink: 0; }
 
-.inspector-panel { display: flex; flex-direction: column; flex: 1; min-height: 260px; flex-shrink: 1; }
+.inspector-panel { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 260px; flex-shrink: 1; }
+@keyframes catalogProgressSlide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(320%); }
+}
+.catalog-loading-bar {
+  position: relative; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 5px 12px 7px; background: var(--warn-bg); border-bottom: 1px solid var(--warn-border);
+  color: var(--warn-ink); font-size: 11.5px; font-weight: 500; flex-shrink: 0; overflow: hidden;
+}
+.catalog-loading-inner { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+#catalogLoadingText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.catalog-progress-track {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+  background: var(--warn-border); overflow: hidden;
+}
+.catalog-progress-bar {
+  display: block; width: 32%; height: 100%; background: var(--warn-ink);
+  animation: catalogProgressSlide 1.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+.inspector-panel.is-catalog-loading .site-table tbody {
+  opacity: 0.36; pointer-events: none; transition: opacity 0.12s ease;
+}
+.inspector-panel.is-catalog-loading .quick-actions,
+.inspector-panel.is-catalog-loading #masterCheck,
+.inspector-panel.is-catalog-loading #extMasterCheck {
+  opacity: 0.45; pointer-events: none;
+}
+.inspector-panel.is-catalog-loading .seg-count { opacity: 0.55; }
 .inspector-subview { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
 .inspector-bar {
   padding: 7px 12px; display: flex; align-items: center; justify-content: space-between;
@@ -15458,7 +15492,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
           <svg class="svg-icon" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72"/><path d="M13.5 2.5v2.75h-2.75"/>
           </svg>
-          <span>刷新</span>
+          <span id="refreshBtnLabel">刷新</span>
         </button>
         <button type="button" class="btn btn-icon" id="themeToggleBtn" title="切换明暗外观" aria-label="切换明暗外观">
           <svg class="svg-icon icon-sun" viewBox="0 0 16 16" aria-hidden="true">
@@ -15503,7 +15537,8 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
             <span class="field-label">配置</span>
             <select id="zenProfile" aria-label="目标浏览器配置文件"><option value="">正在检测…</option></select>
           </label>
-          <div class="status-badge" id="zenStatusBadge">
+          <div class="status-badge" id="zenStatusBadge" role="status" aria-live="polite">
+            <span class="spinner" id="zenStatusSpinner" hidden></span>
             <span class="status-dot" id="zenStatusDot"></span>
             <span id="zenStatusText">检测中</span>
           </div>
@@ -15517,9 +15552,12 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
         </div>
         <div class="route-tools">
           <input type="file" id="bundleFileInput" accept=".json,.psb" hidden>
-          <button type="button" class="btn btn-subtle" id="loadBundleBtn">加载会话文件…</button>
+          <button type="button" class="btn btn-subtle" id="loadBundleBtn">
+            <span class="spinner" id="spinBundle" hidden></span>
+            <span id="loadBundleBtnLabel">加载会话文件…</span>
+          </button>
           <button type="button" class="btn btn-subtle" id="clearBundleBtn" hidden>切回本地浏览器</button>
-          <button type="button" class="btn btn-subtle" id="toggleMappingBtn">映射详情</button>
+          <button type="button" class="btn btn-subtle" id="toggleMappingBtn" aria-expanded="false">映射详情</button>
         </div>
       </div>
 
@@ -15574,7 +15612,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
       </div>
     </section>
 
-    <section class="panel inspector-panel" aria-label="站点与拓展筛选列表">
+    <section class="panel inspector-panel" id="inspectorPanel" aria-label="站点与拓展筛选列表" aria-busy="false">
       <div class="inspector-bar">
         <div class="inspector-bar-left">
           <div class="segmented view-switcher" id="viewModeTabs" role="tablist">
@@ -15606,6 +15644,14 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
           <input type="checkbox" id="installMissingExt" checked>
           <span>自动安装目标缺失拓展</span>
         </label>
+      </div>
+
+      <div class="catalog-loading-bar" id="catalogLoadingBar" role="status" aria-live="polite" hidden>
+        <div class="catalog-loading-inner">
+          <span class="spinner"></span>
+          <span id="catalogLoadingText">正在同步站点与拓展目录…</span>
+        </div>
+        <div class="catalog-progress-track" aria-hidden="true"><span class="catalog-progress-bar"></span></div>
       </div>
 
       <div class="inspector-subview" id="sitesInspectorWrap">
@@ -15745,7 +15791,10 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
         <strong id="reportTitle">执行报告</strong>
         <div style="display:flex;align-items:center;gap:6px;">
           <button type="button" class="btn btn-subtle" id="openExtGuideBtn" hidden>打开待装拓展引导页</button>
-          <button type="button" class="btn btn-subtle" id="openTargetBtn" hidden>启动目标浏览器</button>
+          <button type="button" class="btn btn-subtle" id="openTargetBtn" hidden>
+            <span class="spinner" id="spinOpenTgt" hidden></span>
+            <span id="openTargetBtnLabel">启动目标浏览器</span>
+          </button>
           <button type="button" class="btn btn-subtle" id="closeReportBtn">收起</button>
         </div>
       </div>
@@ -15760,11 +15809,17 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
         <span class="summary-hint">按住 Shift 点击行可区间连选</span>
       </div>
       <div class="action-cluster">
-        <button type="button" class="btn" id="btnRollback">回滚上次备份</button>
-        <button type="button" class="btn" id="btnExport">导出所选 (.json)</button>
+        <button type="button" class="btn" id="btnRollback">
+          <span class="spinner" id="spinRb" hidden></span>
+          <span id="btnRollbackLabel">回滚上次备份</span>
+        </button>
+        <button type="button" class="btn" id="btnExport">
+          <span class="spinner" id="spinExp" hidden></span>
+          <span id="btnExportLabel">导出所选 (.json)</span>
+        </button>
         <button type="button" class="btn" id="btnDryRun">
           <span class="spinner" id="spinDry" hidden></span>
-          <span>模拟预演</span>
+          <span id="btnDryRunLabel">模拟预演</span>
         </button>
         <button type="button" class="btn btn-primary" id="btnImport">
           <span class="spinner" id="spinImp" hidden></span>
@@ -15786,13 +15841,23 @@ let loadedBundleName = "";
 let currentSourceId = "";
 let lastLocalSourceId = "";
 let currentTargetId = "";
+let desiredSourceId = "";
+let desiredTargetId = "";
 let currentSourceName = "Chromium";
 let currentTargetName = "Firefox";
 let currentViewerId = "";
 let currentTargetRunning = false;
+let catalogOpSeq = 0;
 let scanReqSeq = 0;
 let sitesReqSeq = 0;
 let extsReqSeq = 0;
+let catalogLoading = false;
+let catalogLoadingLocksProfiles = false;
+let catalogLoadingTextVal = "";
+let catalogLoadingBadgeText = "";
+let targetStatusState = "unknown";
+let targetStatusMessage = "检测中";
+let targetStatusTitle = "检测中";
 const CLIENT_BROWSER_HINT = (function() {
   try {
     const brands = (navigator.userAgentData && Array.isArray(navigator.userAgentData.brands))
@@ -15818,8 +15883,11 @@ let visibleExtList = [];
 let lastClickedExtIdx = -1;
 let initializedExtSelection = false;
 let busy = false;
+let activeBusyMode = "none";
 let rollbackArmed = false;
 let rollbackTimer = null;
+let refreshFeedbackTimer = null;
+let refreshJustDone = false;
 
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, function(c) {
@@ -15929,19 +15997,191 @@ function usableCountsForSite(s) {
   return { persistent: persistent, session: session, cookies: cookies, ls: ls, idb: idb, total: cookies + ls + idb };
 }
 
-async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
-  const myScanSeq = ++scanReqSeq;
-  showNotice("", "");
+function cleanOptionDisplayName(rawText) {
+  return String(rawText || "").replace(/\s*\(当前浏览器\)\s*$/, "").trim();
+}
+
+function lookupBrowserLabelById(browserId, fallbackName) {
+  if (!browserId) return fallbackName || "";
+  if (browserId === "__bundle__") {
+    return loadedBundleName ? ("会话包「" + loadedBundleName + "」") : "会话文件";
+  }
+  const ids = ["sourceBrowser", "targetBrowser"];
+  for (let s = 0; s < ids.length; s++) {
+    const el = document.getElementById(ids[s]);
+    if (!el || !el.options) continue;
+    for (let i = 0; i < el.options.length; i++) {
+      if (el.options[i].value === browserId) {
+        return cleanOptionDisplayName(el.options[i].textContent) || fallbackName || browserId;
+      }
+    }
+  }
+  return fallbackName || browserId;
+}
+
+function setSelectValueIfPresent(selectId, val) {
+  if (!val) return false;
+  const el = document.getElementById(selectId);
+  if (!el || !el.options) return false;
+  for (let i = 0; i < el.options.length; i++) {
+    if (el.options[i].value === val) {
+      el.value = val;
+      return true;
+    }
+  }
+  return false;
+}
+
+function syncTargetStatusBadge() {
+  const spin = document.getElementById("zenStatusSpinner");
+  const dot = document.getElementById("zenStatusDot");
+  const stxt = document.getElementById("zenStatusText");
+  const badgeEl = document.getElementById("zenStatusBadge");
+  if (!stxt || !badgeEl) return;
+  if (catalogLoading) {
+    if (spin) spin.hidden = false;
+    if (dot) dot.hidden = true;
+    badgeEl.classList.add("is-updating");
+    stxt.textContent = catalogLoadingBadgeText || "正在同步…";
+    badgeEl.title = catalogLoadingTextVal || stxt.textContent;
+    return;
+  }
+  if (spin) spin.hidden = true;
+  if (dot) {
+    dot.hidden = false;
+    dot.className = "status-dot" + (
+      targetStatusState === "warn" ? " is-warn" :
+      targetStatusState === "ok" ? " is-ok" :
+      targetStatusState === "error" ? " is-danger" : ""
+    );
+  }
+  badgeEl.classList.remove("is-updating");
+  stxt.textContent = targetStatusMessage || "检测中";
+  badgeEl.title = targetStatusTitle || stxt.textContent;
+}
+
+function resetSitesCatalogToError(msg) {
+  allSites = [];
+  visibleList = [];
+  lastClickedIdx = -1;
+  selectedDomains.clear();
+  ["trackerCountLabel", "viewSiteCount", "cnt-all", "cnt-auth", "cnt-ls", "cnt-missing", "cnt-selected"].forEach(function(id) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = "0";
+  });
+  const master = document.getElementById("masterCheck");
+  if (master) master.checked = false;
+  const tbody = document.getElementById("sitesBody");
+  if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + esc(msg) + '</td></tr>';
+  updateSummaryBar();
+}
+
+function resetExtensionsCatalogToError(msg) {
+  allExtensions = [];
+  visibleExtList = [];
+  lastClickedExtIdx = -1;
+  selectedExtIds.clear();
+  ["viewExtCount", "ecnt-all", "ecnt-cfg", "ecnt-missing", "ecnt-enabled", "ecnt-disabled", "ecnt-selected"].forEach(function(id) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = "0";
+  });
+  const master = document.getElementById("extMasterCheck");
+  if (master) master.checked = false;
+  const tbody = document.getElementById("extsBody");
+  if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + esc(msg) + '</td></tr>';
+  updateSummaryBar();
+}
+
+function beginCatalogLoading(opSeq, opts) {
+  const o = opts || {};
+  if (refreshFeedbackTimer) {
+    clearTimeout(refreshFeedbackTimer);
+    refreshFeedbackTimer = null;
+  }
+  refreshJustDone = false;
+  catalogLoading = true;
+  catalogLoadingLocksProfiles = Boolean(o.lockProfiles);
+  catalogLoadingTextVal = o.reason || "正在同步站点与拓展目录…";
+  catalogLoadingBadgeText = o.badgeText || "正在同步…";
+  if (o.dismissReport) {
+    const rp = document.getElementById("reportPanel");
+    if (rp) rp.hidden = true;
+  }
+  if (o.resetRollback) resetRollbackButton();
+  if (o.clearExpanded) {
+    expandedDomains.clear();
+    expandedExtIds.clear();
+  }
+  if (o.resetProfilesStrip) {
+    const strip = document.getElementById("profilesStrip");
+    const mbody = document.getElementById("mappingTableBody");
+    if (strip) strip.innerHTML = '<span class="field-label">' + esc(o.profilesPlaceholder || "正在读取来源配置…") + '</span>';
+    if (mbody) mbody.innerHTML = "";
+  }
+  if (o.resetTargetProfiles) {
+    const zSel = document.getElementById("zenProfile");
+    if (zSel) {
+      zSel.innerHTML = '<option value="" disabled selected>正在读取目标配置…</option>';
+      zSel.title = "正在读取目标配置…";
+    }
+  }
+  syncControlsState();
+}
+
+function endCatalogLoading(opSeq) {
+  if (opSeq !== catalogOpSeq) return;
+  catalogLoading = false;
+  catalogLoadingLocksProfiles = false;
+  catalogLoadingTextVal = "";
+  catalogLoadingBadgeText = "";
+  syncControlsState();
+}
+
+async function reloadProfileCatalogs() {
+  const opSeq = ++catalogOpSeq;
+  sitesReqSeq = opSeq;
+  extsReqSeq = opSeq;
+  beginCatalogLoading(opSeq, {
+    reason: "正在按所选来源配置重新统计站点会话与拓展…",
+    badgeText: "正在重算配置…",
+    lockProfiles: false
+  });
   try {
-    const reqSource = sourceOverride !== undefined ? sourceOverride : (currentSourceId || null);
-    const reqTarget = targetOverride !== undefined ? targetOverride : (currentTargetId || null);
+    await Promise.all([loadSitesCatalog(opSeq, true), loadExtensionsCatalog(opSeq, true)]);
+  } finally {
+    endCatalogLoading(opSeq);
+  }
+}
+
+async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts) {
+  const options = opts || {};
+  const opSeq = ++catalogOpSeq;
+  scanReqSeq = opSeq;
+  sitesReqSeq = opSeq;
+  extsReqSeq = opSeq;
+  if (!options.keepNotice) showNotice("", "");
+  beginCatalogLoading(opSeq, {
+    reason: options.reason || "正在扫描浏览器配置与会话目录…",
+    badgeText: options.badgeText || "正在扫描…",
+    lockProfiles: true,
+    dismissReport: Boolean(options.dismissReport),
+    resetRollback: Boolean(options.resetRollback),
+    clearExpanded: Boolean(options.clearExpanded),
+    resetProfilesStrip: Boolean(options.resetProfilesStrip),
+    profilesPlaceholder: options.profilesPlaceholder,
+    resetTargetProfiles: Boolean(options.resetTargetProfiles)
+  });
+  try {
+    const reqSource = sourceOverride !== undefined ? sourceOverride : (desiredSourceId || currentSourceId || null);
+    const reqTarget = targetOverride !== undefined ? targetOverride : (desiredTargetId || currentTargetId || null);
     const scan = await api("/api/scan", {
       source_browser: loadedBundleData ? null : reqSource,
       target_browser: reqTarget,
       zen_profile: selectedZenPath || null,
-      bundle_data: loadedBundleData
+      bundle_data: loadedBundleData,
+      force_refresh: Boolean(options.forceRefresh)
     });
-    if (myScanSeq !== scanReqSeq) return false;
+    if (opSeq !== catalogOpSeq) return false;
 
     currentViewerId = scan.viewer_browser_id || "";
     currentSourceId = scan.selected_source_id || "";
@@ -15949,6 +16189,8 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       lastLocalSourceId = currentSourceId;
     }
     currentTargetId = scan.selected_target_id || "";
+    desiredSourceId = currentSourceId;
+    desiredTargetId = currentTargetId;
     currentSourceName = scan.selected_source_name || "Chromium";
     currentTargetName = scan.selected_target_name || "Firefox";
 
@@ -16008,7 +16250,6 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
         emptyOpt.selected = true;
         selEl.appendChild(emptyOpt);
       }
-      selEl.disabled = busy;
       syncSelectTitle(selEl);
     }
 
@@ -16034,7 +16275,6 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       pEmpty.selected = true;
       sel.appendChild(pEmpty);
     }
-    sel.disabled = busy;
     syncSelectTitle(sel);
 
     currentTargetRunning = Boolean(scan.zen_running);
@@ -16044,22 +16284,22 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
     document.getElementById("targetColHeader").textContent = currentTargetName + " 状态 / 活跃";
     document.getElementById("extTargetColHeader").textContent = currentTargetName + " 状态 / 来源";
     const openBtn = document.getElementById("openTargetBtn");
-    if (openBtn) {
-      openBtn.textContent = "启动 " + currentTargetName;
-      if (currentTargetRunning) openBtn.hidden = true;
+    const openLbl = document.getElementById("openTargetBtnLabel");
+    if (openLbl && activeBusyMode !== "open_target") {
+      openLbl.textContent = "启动 " + currentTargetName;
+    }
+    if (openBtn && currentTargetRunning) {
+      openBtn.hidden = true;
     }
 
-    const dot = document.getElementById("zenStatusDot");
-    const stxt = document.getElementById("zenStatusText");
-    const badgeEl = document.getElementById("zenStatusBadge");
     if (scan.zen_running) {
-      dot.className = "status-dot is-warn";
-      stxt.textContent = currentTargetName + ((currentViewerId && currentTargetId === currentViewerId) ? " 运行中 · 当前窗口" : " 运行中");
+      targetStatusState = "warn";
+      targetStatusMessage = currentTargetName + ((currentViewerId && currentTargetId === currentViewerId) ? " 运行中 · 当前窗口" : " 运行中");
     } else {
-      dot.className = "status-dot is-ok";
-      stxt.textContent = currentTargetName + " 已关闭";
+      targetStatusState = "ok";
+      targetStatusMessage = currentTargetName + " 已关闭";
     }
-    if (badgeEl) badgeEl.title = stxt.textContent;
+    targetStatusTitle = targetStatusMessage;
 
     const strip = document.getElementById("profilesStrip");
     const mbody = document.getElementById("mappingTableBody");
@@ -16082,8 +16322,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       const cb = lbl.querySelector("input");
       cb.addEventListener("change", function() {
         lbl.classList.toggle("is-checked", cb.checked);
-        loadSitesCatalog();
-        loadExtensionsCatalog();
+        reloadProfileCatalogs();
       });
       strip.appendChild(lbl);
 
@@ -16098,16 +16337,23 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       mbody.appendChild(tr);
     });
 
-    await Promise.all([loadSitesCatalog(), loadExtensionsCatalog()]);
-    return true;
+    catalogLoadingLocksProfiles = false;
+    const srcLabelForLoad = loadedBundleData ? ("会话包「" + loadedBundleName + "」") : currentSourceName;
+    catalogLoadingTextVal = "正在读取 " + srcLabelForLoad + " → " + currentTargetName + " 的站点会话与拓展状态…";
+    catalogLoadingBadgeText = "正在读取列表…";
+    syncControlsState();
+
+    const catRes = await Promise.all([
+      loadSitesCatalog(opSeq, options.clearOnFailure !== false),
+      loadExtensionsCatalog(opSeq, options.clearOnFailure !== false)
+    ]);
+    if (opSeq !== catalogOpSeq) return false;
+    return Boolean(catRes[0] !== false && catRes[1] !== false);
   } catch (err) {
-    if (myScanSeq !== scanReqSeq) return false;
-    const dot = document.getElementById("zenStatusDot");
-    const stxt = document.getElementById("zenStatusText");
-    const badgeEl = document.getElementById("zenStatusBadge");
-    if (dot) dot.className = "status-dot is-danger";
-    if (stxt) stxt.textContent = "检测失败";
-    if (badgeEl) badgeEl.title = (err && err.message) || "检测失败";
+    if (opSeq !== catalogOpSeq) return false;
+    targetStatusState = "error";
+    targetStatusMessage = "检测失败";
+    targetStatusTitle = (err && err.message) || "检测失败";
     ["sourceBrowser", "targetBrowser", "zenProfile"].forEach(function(id) {
       const el = document.getElementById(id);
       if (el && el.options.length === 1 && !el.options[0].value) {
@@ -16115,24 +16361,32 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride) {
       }
     });
     const strip = document.getElementById("profilesStrip");
-    if (strip && !strip.querySelector(".profCheck")) {
-      strip.innerHTML = '<span class="field-label">未能读取来源配置</span>';
+    if (options.clearOnFailure || (strip && !strip.querySelector(".profCheck"))) {
+      if (strip) strip.innerHTML = '<span class="field-label">未能读取来源配置</span>';
+      const mbody = document.getElementById("mappingTableBody");
+      if (mbody) mbody.innerHTML = "";
     }
-    if (!allSites.length) {
-      document.getElementById("sitesBody").innerHTML = '<tr><td colspan="6" class="empty-state">加载失败：请查看上方提示或点击右上角「刷新」重试</td></tr>';
+    if (options.clearOnFailure || !allSites.length) {
+      resetSitesCatalogToError("加载失败：请查看上方提示或点击右上角「刷新」重试");
+    }
+    if (options.clearOnFailure || !allExtensions.length) {
+      resetExtensionsCatalogToError("加载失败：请查看上方提示或点击右上角「刷新」重试");
     }
     showNotice("error", err.message);
     return false;
+  } finally {
+    endCatalogLoading(opSeq);
   }
 }
 
-async function loadSitesCatalog() {
-  const mySitesSeq = ++sitesReqSeq;
+async function loadSitesCatalog(expectedOpSeq, clearOnError) {
+  const mySitesSeq = (expectedOpSeq !== undefined) ? expectedOpSeq : (++sitesReqSeq);
+  sitesReqSeq = mySitesSeq;
   const profs = getCheckedProfiles();
   if (!profs.length) {
     allSites = [];
     renderSitesTable();
-    return;
+    return true;
   }
   try {
     const res = await api("/api/sites", {
@@ -16142,7 +16396,7 @@ async function loadSitesCatalog() {
       arc_profiles: profs,
       bundle_data: loadedBundleData
     });
-    if (mySitesSeq !== sitesReqSeq) return;
+    if (mySitesSeq !== sitesReqSeq || (expectedOpSeq !== undefined && expectedOpSeq !== catalogOpSeq)) return false;
     allSites = res.sites || [];
     const trackerCnt = allSites.filter(function(s) { return s.is_tracker_domain; }).length;
     document.getElementById("trackerCountLabel").textContent = String(trackerCnt);
@@ -16155,13 +16409,15 @@ async function loadSitesCatalog() {
       selectedDomains = new Set(Array.from(selectedDomains).filter(function(d) { return valid.has(d); }));
     }
     renderSitesTable();
+    return true;
   } catch (err) {
-    if (mySitesSeq === sitesReqSeq) {
-      if (!allSites.length) {
-        document.getElementById("sitesBody").innerHTML = '<tr><td colspan="6" class="empty-state">加载站点列表失败：请查看上方提示或点击右上角「刷新」重试</td></tr>';
+    if (mySitesSeq === sitesReqSeq && (expectedOpSeq === undefined || expectedOpSeq === catalogOpSeq)) {
+      if (clearOnError !== false || !allSites.length) {
+        resetSitesCatalogToError("加载站点列表失败：请查看上方提示或点击右上角「刷新」重试");
       }
       showNotice("error", err.message);
     }
+    return false;
   }
 }
 
@@ -16217,7 +16473,11 @@ function renderSitesTable() {
   const master = document.getElementById("masterCheck");
   if (!filtered.length) {
     let emptyMsg = "当前筛选条件下无匹配站点";
-    if (!allSites.length && !loadedBundleData) {
+    const totalProfChips = document.querySelectorAll(".profCheck").length;
+    const checkedProfChips = getCheckedProfiles().length;
+    if (totalProfChips > 0 && checkedProfChips === 0) {
+      emptyMsg = "请至少勾选上方一个「来源配置」以加载对应的站点会话";
+    } else if (!allSites.length && !loadedBundleData) {
       emptyMsg = (currentSourceId && currentSourceId === currentTargetId)
         ? "本地仅检测到一款浏览器，可点击上方「加载会话文件...」导入会话包"
         : "当前来源浏览器暂无可迁移的站点会话，可在左上角切换其他来源浏览器或加载会话文件";
@@ -16383,13 +16643,14 @@ function extConfigTotal(e) {
   return (e.storage_local_count || 0) + (e.storage_sync_count || 0) + (e.ext_ls_count || 0) + (e.idb_item_count || 0);
 }
 
-async function loadExtensionsCatalog() {
-  const myExtsSeq = ++extsReqSeq;
+async function loadExtensionsCatalog(expectedOpSeq, clearOnError) {
+  const myExtsSeq = (expectedOpSeq !== undefined) ? expectedOpSeq : (++extsReqSeq);
+  extsReqSeq = myExtsSeq;
   const profs = getCheckedProfiles();
   if (!profs.length) {
     allExtensions = [];
     renderExtensionsTable();
-    return;
+    return true;
   }
   try {
     const res = await api("/api/extensions", {
@@ -16399,7 +16660,7 @@ async function loadExtensionsCatalog() {
       arc_profiles: profs,
       bundle_data: loadedBundleData
     });
-    if (myExtsSeq !== extsReqSeq) return;
+    if (myExtsSeq !== extsReqSeq || (expectedOpSeq !== undefined && expectedOpSeq !== catalogOpSeq)) return false;
     allExtensions = res.extensions || [];
     if (!initializedExtSelection) {
       selectedExtIds = new Set(
@@ -16411,13 +16672,15 @@ async function loadExtensionsCatalog() {
       selectedExtIds = new Set(Array.from(selectedExtIds).filter(function(k) { return valid.has(k); }));
     }
     renderExtensionsTable();
+    return true;
   } catch (err) {
-    if (myExtsSeq === extsReqSeq) {
-      if (!allExtensions.length) {
-        document.getElementById("extsBody").innerHTML = '<tr><td colspan="6" class="empty-state">加载拓展列表失败：请查看上方提示或点击右上角「刷新」重试</td></tr>';
+    if (myExtsSeq === extsReqSeq && (expectedOpSeq === undefined || expectedOpSeq === catalogOpSeq)) {
+      if (clearOnError !== false || !allExtensions.length) {
+        resetExtensionsCatalogToError("加载拓展列表失败：请查看上方提示或点击右上角「刷新」重试");
       }
       showNotice("error", err.message);
     }
+    return false;
   }
 }
 
@@ -16470,9 +16733,16 @@ function renderExtensionsTable() {
   const tbody = document.getElementById("extsBody");
   const master = document.getElementById("extMasterCheck");
   if (!filtered.length) {
-    const emptyMsg = (!allExtensions.length)
-      ? (loadedBundleData ? "当前会话包中未包含拓展与配置数据（导出时勾选「同步拓展与配置」即可打包）" : "当前来源浏览器未检测到已安装的 WebExtension 拓展")
-      : "当前筛选条件下无匹配拓展";
+    const totalProfChips = document.querySelectorAll(".profCheck").length;
+    const checkedProfChips = getCheckedProfiles().length;
+    let emptyMsg = "当前筛选条件下无匹配拓展";
+    if (totalProfChips > 0 && checkedProfChips === 0) {
+      emptyMsg = "请至少勾选上方一个「来源配置」以加载对应的拓展与配置";
+    } else if (!allExtensions.length) {
+      emptyMsg = loadedBundleData
+        ? "当前会话包中未包含拓展与配置数据（导出时勾选「同步拓展与配置」即可打包）"
+        : "当前来源浏览器未检测到已安装的 WebExtension 拓展";
+    }
     tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + esc(emptyMsg) + '</td></tr>';
     master.checked = false;
     updateSummaryBar();
@@ -16644,10 +16914,14 @@ function updateSummaryBar() {
   } else if (allExtensions.length > 0) {
     summaryStr += " · 拓展同步已关";
   }
-  document.getElementById("selectionSummary").textContent = summaryStr;
+  document.getElementById("selectionSummary").textContent = catalogLoading
+    ? (catalogLoadingTextVal || "正在同步站点与拓展目录…")
+    : summaryStr;
 
   const impLbl = document.getElementById("btnImportLabel");
-  if (siteCnt > 0 && incExt && extCnt > 0) {
+  if (busy && activeBusyMode === "import") {
+    impLbl.textContent = "正在导入…";
+  } else if (siteCnt > 0 && incExt && extCnt > 0) {
     impLbl.textContent = "备份并一键导入 (站点 + 拓展)";
   } else if (siteCnt === 0 && incExt && extCnt > 0) {
     impLbl.textContent = "备份并一键导入所选拓展";
@@ -16656,23 +16930,85 @@ function updateSummaryBar() {
   }
 
   const hasWork = (siteCnt > 0) || (incExt && extCnt > 0);
-  document.getElementById("btnDryRun").disabled = busy || !hasWork;
-  document.getElementById("btnImport").disabled = busy || !hasWork;
-  document.getElementById("btnExport").disabled = busy || !hasWork;
-  document.getElementById("btnRollback").disabled = busy;
+  const lockActions = Boolean(busy || catalogLoading);
+  document.getElementById("btnDryRun").disabled = lockActions || !hasWork;
+  document.getElementById("btnImport").disabled = lockActions || !hasWork;
+  document.getElementById("btnExport").disabled = lockActions || !hasWork;
+  document.getElementById("btnRollback").disabled = lockActions;
+}
+
+function syncControlsState() {
+  const spinMode = busy ? activeBusyMode : "none";
+  document.getElementById("spinDry").hidden = (spinMode !== "dry");
+  document.getElementById("spinImp").hidden = (spinMode !== "import");
+  document.getElementById("spinExp").hidden = (spinMode !== "export");
+  document.getElementById("spinRb").hidden = (spinMode !== "rollback");
+  document.getElementById("spinOpenTgt").hidden = (spinMode !== "open_target");
+  document.getElementById("spinBundle").hidden = (spinMode !== "bundle");
+
+  document.getElementById("btnDryRunLabel").textContent = (spinMode === "dry") ? "正在预演…" : "模拟预演";
+  document.getElementById("btnExportLabel").textContent = (spinMode === "export") ? "正在导出…" : "导出所选 (.json)";
+  if (spinMode === "rollback") {
+    document.getElementById("btnRollbackLabel").textContent = "正在回滚…";
+  } else if (!rollbackArmed) {
+    document.getElementById("btnRollbackLabel").textContent = "回滚上次备份";
+  }
+  const openLbl = document.getElementById("openTargetBtnLabel");
+  if (openLbl) {
+    openLbl.textContent = (spinMode === "open_target") ? "正在启动…" : ("启动 " + currentTargetName);
+  }
+  const bundleLbl = document.getElementById("loadBundleBtnLabel");
+  if (bundleLbl) {
+    bundleLbl.textContent = (spinMode === "bundle") ? "正在加载…" : "加载会话文件…";
+  }
+
+  const refreshBtn = document.getElementById("refreshBtn");
+  const refreshLbl = document.getElementById("refreshBtnLabel");
+  if (refreshBtn) {
+    refreshBtn.classList.toggle("is-loading", Boolean(catalogLoading));
+    refreshBtn.disabled = Boolean(busy);
+  }
+  if (refreshLbl) {
+    refreshLbl.textContent = catalogLoading ? "刷新中…" : (refreshJustDone ? "已刷新" : "刷新");
+  }
+
+  ["sourceBrowser", "targetBrowser", "zenProfile"].forEach(function(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const onlyDisabledPlaceholder = (el.options && el.options.length === 1 && el.options[0].disabled);
+    el.disabled = Boolean(busy || onlyDisabledPlaceholder);
+  });
+  ["swapBrowsersBtn", "loadBundleBtn", "clearBundleBtn", "openTargetBtn"].forEach(function(id) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = Boolean(busy || catalogLoading);
+  });
+  document.querySelectorAll(".profCheck").forEach(function(cb) {
+    cb.disabled = Boolean(busy || (catalogLoading && catalogLoadingLocksProfiles));
+  });
+  const stripEl = document.getElementById("profilesStrip");
+  if (stripEl) {
+    stripEl.classList.toggle("is-loading", Boolean(catalogLoading && catalogLoadingLocksProfiles));
+  }
+  const inspEl = document.getElementById("inspectorPanel");
+  if (inspEl) {
+    inspEl.classList.toggle("is-catalog-loading", Boolean(catalogLoading));
+    inspEl.setAttribute("aria-busy", catalogLoading ? "true" : "false");
+  }
+  const barEl = document.getElementById("catalogLoadingBar");
+  const barTxtEl = document.getElementById("catalogLoadingText");
+  if (barEl) barEl.hidden = !catalogLoading;
+  if (barTxtEl && catalogLoadingTextVal) barTxtEl.textContent = catalogLoadingTextVal;
+
+  syncTargetStatusBadge();
+  updateSummaryBar();
 }
 
 function setBusy(state, mode) {
-  busy = state;
-  const spinMode = (mode === true) ? "dry" : (mode === false ? "import" : (mode || "none"));
-  document.getElementById("spinDry").hidden = !(state && spinMode === "dry");
-  document.getElementById("spinImp").hidden = !(state && spinMode === "import");
-  ["sourceBrowser", "targetBrowser", "zenProfile", "swapBrowsersBtn", "refreshBtn", "loadBundleBtn", "clearBundleBtn"].forEach(function(id) {
-    const el = document.getElementById(id);
-    if (el) el.disabled = Boolean(state);
-  });
-  document.querySelectorAll(".profCheck").forEach(function(cb) { cb.disabled = Boolean(state); });
-  updateSummaryBar();
+  busy = Boolean(state);
+  activeBusyMode = busy
+    ? ((mode === true) ? "dry" : (mode === false ? "import" : (mode || "none")))
+    : "none";
+  syncControlsState();
 }
 
 function confirmTargetQuitIfNeeded(actionText) {
@@ -16726,7 +17062,12 @@ async function pollLiveSelfJobUntilExitOrDone(jobId, fallbackSiteCount) {
       return;
     }
     if (st.kind === "import" && st.report) {
-      await refreshAll(st.target_profile || document.getElementById("zenProfile").value, st.source_browser || currentSourceId || null, st.target_browser || currentTargetId || null);
+      await refreshAll(
+        st.target_profile || document.getElementById("zenProfile").value,
+        st.source_browser || currentSourceId || null,
+        st.target_browser || currentTargetId || null,
+        { reason: "迁移完成，正在同步最新目录状态…", badgeText: "正在同步结果…", keepNotice: true }
+      );
       const tName = st.target_name || currentTargetName;
       const rNote = st.report.target_relaunched ? ("，已自动重启 " + tName) : "";
       const eCnt = st.ext_count || ((st.report.extension_results || []).length);
@@ -16735,7 +17076,12 @@ async function pollLiveSelfJobUntilExitOrDone(jobId, fallbackSiteCount) {
       showNotice("ok", "迁移完成：所选 " + scopeDesc + " 已写入并通过完整性自检" + rNote + "。");
       renderReportPanel(st.report, sCnt, eCnt);
     } else if (st.kind === "rollback") {
-      await refreshAll(st.target_profile || document.getElementById("zenProfile").value, currentSourceId || null, st.target_browser || currentTargetId || null);
+      await refreshAll(
+        st.target_profile || document.getElementById("zenProfile").value,
+        currentSourceId || null,
+        st.target_browser || currentTargetId || null,
+        { reason: "回滚完成，正在同步最新目录状态…", badgeText: "正在同步结果…", keepNotice: true, dismissReport: true }
+      );
       const tName = st.target_name || currentTargetName;
       const rbNote = st.target_relaunched ? ("（已自动重启 " + tName + "）") : "";
       showNotice("ok", "已无损恢复至最近备份: " + (st.restored_from || "") + rbNote);
@@ -16749,7 +17095,7 @@ async function pollLiveSelfJobUntilExitOrDone(jobId, fallbackSiteCount) {
 }
 
 async function executeMigration(dryRun) {
-  if (busy) return;
+  if (busy || catalogLoading) return;
   const profs = getCheckedProfiles();
   if (!profs.length) { showNotice("warn", "请至少勾选一个来源配置。"); return; }
   const chosen = allSites.filter(function(s) {
@@ -16805,7 +17151,13 @@ async function executeMigration(dryRun) {
       return;
     }
     const relaunchNote = (!dryRun && rep.target_relaunched) ? ("，已自动重启 " + tgtLabel) : "";
-    if (!dryRun) await refreshAll(document.getElementById("zenProfile").value);
+    if (!dryRun) {
+      await refreshAll(document.getElementById("zenProfile").value, currentSourceId, currentTargetId, {
+        reason: "写入完成，正在校验并刷新 " + tgtLabel + " 最新收录状态…",
+        badgeText: "正在刷新状态…",
+        keepNotice: true
+      });
+    }
     showNotice("ok", dryRun
       ? ("模拟预演完成：共校验 " + scopeLabel + "，未改动任何目标浏览器本地文件。")
       : ("迁移完成：所选 " + scopeLabel + " 已写入并通过完整性自检" + relaunchNote + "。"));
@@ -16813,7 +17165,7 @@ async function executeMigration(dryRun) {
   } catch (err) {
     showNotice("error", err.message);
   } finally {
-    if (!awaitingSelfRelaunch) setBusy(false, dryRun);
+    if (!awaitingSelfRelaunch) setBusy(false, "none");
   }
 }
 
@@ -16821,23 +17173,26 @@ function resetRollbackButton() {
   rollbackArmed = false;
   if (rollbackTimer) { clearTimeout(rollbackTimer); rollbackTimer = null; }
   const btn = document.getElementById("btnRollback");
-  btn.textContent = "回滚上次备份";
-  btn.classList.remove("btn-danger-armed");
+  const lbl = document.getElementById("btnRollbackLabel");
+  if (lbl && !(busy && activeBusyMode === "rollback")) lbl.textContent = "回滚上次备份";
+  if (btn) btn.classList.remove("btn-danger-armed");
 }
 
 async function handleRollbackClick() {
-  if (busy) return;
+  if (busy || catalogLoading) return;
   if (!rollbackArmed) {
     rollbackArmed = true;
     const btn = document.getElementById("btnRollback");
-    btn.textContent = "再次点击确认回滚";
+    const lbl = document.getElementById("btnRollbackLabel");
+    if (lbl) lbl.textContent = "再次点击确认回滚";
     btn.classList.add("btn-danger-armed");
     rollbackTimer = setTimeout(resetRollbackButton, 4000);
     return;
   }
   resetRollbackButton();
   if (!confirmTargetQuitIfNeeded("回滚上次备份")) return;
-  setBusy(true, "none");
+  setBusy(true, "rollback");
+  showNotice("warn", "正在从最近备份恢复 " + currentTargetName + " 的会话与拓展数据…");
   let awaitingSelfRelaunch = false;
   try {
     const tgtLabel = currentTargetName;
@@ -16853,7 +17208,12 @@ async function handleRollbackClick() {
       return;
     }
     const rbNote = res.target_relaunched ? ("（已自动重启 " + tgtLabel + "）") : "";
-    await refreshAll(document.getElementById("zenProfile").value);
+    await refreshAll(document.getElementById("zenProfile").value, currentSourceId, currentTargetId, {
+      reason: "回滚完成，正在重新扫描 " + tgtLabel + " 最新状态…",
+      badgeText: "正在校验回滚…",
+      keepNotice: true,
+      dismissReport: true
+    });
     showNotice("ok", "已无损恢复至最近备份: " + res.restored_from + rbNote);
   } catch (err) {
     showNotice("error", err.message);
@@ -16877,8 +17237,10 @@ function renderReportPanel(rep, siteCount, extCount) {
     : (effExtCnt > 0 ? (effExtCnt + " 个拓展与配置") : (siteCount + " 个站点"));
   title.textContent = (rep.dry_run ? "模拟预演报告" : "导入执行报告") + " · " + scopeTitle + relaunchTag;
   if (openBtn) {
-    openBtn.textContent = "启动 " + currentTargetName;
+    const openLbl = document.getElementById("openTargetBtnLabel");
+    if (openLbl) openLbl.textContent = "启动 " + currentTargetName;
     openBtn.hidden = Boolean(rep.dry_run || rep.target_relaunched || currentTargetRunning);
+    openBtn.disabled = Boolean(busy || catalogLoading);
   }
   if (guideBtn) {
     guideBtn.hidden = !Boolean(!rep.dry_run && rep.has_extension_guide);
@@ -16917,33 +17279,119 @@ function renderReportPanel(rep, siteCount, extCount) {
   }
 }
 
-document.getElementById("refreshBtn").addEventListener("click", function() {
-  refreshAll(document.getElementById("zenProfile").value);
+function syncMappingDrawerToggle() {
+  const dr = document.getElementById("mappingDrawer");
+  const btn = document.getElementById("toggleMappingBtn");
+  if (!dr || !btn) return;
+  const isOpen = !dr.hidden;
+  btn.classList.toggle("is-active", isOpen);
+  btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+  btn.textContent = isOpen ? "收起映射" : "映射详情";
+}
+
+document.getElementById("refreshBtn").addEventListener("click", async function() {
+  if (busy) return;
+  const ok = await refreshAll(
+    document.getElementById("zenProfile").value,
+    desiredSourceId || currentSourceId || undefined,
+    desiredTargetId || currentTargetId || undefined,
+    {
+      reason: "正在重新扫描本机浏览器会话、配置与运行状态…",
+      badgeText: "正在刷新…",
+      forceRefresh: true,
+      clearOnFailure: false
+    }
+  );
+  if (ok && !catalogLoading) {
+    refreshJustDone = true;
+    syncControlsState();
+    refreshFeedbackTimer = setTimeout(function() {
+      refreshJustDone = false;
+      refreshFeedbackTimer = null;
+      syncControlsState();
+    }, 1200);
+  }
 });
 document.getElementById("sourceBrowser").addEventListener("change", function(e) {
-  if (e.target.value !== "__bundle__") { loadedBundleData = null; loadedBundleName = ""; }
+  if (busy) return;
+  const rawVal = e.target.value;
+  if (rawVal !== "__bundle__") { loadedBundleData = null; loadedBundleName = ""; }
   initializedSelection = false;
   initializedExtSelection = false;
-  const nextSrc = e.target.value === "__bundle__" ? null : e.target.value;
-  const nextTgt = (nextSrc && nextSrc === currentTargetId)
-    ? ((currentSourceId && currentSourceId !== "__bundle__" && currentSourceId !== nextSrc) ? currentSourceId : null)
-    : currentTargetId;
-  const keepProf = (nextTgt && nextTgt === currentTargetId) ? document.getElementById("zenProfile").value : null;
-  refreshAll(keepProf, nextSrc, nextTgt);
+  const prevSrc = desiredSourceId || currentSourceId;
+  const prevTgt = desiredTargetId || currentTargetId;
+  const nextSrc = rawVal === "__bundle__" ? null : rawVal;
+  const tgtAutoSwapped = Boolean(nextSrc && nextSrc === prevTgt);
+  const nextTgt = tgtAutoSwapped
+    ? ((prevSrc && prevSrc !== "__bundle__" && prevSrc !== nextSrc) ? prevSrc : null)
+    : prevTgt;
+  if (tgtAutoSwapped && nextTgt) setSelectValueIfPresent("targetBrowser", nextTgt);
+  desiredSourceId = rawVal === "__bundle__" ? "__bundle__" : (nextSrc || "");
+  if (nextTgt) desiredTargetId = nextTgt;
+  const keepProf = (!tgtAutoSwapped && nextTgt && nextTgt === currentTargetId) ? document.getElementById("zenProfile").value : null;
+  const srcNamePreview = lookupBrowserLabelById(rawVal, "所选来源");
+  const tgtNamePreview = lookupBrowserLabelById(nextTgt || prevTgt, currentTargetName);
+  refreshAll(keepProf, nextSrc, nextTgt, {
+    reason: "正在切换来源浏览器并扫描 " + srcNamePreview + (tgtNamePreview ? (" → " + tgtNamePreview) : "") + "…",
+    badgeText: "正在切换来源…",
+    dismissReport: true,
+    resetRollback: true,
+    clearExpanded: true,
+    resetProfilesStrip: true,
+    profilesPlaceholder: "正在读取 " + srcNamePreview + " 配置…",
+    resetTargetProfiles: tgtAutoSwapped,
+    clearOnFailure: true
+  });
 });
 document.getElementById("targetBrowser").addEventListener("change", function(e) {
+  if (busy) return;
   const nextTgt = e.target.value;
-  const nextSrc = (!loadedBundleData && nextTgt && nextTgt === currentSourceId)
-    ? (currentTargetId && currentTargetId !== nextTgt ? currentTargetId : null)
-    : currentSourceId;
-  if (nextSrc !== currentSourceId) {
+  const prevSrc = desiredSourceId || currentSourceId;
+  const prevTgt = desiredTargetId || currentTargetId;
+  const srcAutoSwapped = Boolean(!loadedBundleData && nextTgt && nextTgt === prevSrc);
+  const nextSrc = srcAutoSwapped
+    ? (prevTgt && prevTgt !== nextTgt ? prevTgt : null)
+    : (loadedBundleData ? null : prevSrc);
+  if (srcAutoSwapped) {
     initializedSelection = false;
     initializedExtSelection = false;
+    if (nextSrc) setSelectValueIfPresent("sourceBrowser", nextSrc);
   }
-  refreshAll(null, nextSrc, nextTgt);
+  desiredTargetId = nextTgt || "";
+  if (!loadedBundleData && nextSrc) desiredSourceId = nextSrc;
+  const srcNamePreview = loadedBundleData
+    ? lookupBrowserLabelById("__bundle__", "会话包")
+    : lookupBrowserLabelById(nextSrc || prevSrc, currentSourceName);
+  const tgtNamePreview = lookupBrowserLabelById(nextTgt, "所选目标");
+  refreshAll(null, nextSrc, nextTgt, {
+    reason: "正在切换目标浏览器并对比 " + (srcNamePreview ? (srcNamePreview + " → ") : "") + tgtNamePreview + " 状态…",
+    badgeText: "正在切换目标…",
+    dismissReport: true,
+    resetRollback: true,
+    clearExpanded: srcAutoSwapped,
+    resetProfilesStrip: srcAutoSwapped,
+    profilesPlaceholder: srcAutoSwapped ? ("正在读取 " + srcNamePreview + " 配置…") : "",
+    resetTargetProfiles: true,
+    clearOnFailure: true
+  });
 });
 document.getElementById("zenProfile").addEventListener("change", function(e) {
-  refreshAll(e.target.value, currentSourceId, currentTargetId);
+  if (busy) return;
+  const profSel = e.target;
+  const optTxt = (profSel.options && profSel.selectedIndex >= 0) ? (profSel.options[profSel.selectedIndex].textContent || "") : "";
+  const shortProf = optTxt.split(" · ")[0] || "所选配置";
+  refreshAll(
+    profSel.value,
+    loadedBundleData ? null : (desiredSourceId || currentSourceId),
+    desiredTargetId || currentTargetId,
+    {
+      reason: "正在切换目标配置「" + shortProf + "」并重新对比状态…",
+      badgeText: "正在切换配置…",
+      dismissReport: true,
+      resetRollback: true,
+      clearOnFailure: true
+    }
+  );
 });
 document.getElementById("themeToggleBtn").addEventListener("click", function() {
   const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
@@ -16955,6 +17403,7 @@ document.getElementById("noticeCloseBtn").addEventListener("click", function() {
 document.getElementById("toggleMappingBtn").addEventListener("click", function() {
   const dr = document.getElementById("mappingDrawer");
   dr.hidden = !dr.hidden;
+  syncMappingDrawerToggle();
 });
 document.getElementById("closeReportBtn").addEventListener("click", function() {
   document.getElementById("reportPanel").hidden = true;
@@ -16963,16 +17412,22 @@ document.getElementById("openExtGuideBtn").addEventListener("click", function() 
   window.open("/extensions-guide", "_blank");
 });
 document.getElementById("openTargetBtn").addEventListener("click", async function() {
-  if (busy) return;
-  setBusy(true, "none");
+  if (busy || catalogLoading) return;
+  setBusy(true, "open_target");
+  showNotice("warn", "正在启动 " + currentTargetName + " 并同步运行状态…");
   try {
     const res = await api("/api/open_target", {
       target_browser: currentTargetId || null,
       zen_profile: document.getElementById("zenProfile").value
     });
-    await refreshAll(document.getElementById("zenProfile").value);
+    const launchedName = res.browser_name || currentTargetName;
+    await refreshAll(document.getElementById("zenProfile").value, currentSourceId, currentTargetId, {
+      reason: "正在确认 " + launchedName + " 运行状态…",
+      badgeText: "正在确认启动…",
+      keepNotice: true
+    });
     document.getElementById("openTargetBtn").hidden = true;
-    showNotice("ok", "已启动 " + (res.browser_name || currentTargetName) + "。");
+    showNotice("ok", "已启动 " + launchedName + "。");
   } catch (err) {
     showNotice("error", err.message);
   } finally {
@@ -17011,6 +17466,7 @@ document.getElementById("filterTabs").addEventListener("click", function(e) {
 
 document.querySelectorAll("[data-preset]").forEach(function(btn) {
   btn.addEventListener("click", function() {
+    if (busy || catalogLoading) return;
     const mode = btn.dataset.preset;
     if (mode === "none") selectedDomains.clear();
     else if (mode === "auth") selectedDomains = new Set(allSites.filter(function(s) { return s.has_auth_signal && !s.is_tracker_domain && usableCountsForSite(s).total > 0; }).map(function(s) { return s.base_domain; }));
@@ -17021,10 +17477,12 @@ document.querySelectorAll("[data-preset]").forEach(function(btn) {
 });
 
 document.getElementById("btnSelectVis").addEventListener("click", function() {
+  if (busy || catalogLoading) return;
   visibleList.forEach(function(s) { selectedDomains.add(s.base_domain); });
   renderSitesTable();
 });
 document.getElementById("btnInvertVis").addEventListener("click", function() {
+  if (busy || catalogLoading) return;
   visibleList.forEach(function(s) {
     if (selectedDomains.has(s.base_domain)) selectedDomains.delete(s.base_domain);
     else selectedDomains.add(s.base_domain);
@@ -17032,6 +17490,7 @@ document.getElementById("btnInvertVis").addEventListener("click", function() {
   renderSitesTable();
 });
 document.getElementById("masterCheck").addEventListener("change", function(e) {
+  if (busy || catalogLoading) return;
   visibleList.forEach(function(s) {
     if (e.target.checked) selectedDomains.add(s.base_domain);
     else selectedDomains.delete(s.base_domain);
@@ -17040,6 +17499,7 @@ document.getElementById("masterCheck").addEventListener("change", function(e) {
 });
 
 document.getElementById("sitesBody").addEventListener("click", function(e) {
+  if (busy || catalogLoading) return;
   const disc = e.target.closest("[data-disclose]");
   if (disc) {
     e.stopPropagation();
@@ -17079,6 +17539,7 @@ document.getElementById("extFilterTabs").addEventListener("click", function(e) {
 });
 document.querySelectorAll("[data-ext-preset]").forEach(function(btn) {
   btn.addEventListener("click", function() {
+    if (busy || catalogLoading) return;
     const mode = btn.dataset.extPreset;
     if (mode !== "none" && !document.getElementById("includeExtensions").checked) {
       document.getElementById("includeExtensions").checked = true;
@@ -17093,11 +17554,13 @@ document.querySelectorAll("[data-ext-preset]").forEach(function(btn) {
   });
 });
 document.getElementById("btnExtSelectVis").addEventListener("click", function() {
+  if (busy || catalogLoading) return;
   if (!document.getElementById("includeExtensions").checked) document.getElementById("includeExtensions").checked = true;
   visibleExtList.forEach(function(e) { if (e.can_migrate) selectedExtIds.add(e.ext_key); });
   renderExtensionsTable();
 });
 document.getElementById("btnExtInvertVis").addEventListener("click", function() {
+  if (busy || catalogLoading) return;
   if (!document.getElementById("includeExtensions").checked) document.getElementById("includeExtensions").checked = true;
   visibleExtList.forEach(function(e) {
     if (!e.can_migrate) return;
@@ -17107,6 +17570,7 @@ document.getElementById("btnExtInvertVis").addEventListener("click", function() 
   renderExtensionsTable();
 });
 document.getElementById("extMasterCheck").addEventListener("change", function(e) {
+  if (busy || catalogLoading) return;
   if (e.target.checked && !document.getElementById("includeExtensions").checked) {
     document.getElementById("includeExtensions").checked = true;
   }
@@ -17118,6 +17582,7 @@ document.getElementById("extMasterCheck").addEventListener("change", function(e)
   renderExtensionsTable();
 });
 document.getElementById("extsBody").addEventListener("click", function(e) {
+  if (busy || catalogLoading) return;
   const disc = e.target.closest("[data-ext-disclose]");
   if (disc) {
     e.stopPropagation();
@@ -17163,27 +17628,59 @@ document.getElementById("btnImport").addEventListener("click", function() { exec
 document.getElementById("btnRollback").addEventListener("click", handleRollbackClick);
 
 document.getElementById("swapBrowsersBtn").addEventListener("click", function() {
-  const prevSrc = (loadedBundleData || currentSourceId === "__bundle__") ? lastLocalSourceId : currentSourceId;
-  const prevTgt = currentTargetId;
+  if (busy || catalogLoading) return;
+  const baseSrcId = desiredSourceId || currentSourceId;
+  const prevSrc = (loadedBundleData || baseSrcId === "__bundle__") ? lastLocalSourceId : baseSrcId;
+  const prevTgt = desiredTargetId || currentTargetId;
   if (loadedBundleData) { loadedBundleData = null; loadedBundleName = ""; }
   if (!prevTgt) return;
   initializedSelection = false;
   initializedExtSelection = false;
   const nextTgt = (prevSrc && prevSrc !== prevTgt) ? prevSrc : null;
-  refreshAll(null, prevTgt, nextTgt);
+  setSelectValueIfPresent("sourceBrowser", prevTgt);
+  if (nextTgt) setSelectValueIfPresent("targetBrowser", nextTgt);
+  desiredSourceId = prevTgt;
+  if (nextTgt) desiredTargetId = nextTgt;
+  const newSrcLabel = lookupBrowserLabelById(prevTgt, currentTargetName);
+  const newTgtLabel = lookupBrowserLabelById(nextTgt, currentSourceName);
+  refreshAll(null, prevTgt, nextTgt, {
+    reason: "正在互换来源与目标浏览器 (" + newSrcLabel + (newTgtLabel ? (" → " + newTgtLabel) : "") + ")…",
+    badgeText: "正在互换方向…",
+    dismissReport: true,
+    resetRollback: true,
+    clearExpanded: true,
+    resetProfilesStrip: true,
+    profilesPlaceholder: "正在读取 " + newSrcLabel + " 配置…",
+    resetTargetProfiles: true,
+    clearOnFailure: true
+  });
 });
 document.getElementById("loadBundleBtn").addEventListener("click", function() {
+  if (busy || catalogLoading) return;
   document.getElementById("bundleFileInput").click();
 });
 document.getElementById("clearBundleBtn").addEventListener("click", function() {
+  if (busy || catalogLoading) return;
   loadedBundleData = null;
   loadedBundleName = "";
-  const keepTgt = currentTargetId || null;
+  const keepTgt = desiredTargetId || currentTargetId || null;
   const restoredSrc = (lastLocalSourceId && lastLocalSourceId !== keepTgt) ? lastLocalSourceId : null;
   currentSourceId = restoredSrc || "";
+  desiredSourceId = currentSourceId;
+  if (restoredSrc) setSelectValueIfPresent("sourceBrowser", restoredSrc);
   initializedSelection = false;
   initializedExtSelection = false;
-  refreshAll(keepTgt ? document.getElementById("zenProfile").value : null, restoredSrc, keepTgt);
+  const restoredLabel = lookupBrowserLabelById(restoredSrc, "本地浏览器");
+  refreshAll(keepTgt ? document.getElementById("zenProfile").value : null, restoredSrc, keepTgt, {
+    reason: "正在切回本地来源浏览器" + (restoredSrc ? (" (" + restoredLabel + ")") : "") + "并重新扫描…",
+    badgeText: "正在切回本地…",
+    dismissReport: true,
+    resetRollback: true,
+    clearExpanded: true,
+    resetProfilesStrip: true,
+    profilesPlaceholder: "正在读取本地浏览器配置…",
+    clearOnFailure: true
+  });
 });
 function arrayBufferToBase64(buf) {
   const bytes = new Uint8Array(buf);
@@ -17197,7 +17694,18 @@ function arrayBufferToBase64(buf) {
 document.getElementById("bundleFileInput").addEventListener("change", function(e) {
   const f = e.target.files && e.target.files[0];
   if (!f) return;
+  if (busy) {
+    e.target.value = "";
+    return;
+  }
+  setBusy(true, "bundle");
+  showNotice("warn", "正在读取会话文件: " + f.name + "…");
   const reader = new FileReader();
+  reader.onerror = function() {
+    setBusy(false, "none");
+    e.target.value = "";
+    showNotice("error", "读取会话文件失败：无法访问该本地文件。");
+  };
   reader.onload = async function() {
     try {
       const buf = reader.result;
@@ -17210,7 +17718,11 @@ document.getElementById("bundleFileInput").addEventListener("change", function(e
       let parsed = null;
       if (isEncryptedPsb) {
         const pw = window.prompt("该会话文件受口令加密保护 (.psb)，请输入解密口令：", "");
-        if (pw === null) return;
+        if (pw === null) {
+          showNotice("", "");
+          return;
+        }
+        showNotice("warn", "正在解密口令保护会话包 " + f.name + " (PBKDF2-SHA256)…");
         const decRes = await api("/api/decode_bundle", {
           raw_b64: arrayBufferToBase64(buf),
           passphrase: pw
@@ -17225,20 +17737,32 @@ document.getElementById("bundleFileInput").addEventListener("change", function(e
       }
       loadedBundleData = parsed;
       loadedBundleName = f.name;
+      desiredSourceId = "__bundle__";
       initializedSelection = false;
       initializedExtSelection = false;
-      await refreshAll(document.getElementById("zenProfile").value, null, currentTargetId);
-      showNotice("ok", "已加载会话文件: " + f.name);
+      const ok = await refreshAll(document.getElementById("zenProfile").value, null, desiredTargetId || currentTargetId, {
+        reason: "正在加载会话包「" + f.name + "」并与 " + currentTargetName + " 对比…",
+        badgeText: "正在解析会话包…",
+        keepNotice: true,
+        dismissReport: true,
+        resetRollback: true,
+        clearExpanded: true,
+        resetProfilesStrip: true,
+        profilesPlaceholder: "正在解析会话包配置…",
+        clearOnFailure: true
+      });
+      if (ok) showNotice("ok", "已加载会话文件: " + f.name);
     } catch (err) {
       showNotice("error", "读取会话文件失败: " + err.message);
     } finally {
+      setBusy(false, "none");
       e.target.value = "";
     }
   };
   reader.readAsArrayBuffer(f);
 });
 document.getElementById("btnExport").addEventListener("click", async function() {
-  if (busy) return;
+  if (busy || catalogLoading) return;
   const profs = getCheckedProfiles();
   const chosen = allSites.filter(function(s) {
     return selectedDomains.has(s.base_domain) && usableCountsForSite(s).total > 0;
@@ -17251,7 +17775,8 @@ document.getElementById("btnExport").addEventListener("click", async function() 
     showNotice("warn", "请先勾选要导出的站点或拓展。");
     return;
   }
-  setBusy(true, "none");
+  setBusy(true, "export");
+  showNotice("warn", "正在读取并打包所选会话与拓展配置数据…");
   try {
     const res = await api("/api/export", {
       source_browser: loadedBundleData ? null : (currentSourceId || null),
@@ -17331,49 +17856,61 @@ function detectPendingBootJobId() {
 async function bootWorkbench() {
   const jobId = detectPendingBootJobId();
   if (!jobId) {
-    await refreshAll();
+    await refreshAll(undefined, undefined, undefined, {
+      reason: "正在扫描本机浏览器与会话目录…",
+      badgeText: "正在扫描…"
+    });
     return;
   }
-  for (let attempt = 0; attempt < 60; attempt++) {
-    let st = null;
-    try {
-      st = await api("/api/job_status", { job_id: jobId });
-    } catch (e) {
-      await new Promise(function(r) { setTimeout(r, 350); });
-      continue;
-    }
-    if (!st || st.status === "not_found") {
+  setBusy(true, "none");
+  try {
+    for (let attempt = 0; attempt < 60; attempt++) {
+      let st = null;
+      try {
+        st = await api("/api/job_status", { job_id: jobId });
+      } catch (e) {
+        await new Promise(function(r) { setTimeout(r, 350); });
+        continue;
+      }
+      if (!st || st.status === "not_found") {
+        clearPendingSelfJob(jobId);
+        await refreshAll();
+        return;
+      }
+      if (st.status === "running") {
+        showNotice("warn", "正在等待后台写入任务收尾…");
+        await new Promise(function(r) { setTimeout(r, 350); });
+        continue;
+      }
       clearPendingSelfJob(jobId);
-      await refreshAll();
+      if (st.status === "error") {
+        await refreshAll(st.target_profile || null, st.source_browser || null, st.target_browser || null, { keepNotice: true });
+        showNotice("error", st.error || "迁移或回滚执行失败。");
+        return;
+      }
+      await refreshAll(st.target_profile || null, st.source_browser || null, st.target_browser || null, {
+        reason: "后台任务已完成，正在同步最新目录状态…",
+        badgeText: "正在同步结果…",
+        keepNotice: true
+      });
+      if (st.kind === "import" && st.report) {
+        const tName = st.target_name || currentTargetName;
+        const eCnt = st.ext_count || ((st.report.extension_results || []).length);
+        const sCnt = st.site_count || 0;
+        const scopeDesc = (sCnt > 0 && eCnt > 0) ? (sCnt + " 个站点与 " + eCnt + " 个拓展/配置") : (eCnt > 0 ? (eCnt + " 个拓展及配置") : (sCnt + " 个站点会话"));
+        showNotice("ok", "迁移完成：所选 " + scopeDesc + " 已写入并通过完整性自检，已自动重启 " + tName + "。");
+        renderReportPanel(st.report, sCnt, eCnt);
+      } else if (st.kind === "rollback") {
+        const tName = st.target_name || currentTargetName;
+        showNotice("ok", "已无损恢复至最近备份: " + (st.restored_from || "") + "（已自动重启 " + tName + "）");
+      }
       return;
-    }
-    if (st.status === "running") {
-      showNotice("warn", "正在等待后台写入任务收尾…");
-      await new Promise(function(r) { setTimeout(r, 350); });
-      continue;
     }
     clearPendingSelfJob(jobId);
-    if (st.status === "error") {
-      await refreshAll(st.target_profile || null, st.source_browser || null, st.target_browser || null);
-      showNotice("error", st.error || "迁移或回滚执行失败。");
-      return;
-    }
-    await refreshAll(st.target_profile || null, st.source_browser || null, st.target_browser || null);
-    if (st.kind === "import" && st.report) {
-      const tName = st.target_name || currentTargetName;
-      const eCnt = st.ext_count || ((st.report.extension_results || []).length);
-      const sCnt = st.site_count || 0;
-      const scopeDesc = (sCnt > 0 && eCnt > 0) ? (sCnt + " 个站点与 " + eCnt + " 个拓展/配置") : (eCnt > 0 ? (eCnt + " 个拓展及配置") : (sCnt + " 个站点会话"));
-      showNotice("ok", "迁移完成：所选 " + scopeDesc + " 已写入并通过完整性自检，已自动重启 " + tName + "。");
-      renderReportPanel(st.report, sCnt, eCnt);
-    } else if (st.kind === "rollback") {
-      const tName = st.target_name || currentTargetName;
-      showNotice("ok", "已无损恢复至最近备份: " + (st.restored_from || "") + "（已自动重启 " + tName + "）");
-    }
-    return;
+    await refreshAll();
+  } finally {
+    setBusy(false, "none");
   }
-  clearPendingSelfJob(jobId);
-  await refreshAll();
 }
 
 bootWorkbench();
@@ -17486,6 +18023,8 @@ def create_gui_http_server(
                 bundle_in = _decode_bundle_obj(raw_bundle_in) if raw_bundle_in else None
                 raw_req_src = req.get("source_browser")
                 raw_req_tgt = req.get("target_browser")
+                if self.path == "/api/scan":
+                    clear_runtime_caches(running_only=not bool(req.get("force_refresh")))
                 eff_source = raw_req_src or arc_path
                 eff_target = raw_req_tgt or zen_path
                 all_choices_cached = discover_all_browser_endpoints()
@@ -17827,6 +18366,8 @@ def create_gui_http_server(
                         relaunch_target=do_relaunch,
                         open_target_after=bool(req.get("open_target_after")),
                     )
+                    if not is_dry:
+                        clear_runtime_caches()
                     if rep.pending_extension_guide:
                         latest_ext_guide_path[0] = rep.pending_extension_guide
                     self._send_json(
@@ -17906,6 +18447,7 @@ def create_gui_http_server(
                         quit_target=do_quit,
                         relaunch_target=do_relaunch,
                     )
+                    clear_runtime_caches()
                     self._send_json(200, {"restored_from": str(restored), "target_relaunched": did_relaunch})
                 elif self.path == "/api/open_target":
                     bname, ok = open_any_target_browser(

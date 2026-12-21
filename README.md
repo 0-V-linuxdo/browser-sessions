@@ -1,4 +1,4 @@
-# browser-sessions — 跨浏览器全向登录会话 · 拓展与配置一键互导工作台 (v0.2.7)
+# browser-sessions — 跨浏览器全向登录会话 · 拓展与配置一键互导工作台 (v0.2.8)
 
 > 原 `arc2zen-cookies` / `chromium2firefox-sessions` 统一升级为 **`browser-sessions`**（采用 `0.x.x` 版本规范，保留 `chromium2firefox_sessions.py` 与 `arc2zen_cookies.py` 兼容入口）。
 
@@ -15,7 +15,7 @@
 - **便携会话包（Portable Session Bundle）**：
   支持将勾选站点的三层会话导出为无损代理安全 `.json` 或 `PBKDF2-HMAC-SHA256`（210,000 轮 Encrypt-then-MAC）加密 `.psb` 会话文件，并随时导回任意 Chromium 或 Firefox 浏览器。
 
-## 核心能力 (v0.2.7)
+## 核心能力 (v0.2.8)
 
 1. **拓展 + 对应配置 + 启停/权限/固定状态四向无损互导（`storage.local` + `storage.sync` + `IndexedDB` + 未开启态/隐私窗口/MV3 站点权限/工具栏固定）**
    - **跨内核智能匹配、通用词防撞库、官方 `browser-mappings` 与 MV3 安全转码直装**：内置 70+ 款主流拓展跨平台 ID 注册表（Violentmonkey、Tampermonkey、Stylus、uBlock Origin、Dark Reader、Bitwarden、1Password、小电视空降助手、Voyager、pakku、Read Frog、Immersive Translate、Vimium、Saladict、ZeroOmega、React/Vue DevTools 等）与 Mozilla AMO REST API v5（含 `browser-mappings/?browser=chrome` 映射表、精确全名优先双阶段校验与通用短词防误匹配保护）；目标为 Firefox / Zen Browser 时优先复用本机签名 `.xpi` 或下载校验 AMO `SHA-256` 签名包，对本地未打包 MV3 开发拓展及目标已开启 `xpinstall.signatures.required=false` 时的兼容 Chrome WebExtension 自动执行 Chromium MV3 → Gecko MV3 清单转码（`background.service_worker` → `background.scripts`、`userScripts` 移入 `optional_permissions`、规范化 `declarative_net_request` 与根路径 `/` 资源引用、校验 `_locales` 与 `default_locale` 一致性，自动拦截 `oauth2`/`offscreen`/`debugger` 等 Chrome 专有二进制/运行时拓展）并预分配 `extensions.webextensions.uuids` 实现零点击激活。
@@ -27,8 +27,8 @@
    - **Firebase Auth (`firebaseLocalStorageDb`) 双向合成**：支持 Blink v21 / V8 `ValueSerializer`（`idb_cmp1` + `ExistsEntryKey` 版本索引）与 Gecko IndexedDB（Schema v432 + Snappy SpiderMonkey `JSStructuredClone v9`）双向无损读写。
 3. **零误伤瞬态 WAF 指纹八维正交剥离对齐 + `cache2` / `SessionStore` 固定标签全备份净化 + macOS 系统代理 SOCKS5h/连接池调优 + 20 组一级 SSO 联动**
    - 默认跨全量 `originAttributes`（含 CHIPS `^partitionKey` 分区与多容器，兼容 `--no-cookies` 模式）剥离 `cf_clearance`、`__cf_bm`、`_cfuvid`、`_abck`、`acw_sc__v2` 等绑定旧浏览器指纹的瞬态反爬记录，目录扫描与工作台筛选采用 `{WAF/非WAF} × {分区/非分区} × {持久/会话}` 八维正交分桶（导入后刷新零纯 WAF 幽灵「未收录」残留，也不会在多 Cookie 站点重复扣减），定向清理目标系统 `cache2` 旧 HTML/字节码缓存、Discord `CacheStorage`（`libdiscore-wasm-fetch`）与 `zen-sessions.jsonlz4` / `zen-sessions-backup/*.jsonlz4` / `recovery*.jsonlz4` 中对应站点的旧 `sessionStorage` / `cacheKey` / `csp` 状态（100% 保留 Zen 工作区、固定状态与 `zenSyncId`），并自动将 Gecko 本地代理连接池上限调优至 `256`、关闭代理下的 `network.http.http2.websockets` 多路复用死锁且强制 macOS 系统代理 SOCKS 走 SOCKS5 远程域名解析（`default_pac_script_socks_version = 5`、`socks5_remote_dns = true`、`socks_remote_dns = true`，防止 Fake-IP / IPv6 与多标签请求导致 Discord WebSocket 网关卡死在 `"Did you know"`）；内置 `discord.com ↔ discordapp.com ↔ discord.gg`、`chatgpt.com ↔ openai.com`、`google.com ↔ youtube.com`、`claude.ai ↔ claude.com`、`x.com ↔ twitter.com` 等 20 组 SSO 主域自动联动。
-4. **全视口自适应可视化工作台（`--gui` 站点会话 / 拓展与配置双视图）、生命周期自动重启与双向 SHA-256 快照回滚**
-   - 单屏桌面全高布局（左上角整合来源/互换/目标/配置/运行状态路由栏，打开页面通过本地回环连接进程归属自动将**当前访问浏览器设为默认目标浏览器**并标注 `(当前浏览器)`，同时按真实登录态丰富度自动选取另一款活跃主力浏览器作为默认来源；列表区自适应撑满视口无底部留白与无横向溢出，零 Emoji、零渐变），支持直接加载明文 `.json` 与口令保护 `.psb` 会话包；当目标浏览器处于运行状态（包括默认向当前浏览器自身导入或回滚）时，确认后均在完成源端解密后自动优雅关闭目标浏览器、清理残留死锁与崩溃恢复弹窗标记，并在写入完成后自动重启恢复结果报告页（CLI 可加 `--no-relaunch` 保持关闭，或加 `--open-target` / 点击面板「启动目标浏览器」一键拉起原本未运行的浏览器）。
+4. **全视口自适应可视化工作台（`--gui` 站点会话 / 拓展与配置双视图）、全链路异步更新态反馈、生命周期自动重启与双向 SHA-256 快照回滚**
+   - 单屏桌面全高布局（左上角整合来源/互换/目标/配置/运行状态路由栏，打开页面通过本地回环连接进程归属自动将**当前访问浏览器设为默认目标浏览器**并标注 `(当前浏览器)`，同时按真实登录态丰富度自动选取另一款活跃主力浏览器作为默认来源；列表区自适应撑满视口无底部留白与无横向溢出，零 Emoji、零渐变），内置单调纪元（`catalogOpSeq`）防竞态全链路异步加载反馈（切换来源/目标浏览器、一键互换、切换目标配置、勾选来源配置、右上角强制刷新清缓存、加载/解密 `.psb` 会话包、导出、回滚及启动目标浏览器时，均同步联动顶部状态徽章旋转指示、列表区进度条与旧数据半透明防误触锁定、底部摘要进度提示与按钮独立加载动画，切换失败时自动清空旧浏览器残留行），支持直接加载明文 `.json` 与口令保护 `.psb` 会话包；当目标浏览器处于运行状态（包括默认向当前浏览器自身导入或回滚）时，确认后均在完成源端解密后自动优雅关闭目标浏览器、清理残留死锁与崩溃恢复弹窗标记，并在写入完成后自动重启恢复结果报告页（CLI 可加 `--no-relaunch` 保持关闭，或加 `--open-target` / 点击面板「启动目标浏览器」一键拉起原本未运行的浏览器）。
 
 ## 快速开始
 

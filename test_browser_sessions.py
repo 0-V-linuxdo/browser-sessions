@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.7")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.7")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.8")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.8")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.7", html)
+            self.assertIn("v0.2.8", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.7")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.7")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.8")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.8")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -2867,6 +2867,588 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         sc_names = {r[0] for r in sc_conn.execute("SELECT name FROM cookies WHERE host_key LIKE '%discord%'").fetchall()}
         sc_conn.close()
         self.assertIn("dbind", sc_names)
+
+    def test_16_v028_gui_switching_loading_states_race_guards_and_action_feedback(self) -> None:
+        import re
+        import subprocess
+        import unittest.mock
+
+        rendered = mod.GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps("tok-v028")).replace("__TOOL_VERSION__", mod.TOOL_VERSION)
+        # Zero CSS gradients and zero emojis invariant
+        self.assertNotIn("linear-gradient", rendered)
+        self.assertNotIn("radial-gradient", rendered)
+        self.assertEqual(re.findall(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", rendered), [])
+        for req_id in (
+            "zenStatusSpinner",
+            "refreshBtnLabel",
+            "inspectorPanel",
+            "catalogLoadingBar",
+            "catalogLoadingText",
+            "spinBundle",
+            "loadBundleBtnLabel",
+            "spinOpenTgt",
+            "openTargetBtnLabel",
+            "spinRb",
+            "btnRollbackLabel",
+            "spinExp",
+            "btnExportLabel",
+            "btnDryRunLabel",
+        ):
+            self.assertIn(f'id="{req_id}"', rendered)
+
+        # Verify server-side /api/scan clears running cache by default and full runtime caches on force_refresh=True
+        srv, tok = mod.create_gui_http_server(arc_path=str(self.arc_root), zen_path=str(self.zen_root), port=0)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            u = f"http://127.0.0.1:{srv.server_address[1]}"
+            with unittest.mock.patch.object(mod, "clear_runtime_caches", wraps=mod.clear_runtime_caches) as spy_clear:
+                r1 = urllib.request.Request(
+                    u + "/api/scan",
+                    data=json.dumps({"force_refresh": False}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-C2F-Token": tok},
+                    method="POST",
+                )
+                urllib.request.urlopen(r1, timeout=5).read()
+                self.assertTrue(any(c.kwargs.get("running_only") is True for c in spy_clear.call_args_list))
+
+                spy_clear.reset_mock()
+                r2 = urllib.request.Request(
+                    u + "/api/scan",
+                    data=json.dumps({"force_refresh": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-C2F-Token": tok},
+                    method="POST",
+                )
+                urllib.request.urlopen(r2, timeout=5).read()
+                self.assertTrue(any(c.kwargs.get("running_only") is False for c in spy_clear.call_args_list))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Execute real GUI script in macOS JavaScriptCore with controlled async fetch Promises
+        jsc_bin = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+        if not jsc_bin.is_file():
+            return
+
+        scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", rendered, flags=re.S | re.I)
+        main_js = scripts[-1]
+        id_tags = re.findall(r"<([a-zA-Z0-9]+)\b[^>]*\bid=\"([^\"]+)\"[^>]*>", rendered)
+
+        harness_js = f"""
+const __ID_TAGS__ = {json.dumps(id_tags)};
+function makeClassList() {{
+  const set = new Set();
+  return {{
+    add: function() {{ for (let i = 0; i < arguments.length; i++) set.add(String(arguments[i])); }},
+    remove: function() {{ for (let i = 0; i < arguments.length; i++) set.delete(String(arguments[i])); }},
+    toggle: function(cls, force) {{
+      const has = set.has(cls);
+      const next = (force === undefined) ? !has : Boolean(force);
+      if (next) set.add(cls); else set.delete(cls);
+      return next;
+    }},
+    contains: function(cls) {{ return set.has(cls); }},
+    _resetFrom: function(s) {{
+      set.clear();
+      String(s || "").split(/\\s+/).filter(Boolean).forEach(function(c) {{ set.add(c); }});
+    }}
+  }};
+}}
+
+const __ALL_ELS__ = [];
+const __BY_ID__ = Object.create(null);
+
+function makeEl(tag, id) {{
+  const listeners = Object.create(null);
+  const attrs = Object.create(null);
+  const cl = makeClassList();
+  const el = {{
+    tagName: String(tag || "DIV").toUpperCase(),
+    id: id || "",
+    hidden: false,
+    disabled: false,
+    checked: true,
+    textContent: "",
+    title: "",
+    dataset: Object.create(null),
+    style: Object.create(null),
+    children: [],
+    classList: cl,
+    _innerHTML: "",
+    _value: "",
+    _selected: false,
+    set className(v) {{ cl._resetFrom(v); }},
+    get className() {{ return ""; }},
+    set innerHTML(v) {{
+      this._innerHTML = String(v == null ? "" : v);
+      this.children = [];
+      if (this.tagName === "SELECT" && this._innerHTML.indexOf("<option") !== -1) {{
+        const optRe = /<option([^>]*)>(.*?)<\\/option>/gi;
+        let m;
+        while ((m = optRe.exec(this._innerHTML)) !== null) {{
+          const o = makeEl("OPTION", "");
+          const vm = /value="([^"]*)"/.exec(m[1]);
+          o._value = vm ? vm[1] : "";
+          o.disabled = /\\bdisabled\\b/.test(m[1]);
+          o.selected = /\\bselected\\b/.test(m[1]);
+          o.textContent = m[2];
+          this.children.push(o);
+        }}
+      }}
+      const cbMatch = /class="profCheck"\\s+value="([^"]*)"/.exec(this._innerHTML);
+      if (cbMatch) {{
+        const cb = makeEl("INPUT", "");
+        cb.classList.add("profCheck");
+        cb._value = cbMatch[1];
+        cb.checked = /\\bchecked\\b/.test(this._innerHTML);
+        this._profCb = cb;
+        this.children.push(cb);
+      }} else {{
+        this._profCb = null;
+      }}
+    }},
+    get innerHTML() {{ return this._innerHTML; }},
+    appendChild: function(ch) {{ this.children.push(ch); return ch; }},
+    remove: function() {{}},
+    click: function() {{ this.dispatchEvent({{ type: "click", target: this }}); }},
+    focus: function() {{}},
+    blur: function() {{}},
+    scrollIntoView: function() {{}},
+    setAttribute: function(k, v) {{ attrs[k] = String(v); }},
+    getAttribute: function(k) {{ return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; }},
+    addEventListener: function(type, fn) {{
+      if (!listeners[type]) listeners[type] = [];
+      listeners[type].push(fn);
+    }},
+    dispatchEvent: function(ev) {{
+      const e = ev || {{}};
+      if (!e.target) e.target = this;
+      if (!e.stopPropagation) e.stopPropagation = function() {{}};
+      if (!e.preventDefault) e.preventDefault = function() {{}};
+      const arr = listeners[e.type] || [];
+      for (let i = 0; i < arr.length; i++) arr[i].call(this, e);
+    }},
+    querySelector: function(sel) {{
+      if (sel === "input" && this._profCb) return this._profCb;
+      if (sel === ".profCheck") {{
+        for (let i = 0; i < this.children.length; i++) {{
+          if (this.children[i]._profCb) return this.children[i]._profCb;
+        }}
+      }}
+      return null;
+    }},
+    closest: function() {{ return null; }},
+    get options() {{
+      if (this.tagName !== "SELECT") return undefined;
+      const out = [];
+      function walk(node) {{
+        for (let i = 0; i < node.children.length; i++) {{
+          const c = node.children[i];
+          if (c.tagName === "OPTION") out.push(c);
+          else if (c.children && c.children.length) walk(c);
+        }}
+      }}
+      walk(this);
+      return out;
+    }},
+    get selectedIndex() {{
+      if (this.tagName !== "SELECT") return -1;
+      const opts = this.options;
+      for (let i = 0; i < opts.length; i++) if (opts[i].selected) return i;
+      return opts.length ? 0 : -1;
+    }},
+    get value() {{
+      if (this.tagName === "SELECT") {{
+        const opts = this.options;
+        const idx = this.selectedIndex;
+        return (idx >= 0 && opts[idx]) ? opts[idx].value : this._value;
+      }}
+      return this._value;
+    }},
+    set value(v) {{
+      const sv = String(v == null ? "" : v);
+      this._value = sv;
+      if (this.tagName === "SELECT") {{
+        const opts = this.options;
+        for (let i = 0; i < opts.length; i++) opts[i].selected = (opts[i].value === sv);
+      }}
+    }}
+  }};
+  __ALL_ELS__.push(el);
+  if (id) __BY_ID__[id] = el;
+  return el;
+}}
+
+__ID_TAGS__.forEach(function(pair) {{
+  const el = makeEl(pair[0], pair[1]);
+  if (pair[1] === "siteSort" || pair[1] === "extSort") el._value = "recommended";
+  if (pair[1] === "conflictPolicy") el._value = "overwrite";
+  if (pair[1] === "siteSearch" || pair[1] === "extSearch") el._value = "";
+  if (["noticeBar", "clearBundleBtn", "mappingDrawer", "extFilterTabs", "installMissingExtWrap", "catalogLoadingBar", "extsInspectorWrap", "reportPanel", "openExtGuideBtn", "openTargetBtn", "spinDry", "spinImp", "spinExp", "spinRb", "spinOpenTgt", "spinBundle", "zenStatusSpinner"].indexOf(pair[1]) !== -1) {{
+    el.hidden = true;
+  }}
+}});
+
+const docEl = makeEl("HTML", "");
+docEl.setAttribute("data-theme", "light");
+const docBody = makeEl("BODY", "");
+
+const document = {{
+  documentElement: docEl,
+  body: docBody,
+  activeElement: docBody,
+  createElement: function(tag) {{ return makeEl(tag, ""); }},
+  getElementById: function(id) {{
+    if (!__BY_ID__[id]) throw new Error("Missing element #" + id);
+    return __BY_ID__[id];
+  }},
+  querySelectorAll: function(sel) {{
+    if (sel === ".profCheck" || sel === ".profCheck:checked") {{
+      const strip = __BY_ID__["profilesStrip"];
+      const cbs = [];
+      if (strip) {{
+        strip.children.forEach(function(lbl) {{
+          if (lbl._profCb && (sel === ".profCheck" || lbl._profCb.checked)) cbs.push(lbl._profCb);
+        }});
+      }}
+      return cbs;
+    }}
+    return [];
+  }},
+  addEventListener: function() {{}}
+}};
+
+const __PENDING_REQS__ = [];
+function fetch(path, init) {{
+  const body = init && init.body ? JSON.parse(init.body) : {{}};
+  return new Promise(function(resolve, reject) {{
+    __PENDING_REQS__.push({{
+      path: path,
+      body: body,
+      resolveJson: function(obj, status) {{
+        const st = status || 200;
+        resolve({{ ok: st >= 200 && st < 300, status: st, text: function() {{ return Promise.resolve(JSON.stringify(obj)); }} }});
+      }},
+      rejectErr: function(msg) {{ reject(new Error(msg)); }}
+    }});
+  }});
+}}
+
+const localStorage = {{ getItem: function() {{ return null; }}, setItem: function() {{}}, removeItem: function() {{}} }};
+const sessionStorage = {{ getItem: function() {{ return null; }}, setItem: function() {{}}, removeItem: function() {{}} }};
+const navigator = {{ userAgentData: {{ brands: [] }} }};
+const URL = {{ createObjectURL: function() {{ return "blob:test"; }}, revokeObjectURL: function() {{}} }};
+function Blob(parts) {{ this.parts = parts; }}
+function TextDecoder() {{}}
+TextDecoder.prototype.decode = function(u8) {{
+  let s = "";
+  for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+  return s;
+}};
+let __LAST_FILE_READER__ = null;
+function FileReader() {{ __LAST_FILE_READER__ = this; }}
+FileReader.prototype.readAsArrayBuffer = function(f) {{ this._file = f; }};
+
+const window = {{
+  __ARC2ZEN_PREVIEW_DATA__: null,
+  location: {{ search: "", pathname: "/", hash: "" }},
+  history: {{ replaceState: function() {{}} }},
+  innerWidth: 1440,
+  innerHeight: 900,
+  confirm: function() {{ return true; }},
+  prompt: function() {{ return "secret-pass"; }},
+  open: function() {{}}
+}};
+function setTimeout(fn) {{ return 1; }}
+function clearTimeout() {{}}
+function assert(cond, msg) {{ if (!cond) throw new Error("ASSERT_FAIL: " + msg); }}
+function drainReq(expectedPath) {{
+  for (let i = 0; i < __PENDING_REQS__.length; i++) {{
+    if (__PENDING_REQS__[i].path === expectedPath) return __PENDING_REQS__.splice(i, 1)[0];
+  }}
+  throw new Error("Expected pending request " + expectedPath + ", found: " + JSON.stringify(__PENDING_REQS__.map(function(r) {{ return r.path; }})));
+}}
+
+{main_js}
+
+(async function runTests() {{
+  function tick() {{ return new Promise(function(r) {{ Promise.resolve().then(function() {{ Promise.resolve().then(r); }}); }}); }}
+
+  // 1. Initial boot loading state MUST be active immediately before /api/scan resolves
+  assert(!document.getElementById("catalogLoadingBar").hidden, "boot catalogLoadingBar visible");
+  assert(document.getElementById("inspectorPanel").classList.contains("is-catalog-loading"), "boot inspector loading class");
+  assert(!document.getElementById("zenStatusSpinner").hidden, "boot status spinner visible");
+  assert(document.getElementById("zenStatusDot").hidden, "boot status dot hidden");
+  assert(document.getElementById("zenStatusBadge").classList.contains("is-updating"), "boot badge is-updating");
+  assert(document.getElementById("refreshBtn").classList.contains("is-loading"), "boot refreshBtn is-loading");
+  assert(document.getElementById("refreshBtnLabel").textContent === "刷新中…", "boot refreshBtnLabel");
+  assert(document.getElementById("btnImport").disabled, "boot btnImport locked");
+
+  const browsersList = [
+    {{ id: "arc", name: "Arc", engine: "chromium" }},
+    {{ id: "chrome", name: "Google Chrome", engine: "chromium" }},
+    {{ id: "helium", name: "Helium", engine: "chromium" }},
+    {{ id: "zen", name: "Zen Browser", engine: "gecko" }},
+    {{ id: "firefox", name: "Mozilla Firefox", engine: "gecko" }}
+  ];
+  const bootScan = drainReq("/api/scan");
+  bootScan.resolveJson({{
+    viewer_browser_id: "zen",
+    source_browsers: browsersList,
+    target_browsers: browsersList,
+    selected_source_id: "arc",
+    selected_source_name: "Arc",
+    selected_target_id: "zen",
+    selected_target_name: "Zen Browser",
+    selected_zen_path: "/zp/main",
+    zen_running: true,
+    zen_profiles: [{{ name: "Default", path: "/zp/main", schema_version: 16, running: true }}],
+    rows: [
+      {{ dir_name: "Default", display_name: "Default", spaces: ["Home"], total_rows: 10, encrypted_rows: 10, ls_origins_count: 2, ls_keys_count: 5, user_context_id: 0, container_name: "Default", match_reason: "default", needs_creation: false }},
+      {{ dir_name: "Profile 1", display_name: "Work", spaces: ["Work"], total_rows: 6, encrypted_rows: 6, ls_origins_count: 1, ls_keys_count: 3, user_context_id: 2, container_name: "Work", match_reason: "space", needs_creation: false }}
+    ]
+  }});
+  await tick();
+
+  // Between /api/scan and /api/sites + /api/extensions, loading state MUST remain active (no flicker!)
+  assert(!document.getElementById("catalogLoadingBar").hidden, "mid-boot catalogLoadingBar still visible");
+  assert(document.getElementById("catalogLoadingText").textContent.indexOf("Arc → Zen Browser") !== -1, "mid-boot text names Arc -> Zen Browser");
+  assert(document.getElementById("btnImport").disabled, "mid-boot btnImport still locked");
+
+  drainReq("/api/sites").resolveJson({{
+    sites: [{{ base_domain: "github.com", has_auth_signal: true, is_tracker_domain: false, persistent_count: 3, session_count: 0, non_waf_unpart_persistent_count: 3, ls_key_count: 1, zen_existing_count: 0, zen_ls_key_count: 0 }}]
+  }});
+  drainReq("/api/extensions").resolveJson({{
+    extensions: [{{ ext_key: "vm", name: "Violentmonkey", can_migrate: true, enabled: true, has_config: true, storage_local_count: 4, target_installed: false, install_mode: "amo", install_label: "AMO 直装" }}]
+  }});
+  await tick();
+  await tick();
+
+  // Boot complete: loading state cleared, status badge & import button ready
+  assert(document.getElementById("catalogLoadingBar").hidden, "post-boot catalogLoadingBar hidden");
+  assert(!document.getElementById("inspectorPanel").classList.contains("is-catalog-loading"), "post-boot inspector unlocked");
+  assert(document.getElementById("zenStatusSpinner").hidden, "post-boot spinner hidden");
+  assert(!document.getElementById("zenStatusDot").hidden, "post-boot dot visible");
+  assert(document.getElementById("zenStatusText").textContent.indexOf("Zen Browser 运行中") !== -1, "post-boot status text");
+  assert(document.getElementById("refreshBtnLabel").textContent === "刷新", "post-boot refresh label");
+  assert(!document.getElementById("btnImport").disabled, "post-boot btnImport enabled");
+
+  // 2. Race test + optimistic collision swap on switching sourceBrowser ("zen") followed immediately by ("helium")
+  document.getElementById("reportPanel").hidden = false;
+  document.getElementById("btnRollback").click(); // arm rollback
+  assert(rollbackArmed === true, "rollback armed before switch");
+
+  const srcSel = document.getElementById("sourceBrowser");
+  srcSel.value = "zen"; // collides with target "zen" -> target must optimistically flip to "arc"!
+  srcSel.dispatchEvent({{ type: "change", target: srcSel }});
+
+  assert(document.getElementById("targetBrowser").value === "arc", "collision optimistically flipped targetBrowser to arc");
+  assert(document.getElementById("reportPanel").hidden === true, "stale reportPanel dismissed on browser switch");
+  assert(rollbackArmed === false, "armed rollback disarmed on browser switch");
+  assert(!document.getElementById("catalogLoadingBar").hidden, "switch loading bar immediately visible");
+  assert(document.getElementById("catalogLoadingText").textContent.indexOf("Zen Browser → Arc") !== -1, "switch loading text shows Zen Browser -> Arc");
+  assert(document.getElementById("btnImport").disabled, "btnImport disabled during switch");
+  assert(document.getElementById("zenProfile").options[0].textContent.indexOf("正在读取目标配置") !== -1, "target profile placeholder updated immediately");
+
+  // Resolve scan #1 ("zen -> arc") so sites #1 & exts #1 launch, then BEFORE they finish, switch source to "helium"!
+  drainReq("/api/scan").resolveJson({{
+    viewer_browser_id: "zen",
+    source_browsers: browsersList,
+    target_browsers: browsersList,
+    selected_source_id: "zen",
+    selected_source_name: "Zen Browser",
+    selected_target_id: "arc",
+    selected_target_name: "Arc",
+    selected_zen_path: "/arc/Default",
+    zen_running: false,
+    zen_profiles: [{{ name: "Default", path: "/arc/Default", schema_version: 24, running: false }}],
+    rows: [{{ dir_name: "Default", display_name: "ZenDefault", spaces: [], total_rows: 5, encrypted_rows: 0, ls_origins_count: 0, ls_keys_count: 0, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }}]
+  }});
+  await tick();
+  const staleSites1 = drainReq("/api/sites");
+  const staleExts1 = drainReq("/api/extensions");
+
+  // User immediately switches sourceBrowser to "helium" AND targetBrowser to "firefox" in quick succession!
+  srcSel.value = "helium";
+  srcSel.dispatchEvent({{ type: "change", target: srcSel }});
+  const tgtSel = document.getElementById("targetBrowser");
+  tgtSel.value = "firefox";
+  tgtSel.dispatchEvent({{ type: "change", target: tgtSel }});
+
+  const abandonedScan2 = drainReq("/api/scan");
+  const activeScan3 = drainReq("/api/scan");
+  assert(activeScan3.body.source_browser === "helium" && activeScan3.body.target_browser === "firefox", "rapid source+target change preserved both helium and firefox");
+
+  // Stale responses from #1 and #2 arrive NOW while #3 is still pending!
+  staleSites1.resolveJson({{ sites: [{{ base_domain: "stale-zen.example", has_auth_signal: true, is_tracker_domain: false, non_waf_unpart_persistent_count: 5 }}] }});
+  staleExts1.resolveJson({{ extensions: [] }});
+  abandonedScan2.resolveJson({{ selected_source_id: "helium", selected_target_id: "arc", source_browsers: browsersList, target_browsers: browsersList, zen_profiles: [], rows: [] }});
+  await tick();
+  await tick();
+
+  // Loading state MUST still be active for #3, and stale-zen.example MUST NOT be accepted!
+  assert(!document.getElementById("catalogLoadingBar").hidden, "loading bar still active after stale responses resolved");
+  assert(!allSites.some(function(s) {{ return s.base_domain === "stale-zen.example"; }}), "stale sites response rejected");
+
+  activeScan3.resolveJson({{
+    viewer_browser_id: "zen",
+    source_browsers: browsersList,
+    target_browsers: browsersList,
+    selected_source_id: "helium",
+    selected_source_name: "Helium",
+    selected_target_id: "firefox",
+    selected_target_name: "Mozilla Firefox",
+    selected_zen_path: "/ff/default",
+    zen_running: false,
+    zen_profiles: [{{ name: "default-release", path: "/ff/default", schema_version: 16, running: false }}],
+    rows: [{{ dir_name: "Default", display_name: "HeliumMain", spaces: [], total_rows: 8, encrypted_rows: 8, ls_origins_count: 1, ls_keys_count: 2, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }}]
+  }});
+  await tick();
+  drainReq("/api/sites").resolveJson({{
+    sites: [{{ base_domain: "helium-live.example", has_auth_signal: true, is_tracker_domain: false, non_waf_unpart_persistent_count: 4, ls_key_count: 2, zen_existing_count: 0, zen_ls_key_count: 0 }}]
+  }});
+  drainReq("/api/extensions").resolveJson({{ extensions: [] }});
+  await tick();
+  await tick();
+
+  assert(document.getElementById("catalogLoadingBar").hidden, "helium->firefox loading finished");
+  assert(allSites.length === 1 && allSites[0].base_domain === "helium-live.example", "helium sites rendered");
+  assert(document.getElementById("zenStatusText").textContent === "Mozilla Firefox 已关闭", "firefox status updated");
+
+  // 3. Swap button optimistically swaps dropdowns & activates loading state
+  document.getElementById("swapBrowsersBtn").click();
+  assert(document.getElementById("sourceBrowser").value === "firefox", "swap optimistically set sourceBrowser=firefox");
+  assert(document.getElementById("targetBrowser").value === "helium", "swap optimistically set targetBrowser=helium");
+  assert(!document.getElementById("catalogLoadingBar").hidden, "swap activated catalogLoadingBar");
+
+  // Simulate scan failure on swap -> MUST clear previous browser's stale rows and reset counts to 0!
+  drainReq("/api/scan").rejectErr("读取 Firefox Profile 失败");
+  await tick();
+  await tick();
+  assert(document.getElementById("catalogLoadingBar").hidden, "swap error cleared loading bar");
+  assert(allSites.length === 0, "swap error cleared stale allSites");
+  assert(document.getElementById("cnt-all").textContent === "0", "swap error reset cnt-all to 0");
+  assert(document.getElementById("zenStatusText").textContent === "检测失败", "swap error set status badge");
+
+  // 4. Refresh button sends force_refresh=true and recovers state
+  document.getElementById("refreshBtn").click();
+  const refScan = drainReq("/api/scan");
+  assert(refScan.body.force_refresh === true, "refreshBtn sent force_refresh=true");
+  refScan.resolveJson({{
+    viewer_browser_id: "zen",
+    source_browsers: browsersList,
+    target_browsers: browsersList,
+    selected_source_id: "helium",
+    selected_source_name: "Helium",
+    selected_target_id: "firefox",
+    selected_target_name: "Mozilla Firefox",
+    selected_zen_path: "/ff/default",
+    zen_running: false,
+    zen_profiles: [{{ name: "default-release", path: "/ff/default", schema_version: 16, running: false }}],
+    rows: [{{ dir_name: "Default", display_name: "HeliumMain", spaces: [], total_rows: 8, encrypted_rows: 8, ls_origins_count: 1, ls_keys_count: 2, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }}]
+  }});
+  await tick();
+  drainReq("/api/sites").resolveJson({{
+    sites: [{{ base_domain: "discord.com", has_auth_signal: true, is_tracker_domain: false, non_waf_unpart_persistent_count: 2, ls_key_count: 3, zen_existing_count: 0, zen_ls_key_count: 0 }}]
+  }});
+  drainReq("/api/extensions").resolveJson({{ extensions: [] }});
+  await tick();
+  await tick();
+  await tick();
+  assert(document.getElementById("refreshBtnLabel").textContent === "已刷新", "manual refreshBtn shows 已刷新 confirmation");
+  selectedDomains.add("discord.com");
+  renderSitesTable();
+
+  // 5. Profile checkbox toggle: unchecking all shows dedicated source-profile hint; re-checking reloads catalog
+  const profCbs = document.querySelectorAll(".profCheck");
+  assert(profCbs.length === 1, "one profCheck present");
+  profCbs[0].checked = false;
+  profCbs[0].dispatchEvent({{ type: "change", target: profCbs[0] }});
+  await tick();
+  assert(document.getElementById("sitesBody").innerHTML.indexOf("请至少勾选上方一个「来源配置」") !== -1, "unchecked all profiles shows explicit hint");
+  profCbs[0].checked = true;
+  profCbs[0].dispatchEvent({{ type: "change", target: profCbs[0] }});
+  assert(!document.getElementById("catalogLoadingBar").hidden, "profCheck toggle showed loading bar");
+  assert(!profCbs[0].disabled, "profCheck stays interactive during profile filter reload");
+  assert(document.getElementById("btnImport").disabled, "btnImport locked during profile reload");
+  drainReq("/api/sites").resolveJson({{
+    sites: [{{ base_domain: "discord.com", has_auth_signal: true, is_tracker_domain: false, non_waf_unpart_persistent_count: 2, ls_key_count: 3, zen_existing_count: 0, zen_ls_key_count: 0 }}]
+  }});
+  drainReq("/api/extensions").resolveJson({{ extensions: [] }});
+  await tick();
+  await tick();
+  assert(document.getElementById("catalogLoadingBar").hidden, "profCheck reload finished");
+
+  // 6. Export, Rollback, OpenTarget & Encrypted Bundle Load spinners and active labels
+  document.getElementById("btnExport").click();
+  assert(!document.getElementById("spinExp").hidden, "export spinner visible");
+  assert(document.getElementById("btnExportLabel").textContent === "正在导出…", "export active label");
+  drainReq("/api/export").resolveJson({{ bundle: {{ format: "browser-sessions-bundle", profiles: [] }}, filename: "out.json" }});
+  await tick();
+  await tick();
+  assert(document.getElementById("spinExp").hidden, "export spinner hidden after done");
+  assert(document.getElementById("btnExportLabel").textContent === "导出所选 (.json)", "export label restored");
+
+  document.getElementById("btnRollback").click();
+  assert(document.getElementById("btnRollbackLabel").textContent === "再次点击确认回滚", "rollback armed label");
+  document.getElementById("btnRollback").click();
+  assert(!document.getElementById("spinRb").hidden, "rollback spinner visible");
+  assert(document.getElementById("btnRollbackLabel").textContent === "正在回滚…", "rollback active label");
+  drainReq("/api/rollback").resolveJson({{ restored_from: "/tmp/backup-1", target_relaunched: false }});
+  await tick();
+  drainReq("/api/scan").resolveJson({{
+    viewer_browser_id: "zen", source_browsers: browsersList, target_browsers: browsersList,
+    selected_source_id: "helium", selected_source_name: "Helium",
+    selected_target_id: "firefox", selected_target_name: "Mozilla Firefox",
+    selected_zen_path: "/ff/default", zen_running: false,
+    zen_profiles: [{{ name: "default-release", path: "/ff/default", schema_version: 16, running: false }}],
+    rows: [{{ dir_name: "Default", display_name: "HeliumMain", spaces: [], total_rows: 8, encrypted_rows: 8, ls_origins_count: 1, ls_keys_count: 2, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }}]
+  }});
+  await tick();
+  drainReq("/api/sites").resolveJson({{ sites: [] }});
+  drainReq("/api/extensions").resolveJson({{ extensions: [] }});
+  await tick();
+  await tick();
+  assert(document.getElementById("spinRb").hidden, "rollback spinner hidden after done");
+  assert(document.getElementById("btnRollbackLabel").textContent === "回滚上次备份", "rollback label restored");
+
+  // Encrypted .psb bundle load spinner + /api/decode_bundle + refreshAll
+  const bInput = document.getElementById("bundleFileInput");
+  bInput.dispatchEvent({{ type: "change", target: {{ files: [{{ name: "vault.psb" }}], value: "vault.psb" }} }});
+  assert(!document.getElementById("spinBundle").hidden, "bundle spinner visible on file select");
+  assert(document.getElementById("loadBundleBtnLabel").textContent === "正在加载…", "bundle active label");
+  __LAST_FILE_READER__.result = new Uint8Array([0x50, 0x53, 0x42, 0x45, 0x31, 0x00, 0x01, 0x02]).buffer;
+  const loadProm = __LAST_FILE_READER__.onload();
+  await tick();
+  drainReq("/api/decode_bundle").resolveJson({{ bundle: {{ format: "browser-sessions-bundle", version: 1, profiles: [] }} }});
+  await tick();
+  drainReq("/api/scan").resolveJson({{
+    viewer_browser_id: "zen", source_browsers: browsersList, target_browsers: browsersList,
+    selected_source_id: "__bundle__", selected_source_name: "会话文件",
+    selected_target_id: "firefox", selected_target_name: "Mozilla Firefox",
+    selected_zen_path: "/ff/default", zen_running: false,
+    zen_profiles: [{{ name: "default-release", path: "/ff/default", schema_version: 16, running: false }}],
+    rows: []
+  }});
+  await tick();
+  await loadProm;
+  assert(document.getElementById("spinBundle").hidden, "bundle spinner hidden after load");
+  assert(document.getElementById("loadBundleBtnLabel").textContent === "加载会话文件…", "bundle label restored");
+
+  print("JSC_V028_STATE_MACHINE_OK");
+}})().catch(function(e) {{
+  print("JSC_V028_ERROR: " + (e && e.stack ? e.stack : e));
+  throw e;
+}});
+"""
+        jsc_run = subprocess.run(
+            [str(jsc_bin), "-e", harness_js],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(jsc_run.returncode, 0, f"JSC v0.2.8 harness failed: {jsc_run.stdout}\\n{jsc_run.stderr}")
+        self.assertIn("JSC_V028_STATE_MACHINE_OK", jsc_run.stdout)
 
 
 if __name__ == "__main__":
