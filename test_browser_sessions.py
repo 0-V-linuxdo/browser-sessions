@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.17")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.17")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.18")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.18")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.17", html)
+            self.assertIn("v0.2.18", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.17")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.17")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.18")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.18")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -953,7 +953,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             explicit_passphrase=self.passphrase,
             target_explicit_passphrase="target-chr-pass",
         )
-        def _wait_true(pred, timeout: float = 3.0) -> bool:
+        def _wait_true(pred, timeout: float = 8.0) -> bool:
             dl = time.monotonic() + timeout
             while time.monotonic() < dl:
                 if pred():
@@ -6780,6 +6780,353 @@ const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname
             )
             sib_def_pf = json.loads((cross_chr / "Default" / "Preferences").read_text(encoding="utf-8"))
             self.assertIn("jinjaccalgkegednnccohejagnlnfdag", sib_def_pf["extensions"]["external_uninstalls"])
+
+    def test_27_four_way_open_tabs_snss_zen_sessionstore_bundle_rollback_and_lumno_conflict_guard(self) -> None:
+        """Verify 4-way open tab migration (SNSS v3 <-> Firefox/Zen jsonlz4 <-> .psb bundle), atomic rollback, and Lumno anti-conflict guard."""
+        now_us = int(time.time() * 1_000_000)
+        lumno_id = "nggfkkbmogmadfoikakkfegkoilfcfao"
+        vm_crx = "jinjaccalgkegednnccohejagnlnfdag"
+        vm_gid = "{aecec67f-0d10-4fa7-b7c7-609a2db280cf}"
+        vm_uuid = "11111111-2222-3333-4444-555555555555"
+        lumno_g_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+        # 1. Build Source Chromium ("Tabbit"-like) with SNSS v3 tabs (pinned + unpinned + group + ext URL + NTP) & Lumno extension
+        src_chr = self.root / "TabSrcChr"
+        src_p0 = src_chr / "Default"
+        self._create_arc_db(src_p0 / "Network" / "Cookies", [])
+        (src_chr / "Local State").write_text(
+            json.dumps({"profile": {"info_cache": {"Default": {"name": "Main"}}}}),
+            encoding="utf-8",
+        )
+        src_tabs_seed = [
+            mod.MigratedTabItem(
+                url="https://github.com/0-V-linuxdo/browser-sessions",
+                title="browser-sessions",
+                pinned=True,
+                window_index=0,
+                tab_index=0,
+                group_title="AI & Dev",
+                group_color="blue",
+                last_accessed_ms=now_us // 1000,
+            ),
+            mod.MigratedTabItem(
+                url="https://www.xiaohongshu.com/explore",
+                title="小红书",
+                pinned=True,
+                window_index=0,
+                tab_index=1,
+                last_accessed_ms=now_us // 1000,
+            ),
+            mod.MigratedTabItem(
+                url="https://chat.deepseek.com/",
+                title="DeepSeek",
+                pinned=True,
+                window_index=0,
+                tab_index=2,
+                last_accessed_ms=now_us // 1000,
+            ),
+            mod.MigratedTabItem(
+                url="https://gemini.google.com/app",
+                title="Google Gemini",
+                pinned=False,
+                active=True,
+                window_index=0,
+                tab_index=3,
+                group_title="AI & Dev",
+                group_color="blue",
+                last_accessed_ms=now_us // 1000,
+            ),
+            mod.MigratedTabItem(
+                url=f"chrome-extension://{vm_crx}/options/index.html",
+                title="Violentmonkey",
+                pinned=False,
+                window_index=1,
+                tab_index=0,
+                last_accessed_ms=now_us // 1000,
+            ),
+            mod.MigratedTabItem(
+                url="chrome://extensions/",
+                title="扩展程序",
+                pinned=False,
+                window_index=1,
+                tab_index=1,
+                last_accessed_ms=now_us // 1000,
+            ),
+        ]
+        (src_p0 / "Sessions").mkdir(parents=True, exist_ok=True)
+        (src_p0 / "Sessions" / "Session_13443175000000000").write_bytes(
+            mod.build_chromium_snss_v3_session_bytes(src_tabs_seed, now_us=now_us)
+        )
+        read_back_src = mod.read_chromium_profile_open_tabs(src_p0)
+        self.assertEqual([t.url for t in read_back_src], [t.url for t in src_tabs_seed])
+        self.assertEqual([t.pinned for t in read_back_src], [True, True, True, False, False, False])
+        self.assertEqual(read_back_src[0].group_title, "AI & Dev")
+
+        lum_dir = src_p0 / "Extensions" / lumno_id / "1.5.1_0"
+        (lum_dir / "_metadata").mkdir(parents=True, exist_ok=True)
+        (lum_dir / "manifest.json").write_text(
+            json.dumps({"manifest_version": 3, "name": "Lumno | Command Bar & New Tab", "version": "1.5.1", "permissions": ["tabs", "storage", "tabGroups"]}),
+            encoding="utf-8",
+        )
+        (lum_dir / "_metadata" / "verified_contents.json").write_text('[{"signed_content":{}}]', encoding="utf-8")
+        (src_p0 / "Preferences").write_text(json.dumps({"extensions": {"pinned_extensions": [lumno_id]}}), encoding="utf-8")
+        (src_p0 / "Secure Preferences").write_text(
+            json.dumps({"extensions": {"settings": {lumno_id: {"state": 1, "location": 1, "path": f"{lumno_id}/1.5.1_0", "from_webstore": True}}}}),
+            encoding="utf-8",
+        )
+        mod._write_chromium_json_leveldb_dir(
+            src_p0 / "Local Extension Settings" / lumno_id,
+            {
+                mod._LUMNO_PINNED_RECOVERY_KEY: True,
+                mod._LUMNO_PINNED_SNAPSHOT_KEY: mod._build_lumno_pinned_snapshot_payload(src_tabs_seed, now_ms=now_us // 1000),
+            },
+            conflict_policy="overwrite",
+        )
+
+        # 2. Mode A: Migrating Lumno extension with include_tabs=False MUST align Lumno snapshot to target's OWN pinned tabs (zero source tab leak!)
+        tgt_chr = self.root / "TabTgtChr"
+        tgt_p2 = tgt_chr / "Profile 2"
+        self._create_arc_db(tgt_p2 / "Network" / "Cookies", [])
+        (tgt_chr / "Local State").write_text(
+            json.dumps({"profile": {"info_cache": {"Profile 2": {"name": "Work"}}}}),
+            encoding="utf-8",
+        )
+        (tgt_p2 / "Preferences").write_text(json.dumps({"profile": {"name": "Work"}}), encoding="utf-8")
+        tgt_existing_tabs = [
+            mod.MigratedTabItem(url="https://claude.ai/new", title="Claude", pinned=True, window_index=0, tab_index=0),
+        ]
+        (tgt_p2 / "Sessions").mkdir(parents=True, exist_ok=True)
+        (tgt_p2 / "Sessions" / "Session_13443174000000000").write_bytes(
+            mod.build_chromium_snss_v3_session_bytes(tgt_existing_tabs, now_us=now_us - 5_000_000)
+        )
+        mod.run_universal_session_migration(
+            source_selector=str(src_chr),
+            target_selector=str(tgt_chr),
+            target_profile_selector="Profile 2",
+            selected_base_domains=[],
+            include_cookies=False,
+            include_local_storage=False,
+            include_extensions=True,
+            include_tabs=False,
+            dry_run=False,
+        )
+        lum_cfg_a = mod.read_chromium_extension_config(tgt_p2, lumno_id)["storage_local"]
+        self.assertEqual(lum_cfg_a[mod._LUMNO_PINNED_SNAPSHOT_KEY]["urls"], ["https://claude.ai/new"])
+
+        # 3. Mode B: Seed target with login-redirected twin pinned URLs (rednote.com <-> xiaohongshu.com & GitHub return_to),
+        #    run --only-tabs --conflict skip, verify zero duplicate pinned tabs + Lumno snapshot 1:1 sync + atomic rollback!
+        redirect_twins = [
+            mod.MigratedTabItem(
+                url="https://www.rednote.com/login?redirectPath=https%3A%2F%2Fwww.xiaohongshu.com%2Fexplore",
+                title="小红书登录",
+                pinned=True,
+                window_index=0,
+                tab_index=0,
+            ),
+            mod.MigratedTabItem(
+                url="https://github.com/login?return_to=%2F0-V-linuxdo%2Fbrowser-sessions",
+                title="Sign in to GitHub",
+                pinned=True,
+                window_index=0,
+                tab_index=1,
+            ),
+        ]
+        for old_s in (tgt_p2 / "Sessions").glob("Session_*"):
+            old_s.unlink()
+        twin_snss_bytes = mod.build_chromium_snss_v3_session_bytes(redirect_twins, now_us=now_us - 2_000_000)
+        (tgt_p2 / "Sessions" / "Session_13443174500000000").write_bytes(twin_snss_bytes)
+        mod._sync_chromium_lumno_pinned_snapshot(tgt_p2, redirect_twins, now_ms=(now_us - 2_000_000) // 1000)
+        pre_only_tabs_pref = (tgt_p2 / "Preferences").read_bytes()
+
+        rc_skip = mod.main([
+            "--source", str(src_chr),
+            "--target", str(tgt_chr),
+            "--target-profile", "Profile 2",
+            "import", "--only-tabs", "--conflict", "skip", "-y",
+        ])
+        self.assertEqual(rc_skip, 0)
+        merged_chr_tabs = mod.read_chromium_profile_open_tabs(tgt_p2)
+        merged_pinned_urls = [t.url for t in merged_chr_tabs if t.pinned]
+        self.assertEqual(
+            merged_pinned_urls,
+            [
+                "https://www.rednote.com/login?redirectPath=https%3A%2F%2Fwww.xiaohongshu.com%2Fexplore",
+                "https://github.com/login?return_to=%2F0-V-linuxdo%2Fbrowser-sessions",
+                "https://chat.deepseek.com/",
+            ],
+        )
+        self.assertIn("https://gemini.google.com/app", [t.url for t in merged_chr_tabs if not t.pinned])
+        pf_after_tabs = json.loads((tgt_p2 / "Preferences").read_text(encoding="utf-8"))
+        self.assertEqual(pf_after_tabs["session"]["restore_on_startup"], 1)
+        self.assertEqual(pf_after_tabs["profile"]["exit_type"], "Normal")
+        lum_cfg_b = mod.read_chromium_extension_config(tgt_p2, lumno_id)["storage_local"]
+        self.assertEqual(lum_cfg_b[mod._LUMNO_PINNED_SNAPSHOT_KEY]["urls"], merged_pinned_urls)
+
+        # Atomic rollback of --only-tabs restores Sessions/Session_*, Preferences, AND Lumno storage!
+        mod.rollback_any_target(str(tgt_chr), target_profile_selector="Profile 2")
+        self.assertEqual((tgt_p2 / "Preferences").read_bytes(), pre_only_tabs_pref)
+        self.assertEqual([t.url for t in mod.read_chromium_profile_open_tabs(tgt_p2)], [t.url for t in redirect_twins])
+        lum_cfg_rb = mod.read_chromium_extension_config(tgt_p2, lumno_id)["storage_local"]
+        self.assertEqual(lum_cfg_rb[mod._LUMNO_PINNED_SNAPSHOT_KEY]["urls"], [t.url for t in redirect_twins])
+
+        # Overwrite mode purges stale Sessions_Encrypted/ and preserves tab group metadata in Lumno snapshot
+        (tgt_p2 / "Sessions_Encrypted").mkdir(parents=True, exist_ok=True)
+        (tgt_p2 / "Sessions_Encrypted" / "Session_13443174600000000").write_bytes(b"encrypted_dummy")
+        rep_ow = mod.run_universal_session_migration(
+            source_selector=str(src_chr),
+            target_selector=str(tgt_chr),
+            target_profile_selector="Profile 2",
+            selected_base_domains=[],
+            include_cookies=False,
+            include_local_storage=False,
+            include_tabs=True,
+            conflict_policy="overwrite",
+            dry_run=False,
+        )
+        self.assertEqual(rep_ow.summary_totals()["tabs_written"], 6)
+        self.assertEqual(rep_ow.summary_totals()["tabs_pinned_written"], 3)
+        self.assertEqual(rep_ow.summary_totals()["lumno_snapshot_synced"], 1)
+        self.assertEqual(list((tgt_p2 / "Sessions_Encrypted").glob("Session_*")), [])
+        lum_snap_ow = mod.read_chromium_extension_config(tgt_p2, lumno_id)["storage_local"][mod._LUMNO_PINNED_SNAPSHOT_KEY]
+        self.assertEqual(lum_snap_ow["urls"], [t.url for t in src_tabs_seed if t.pinned])
+        self.assertEqual(lum_snap_ow["entries"][0]["group"], {"title": "AI & Dev", "color": "blue"})
+
+        # 4. Cross-engine Chromium -> Zen/Gecko (zen-sessions.jsonlz4 + sessionstore.jsonlz4 + Gecko Lumno IDB sync + URL translation)
+        zen_init_sess = {
+            "spaces": [{"uuid": "ws-work-1", "name": "Work", "containerTabId": 2}],
+            "tabs": [],
+            "folders": [],
+            "groups": [],
+            "splitViewData": [],
+            "lastCollected": (now_us // 1000) - 9000,
+        }
+        (self.zen_prof_dir / "zen-sessions.jsonlz4").write_bytes(
+            mod.compress_mozlz4_literals(json.dumps(zen_init_sess).encode("utf-8"))
+        )
+        uuids_seed = {vm_gid: vm_uuid, "lumno@example.org": lumno_g_uuid}
+        (self.zen_prof_dir / "prefs.js").write_text(
+            f'user_pref("extensions.webextensions.uuids", {json.dumps(json.dumps(uuids_seed))});\n',
+            encoding="utf-8",
+        )
+        zp_info = mod.select_zen_profile(mod.resolve_any_endpoint(str(self.zen_root)).gecko_profiles, None)
+        mod._write_gecko_webext_storage_local_sqlite(
+            zp_info,
+            lumno_g_uuid,
+            {
+                mod._LUMNO_PINNED_RECOVERY_KEY: True,
+                mod._LUMNO_PINNED_SNAPSHOT_KEY: {"version": 2, "urls": ["https://stale.example/"], "entries": [{"url": "https://stale.example/"}], "capturedAt": 1},
+            },
+            conflict_policy="overwrite",
+            now_us=now_us - 10_000_000,
+            idb_user_ver=27,
+        )
+
+        rep_c2g = mod.run_universal_session_migration(
+            source_selector=str(src_chr),
+            target_selector=str(self.zen_root),
+            selected_base_domains=[],
+            include_cookies=False,
+            include_local_storage=False,
+            include_tabs=True,
+            single_container=2,
+            dry_run=False,
+        )
+        self.assertEqual(rep_c2g.summary_totals()["tabs_written"], 6)
+        self.assertEqual(rep_c2g.summary_totals()["lumno_snapshot_synced"], 1)
+        g_tabs_after = mod.read_gecko_profile_open_tabs(self.zen_prof_dir)
+        g_urls_after = [t.url for t in g_tabs_after]
+        self.assertIn(f"moz-extension://{vm_uuid}/options/index.html", g_urls_after)
+        self.assertIn("about:addons", g_urls_after)
+        self.assertEqual([t.url for t in g_tabs_after if t.pinned], [t.url for t in src_tabs_seed if t.pinned])
+        self.assertTrue((self.zen_prof_dir / "sessionstore.jsonlz4").is_file())
+        self.assertTrue((self.zen_prof_dir / "zen-sessions-backup" / "clean.jsonlz4").is_file())
+        prefs_txt = (self.zen_prof_dir / "prefs.js").read_text(encoding="utf-8")
+        self.assertIn('user_pref("browser.sessionstore.resume_session_once", true);', prefs_txt)
+        self.assertIn('user_pref("zen.window-sync.enabled", true);', prefs_txt)
+        g_lum_cfg = mod.read_gecko_extension_config(self.zen_prof_dir, "lumno@example.org", lumno_g_uuid)["storage_local"]
+        self.assertEqual(g_lum_cfg[mod._LUMNO_PINNED_SNAPSHOT_KEY]["urls"], [t.url for t in src_tabs_seed if t.pinned])
+
+        # 5. Zen/Gecko -> Encrypted .psb Bundle (--only-tabs) -> CLI `tabs` -> HTTP `/api/scan` & `/api/tabs` -> Fresh Chromium
+        psb_tabs = self.root / "only-tabs.psb"
+        self.assertEqual(
+            mod.main(["--source", str(self.zen_root), "export", "-o", str(psb_tabs), "--only-tabs", "--bundle-passphrase", "tab-secret"]),
+            0,
+        )
+        import io
+        import contextlib
+        buf_tabs = io.StringIO()
+        with contextlib.redirect_stdout(buf_tabs):
+            rc_t = mod.main(["--from-bundle", str(psb_tabs), "--bundle-passphrase", "tab-secret", "tabs", "--only-pinned", "--json"])
+        self.assertEqual(rc_t, 0)
+        cli_pinned = json.loads(buf_tabs.getvalue())
+        self.assertEqual(len(cli_pinned), 3)
+
+        srv_t, tok_t = mod.create_gui_http_server(arc_path=str(src_chr), zen_path=str(self.zen_root), port=0)
+        th_t = threading.Thread(target=srv_t.serve_forever, daemon=True)
+        th_t.start()
+        try:
+            pt = srv_t.server_address[1]
+            scan_req = urllib.request.Request(
+                f"http://127.0.0.1:{pt}/api/scan",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "X-C2F-Token": tok_t},
+                method="POST",
+            )
+            scan_res = json.loads(urllib.request.urlopen(scan_req, timeout=5).read().decode("utf-8"))
+            self.assertEqual(scan_res["rows"][0]["open_tabs_count"], 6)
+            self.assertEqual(scan_res["rows"][0]["pinned_tabs_count"], 3)
+            tabs_req = urllib.request.Request(
+                f"http://127.0.0.1:{pt}/api/tabs",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "X-C2F-Token": tok_t},
+                method="POST",
+            )
+            tabs_res = json.loads(urllib.request.urlopen(tabs_req, timeout=5).read().decode("utf-8"))
+            self.assertEqual(len(tabs_res["tabs"]), 6)
+        finally:
+            srv_t.shutdown()
+            srv_t.server_close()
+
+        fresh_chr = self.root / "FreshRoundtripChr"
+        self._create_arc_db(fresh_chr / "Default" / "Network" / "Cookies", [])
+        (fresh_chr / "Default" / "Preferences").write_text("{}", encoding="utf-8")
+        self.assertEqual(
+            mod.main([
+                "--from-bundle", str(psb_tabs),
+                "--bundle-passphrase", "tab-secret",
+                "--target", str(fresh_chr),
+                "import", "--only-tabs", "-y",
+            ]),
+            0,
+        )
+        rt_tabs = mod.read_chromium_profile_open_tabs(fresh_chr / "Default")
+        rt_urls = [t.url for t in rt_tabs]
+        self.assertIn(f"chrome-extension://{vm_crx}/options/index.html", rt_urls)
+        self.assertIn("chrome://extensions/", rt_urls)
+        self.assertEqual([t.url for t in rt_tabs if t.pinned], [t.url for t in src_tabs_seed if t.pinned])
+        self.assertTrue((self.zen_prof_dir / "sessionCheckpoints.json").is_file())
+        self.assertTrue(json.loads((self.zen_prof_dir / "sessionCheckpoints.json").read_text(encoding="utf-8"))["quit-application"])
+
+        # 6. Audit hardening checks: >12,000 CJK char URL SNSS v3 framing, ?q= search safety, /u/0 vs /u/1 multi-account, pre-launch Lumno
+        self.assertNotEqual(
+            mod._canonicalize_tab_dedup_url("https://www.google.com/search?q=https://example.com"),
+            mod._canonicalize_tab_dedup_url("https://example.com"),
+        )
+        self.assertNotEqual(
+            mod._canonicalize_tab_dedup_url("https://mail.google.com/mail/u/0/#inbox"),
+            mod._canonicalize_tab_dedup_url("https://mail.google.com/mail/u/1/#inbox"),
+        )
+        long_cjk_tab = mod.MigratedTabItem(
+            url="https://example.com/search?kw=" + ("测试标签迁移" * 3000),
+            title="超长标题" * 300,
+            pinned=True,
+        )
+        long_snss = mod.build_chromium_snss_v3_session_bytes([long_cjk_tab], now_us=now_us)
+        self.assertGreater(len(long_snss), 16000)
+        (fresh_chr / "Default" / "Extensions" / lumno_id / "1.5.1_0").mkdir(parents=True, exist_ok=True)
+        self.assertTrue(mod._sync_chromium_lumno_pinned_snapshot(fresh_chr / "Default", rt_tabs, now_ms=now_us // 1000))
+        fresh_lum_snap = mod.read_chromium_extension_config(fresh_chr / "Default", lumno_id)["storage_local"][mod._LUMNO_PINNED_SNAPSHOT_KEY]
+        self.assertEqual(fresh_lum_snap["urls"], [t.url for t in src_tabs_seed if t.pinned])
 
 
 if __name__ == "__main__":

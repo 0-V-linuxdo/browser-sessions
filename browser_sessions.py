@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 
-TOOL_VERSION = "0.2.17"
+TOOL_VERSION = "0.2.18"
 
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
@@ -526,6 +526,22 @@ class ConvertedCookie:
 
 
 @dataclasses.dataclass
+class MigratedTabItem:
+    url: str
+    title: str = ""
+    pinned: bool = False
+    active: bool = False
+    window_index: int = 0
+    tab_index: int = 0
+    user_context_id: int = 0
+    group_title: str = ""
+    group_color: str = ""
+    last_accessed_ms: int = 0
+    essential: bool = False
+    workspace_name: str = ""
+
+
+@dataclasses.dataclass
 class ProfileImportStats:
     arc_profile: str
     arc_display_name: str
@@ -557,6 +573,11 @@ class ProfileImportStats:
     extensions_skipped: int = 0
     ext_storage_keys_written: int = 0
     ext_idb_items_written: int = 0
+    tabs_read: int = 0
+    tabs_written: int = 0
+    tabs_pinned_written: int = 0
+    tabs_skipped: int = 0
+    lumno_snapshot_synced: bool = False
     warnings: List[str] = dataclasses.field(default_factory=list)
     domain_counts: Dict[str, int] = dataclasses.field(default_factory=dict)
 
@@ -605,8 +626,13 @@ class ImportRunReport:
             "extensions_skipped",
             "ext_storage_keys_written",
             "ext_idb_items_written",
+            "tabs_read",
+            "tabs_written",
+            "tabs_pinned_written",
+            "tabs_skipped",
+            "lumno_snapshot_synced",
         )
-        return {k: sum(getattr(s, k) for s in self.profile_stats) for k in keys}
+        return {k: sum(int(getattr(s, k)) for s in self.profile_stats) for k in keys}
 
 
 # ---------------------------------------------------------------------------
@@ -5755,7 +5781,9 @@ def create_zen_backup(
         "prefs.js",
         "zen-sessions.jsonlz4",
         "zen-sessions-backup/clean.jsonlz4",
+        "zen-sessions-backup/recovery.baklz4",
         "sessionstore.jsonlz4",
+        "sessionCheckpoints.json",
         "sessionstore-backups/recovery.jsonlz4",
         "sessionstore-backups/recovery.baklz4",
         "sessionstore-backups/previous.jsonlz4",
@@ -7202,6 +7230,7 @@ def _run_chromium_to_gecko_migration(
     include_session: bool = False,
     include_local_storage: bool = True,
     include_extensions: bool = False,
+    include_tabs: bool = False,
     selected_extension_ids: Optional[Sequence[str]] = None,
     install_missing_extensions: bool = True,
     strip_waf_cookies: bool = True,
@@ -7234,7 +7263,7 @@ def _run_chromium_to_gecko_migration(
     if selected_base_domains is not None:
         allowed_bds = {strip_brackets_and_dots(d) for d in selected_base_domains if strip_brackets_and_dots(d)}
         if not allowed_bds:
-            if include_extensions and (selected_extension_ids is None or len(selected_extension_ids) > 0):
+            if (include_extensions and (selected_extension_ids is None or len(selected_extension_ids) > 0)) or include_tabs:
                 include_cookies = False
                 include_local_storage = False
             else:
@@ -7283,8 +7312,8 @@ def _run_chromium_to_gecko_migration(
     touched_ls_dirs: List[str] = []
     waf_target_cohorts: Set[Tuple[int, str]] = set()
 
-    if not include_cookies and not include_local_storage and not include_extensions:
-        raise MigrationError("不能同时关闭 Cookie、Local Storage 与拓展迁移。", "bad_args")
+    if not include_cookies and not include_local_storage and not include_extensions and not include_tabs:
+        raise MigrationError("不能同时关闭 Cookie、Local Storage、拓展与标签页迁移。", "bad_args")
 
     primary_kc = source_spec.keychain_services[0] if source_spec.keychain_services else ("Chrome Safe Storage", "Chrome")
     with EphemeralArcKeyVault(
@@ -7404,6 +7433,10 @@ def _run_chromium_to_gecko_migration(
         )
         touched_ls_dirs.extend(ext_plan_dirs)
 
+    if include_tabs or include_extensions:
+        for lumno_uuid in _find_gecko_lumno_uuids(zen_prof.path):
+            touched_ls_dirs.append(f"moz-extension+++{lumno_uuid}^userContextId=4294967295")
+
     ext_results: List[Dict[str, Any]] = []
     try:
         if not dry_run:
@@ -7413,7 +7446,7 @@ def _run_chromium_to_gecko_migration(
                 include_extensions=include_extensions,
                 touched_xpi_names=ext_plan_xpis,
             )
-            if include_cookies or include_local_storage:
+            if include_cookies or include_local_storage or include_tabs:
                 created_containers = ensure_zen_containers_written(zen_prof.containers_path, mappings)
 
         preserved_disc_bds: Set[str] = set()
@@ -7513,6 +7546,29 @@ def _run_chromium_to_gecko_migration(
                 now_us=now_us,
                 dry_run=dry_run,
                 backup_dir=backup_dir,
+            )
+        if include_tabs and batches:
+            gecko_uuid_map = _parse_gecko_uuids_from_prefs(zen_prof.path)
+            origin_map_c2g: Dict[str, str] = {}
+            for crx_k, known_meta in _CRX_TO_KNOWN_EXT.items():
+                gid_m = known_meta[2] if isinstance(known_meta, tuple) and len(known_meta) > 2 else None
+                if gid_m and gid_m in gecko_uuid_map:
+                    origin_map_c2g[f"chrome-extension://{crx_k}/"] = f"moz-extension://{gecko_uuid_map[gid_m]}/"
+            combined_c2g_tabs: List[MigratedTabItem] = []
+            for arc_prof in arc_profiles:
+                m_c2g = mapping_by_dir[arc_prof.dir_name]
+                for tb_c in read_chromium_profile_open_tabs(arc_prof.profile_dir, arc_root=arc_root):
+                    combined_c2g_tabs.append(dataclasses.replace(tb_c, user_context_id=m_c2g.user_context_id))
+            apply_tabs_to_gecko(
+                zen_prof,
+                combined_c2g_tabs,
+                batches[0][1],
+                src_engine="chromium",
+                conflict_policy=conflict_policy,
+                ext_origin_map=origin_map_c2g,
+                exclude_domain_filters=exclude_domain_filters,
+                now_us=now_us,
+                dry_run=dry_run,
             )
         write_ok = not dry_run
     except Exception:
@@ -8961,6 +9017,7 @@ def create_chromium_backup(
     *,
     touched_ext_ids: Sequence[str] = (),
     external_descriptor_paths: Sequence[Path] = (),
+    include_tabs: bool = False,
 ) -> Path:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     backups_root = target_profile.profile_dir / "c2f-session-backups"
@@ -8978,6 +9035,8 @@ def create_chromium_backup(
     core_files = [rel_cookie, rel_cookie + "-wal", rel_cookie + "-shm", rel_cookie + "-journal"]
     if touched_ext_ids:
         core_files.extend(["Preferences", "Secure Preferences"])
+    elif include_tabs:
+        core_files.append("Preferences")
     backed_up_files: List[Dict[str, Any]] = []
     for rel in core_files:
         src = target_profile.profile_dir / rel
@@ -9082,6 +9141,28 @@ def create_chromium_backup(
         else:
             ext_desc_records.append({"abs_path": str(ep_res), "existed": False})
 
+    tab_sess_records: Dict[str, Any] = {}
+    if include_tabs:
+        for s_key, s_folder, b_sub in (
+            ("chromium_sessions", "Sessions", "chromium_sessions"),
+            ("chromium_sessions_encrypted", "Sessions_Encrypted", "chromium_sessions_encrypted"),
+        ):
+            s_dir_p = target_profile.profile_dir / s_folder
+            if s_dir_p.is_dir():
+                b_dst_p = backup_dir / b_sub
+                b_dst_p.mkdir(parents=True, exist_ok=True)
+                sh_map: Dict[str, str] = {}
+                for s_it in sorted(s_dir_p.iterdir(), key=lambda p: p.name):
+                    if s_it.is_file() and not s_it.is_symlink():
+                        df_s = b_dst_p / s_it.name
+                        shutil.copy2(s_it, df_s)
+                        if os.name != "nt":
+                            df_s.chmod(0o600)
+                        sh_map[s_it.name] = hashlib.sha256(df_s.read_bytes()).hexdigest()
+                tab_sess_records[s_key] = {"existed": True, "files": sh_map}
+            else:
+                tab_sess_records[s_key] = {"existed": False, "files": {}}
+
     manifest = {
         "tool": "browser_sessions",
         "engine": "chromium",
@@ -9093,6 +9174,7 @@ def create_chromium_backup(
         "indexeddb": idb_records,
         "ext_settings": ext_settings_records,
         "ext_descriptors": ext_desc_records,
+        **tab_sess_records,
     }
     mpath = backup_dir / "manifest.json"
     mpath.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -9267,6 +9349,32 @@ def rollback_chromium_backup(
             else:
                 if td.exists():
                     shutil.rmtree(td)
+
+        for s_key, s_folder, b_sub in (
+            ("chromium_sessions", "Sessions", "chromium_sessions"),
+            ("chromium_sessions_encrypted", "Sessions_Encrypted", "chromium_sessions_encrypted"),
+        ):
+            if s_key not in manifest:
+                continue
+            s_rec = manifest.get(s_key) or {}
+            dest_sd = profile_dir / s_folder
+            if s_rec.get("existed"):
+                src_sd = _resolve_safe_subpath(backup_dir, b_sub, err_label="标签页会话备份源目录")
+                exp_sf = s_rec.get("files") or {}
+                for fn_s, sha_s in exp_sf.items():
+                    sf_p = _resolve_safe_subpath(src_sd, str(fn_s), err_label="标签页会话备份文件")
+                    if not sf_p.is_file() or hashlib.sha256(sf_p.read_bytes()).hexdigest() != sha_s:
+                        raise MigrationError(f"标签页会话备份文件校验失败: {sf_p}", "backup_corrupt")
+                tmp_sd = profile_dir / f".{s_folder}.restore-{os.getpid()}"
+                if tmp_sd.exists():
+                    shutil.rmtree(tmp_sd)
+                tmp_sd.mkdir(parents=True, exist_ok=True)
+                for fn_s in exp_sf:
+                    shutil.copy2(src_sd / fn_s, tmp_sd / fn_s)
+                _atomic_swap_dir(tmp_sd, dest_sd)
+            else:
+                if dest_sd.exists():
+                    shutil.rmtree(dest_sd)
 
         allowed_ext_desc_root = (profile_dir.parent.parent if profile_dir.parent.name == "User Data" else profile_dir.parent).resolve()
         for drec in manifest.get("ext_descriptors", []):
@@ -15510,6 +15618,8 @@ def apply_extensions_to_gecko(
 
         if _repair_all_broken_gecko_ext_idb_schemas(zen_prof, fallback_user_ver=idb_ver) > 0:
             did_touch_storage = True
+        if _sync_gecko_lumno_pinned_snapshot(zen_prof, read_gecko_profile_open_tabs(zen_prof.path), now_us=now_us):
+            did_touch_storage = True
 
         if sync_batch:
             sync_existed_before = (zen_prof.path / "storage-sync-v2.sqlite").is_file()
@@ -16455,6 +16565,12 @@ def _apply_extensions_to_chromium_inner(
     if not dry_run and ext_ls_batches:
         dummy_st = ProfileImportStats(target_profile.dir_name, target_profile.display_name, 0, target_profile.display_name)
         apply_local_storage_to_chromium(target_profile, [(ext_ls_batches, dummy_st)], conflict_policy=conflict_policy, now_us=now_us, dry_run=False)
+    if not dry_run:
+        _sync_chromium_lumno_pinned_snapshot(
+            target_profile.profile_dir,
+            read_chromium_profile_open_tabs(target_profile.profile_dir),
+            now_ms=now_us // 1000,
+        )
 
     guide_path_str: Optional[str] = None
     if not dry_run and pending_store_items:
@@ -16559,6 +16675,1375 @@ def print_extensions_table(
     print("=" * 102 + "\n")
 
 
+_LUMNO_CRX_IDS: Set[str] = {
+    "nggfkkbmogmadfoikakkfegkoilfcfao",
+    "kkcjcneagmlhpeaafngjdlpcfjakejgb",
+}
+_LUMNO_PINNED_SNAPSHOT_KEY = "_x_extension_pinned_tab_snapshot_2026_unique_"
+_LUMNO_PINNED_RECOVERY_KEY = "_x_extension_pinned_tab_recovery_enabled_2026_unique_"
+
+_BLANK_NEWTAB_URLS: Set[str] = {
+    "",
+    "about:blank",
+    "about:newtab",
+    "about:home",
+    "about:privatebrowsing",
+    "chrome://newtab",
+    "chrome://newtab/",
+    "chrome://new-tab-page",
+    "chrome://new-tab-page/",
+    "edge://newtab",
+    "edge://newtab/",
+    "brave://newtab",
+    "brave://newtab/",
+    "vivaldi://newtab",
+    "vivaldi://newtab/",
+    "arc://newtab",
+    "arc://newtab/",
+    "tabbit://newtab",
+    "tabbit://newtab/",
+}
+
+
+def _unwrap_redirect_target_url(raw_url: str) -> str:
+    cur = raw_url.strip()
+    for _ in range(4):
+        try:
+            sp = urllib.parse.urlsplit(cur)
+        except Exception:
+            break
+        q_str = sp.query
+        if not q_str and "#" in cur:
+            frag = sp.fragment
+            if "?" in frag:
+                q_str = frag.split("?", 1)[1]
+        if not q_str:
+            break
+        qs = urllib.parse.parse_qs(q_str, keep_blank_values=False)
+        qs_low = {k.lower(): v for k, v in qs.items()}
+        next_u: Optional[str] = None
+        for qk in (
+            "redirecturl",
+            "redirect_url",
+            "redirectpath",
+            "redirect_path",
+            "redirect_uri",
+            "redirect_after_login",
+            "redirect",
+            "returnurl",
+            "return_url",
+            "return_to",
+            "callbackurl",
+            "callback_url",
+            "continue",
+            "next",
+            "goto",
+            "target",
+            "ru",
+            "url",
+        ):
+            vals = qs_low.get(qk)
+            if vals:
+                cand = urllib.parse.unquote(vals[0]).strip()
+                if cand.startswith(("http://", "https://")):
+                    next_u = cand
+                    break
+                if cand.startswith("/") and not cand.startswith("//") and sp.scheme in ("http", "https") and sp.netloc:
+                    next_u = f"{sp.scheme}://{sp.netloc}{cand}"
+                    break
+        if not next_u or next_u == cur:
+            break
+        cur = next_u
+    return cur
+
+
+def _canonicalize_tab_dedup_url(raw_url: str) -> str:
+    unwrapped = _unwrap_redirect_target_url(raw_url)
+    try:
+        sp = urllib.parse.urlsplit(unwrapped)
+    except Exception:
+        return unwrapped.strip()
+    scheme = (sp.scheme or "").lower()
+    host = (sp.netloc or "").lower()
+    if host in ("www.rednote.com", "rednote.com"):
+        host = "www.xiaohongshu.com" if host.startswith("www.") else "xiaohongshu.com"
+    path = sp.path or ""
+    if path.endswith("/") and len(path) > 1:
+        path = path.rstrip("/")
+    elif path == "/":
+        path = ""
+    if path in ("/login", "/signin", "/auth/login") and not sp.query and not sp.fragment:
+        path = ""
+    return urllib.parse.urlunsplit((scheme, host, path, sp.query, sp.fragment))
+
+
+def _translate_tab_url_for_target(
+    raw_url: str,
+    *,
+    src_engine: str,
+    dst_engine: str,
+    ext_origin_map: Optional[Dict[str, str]] = None,
+    exclude_domain_filters: Sequence[str] = (),
+) -> Optional[str]:
+    u = str(raw_url or "").strip()
+    if not u or u.lower() in _BLANK_NEWTAB_URLS:
+        return None
+    low = u.lower()
+    if low.startswith(("javascript:", "blob:", "devtools://", "view-source:")):
+        return None
+    if ext_origin_map:
+        for s_pfx, d_pfx in ext_origin_map.items():
+            if s_pfx and d_pfx and low.startswith(s_pfx.lower()):
+                u = d_pfx.rstrip("/") + "/" + u[len(s_pfx.rstrip("/")):].lstrip("/")
+                low = u.lower()
+                break
+    if low.startswith(("http://", "https://")):
+        host = (urllib.parse.urlsplit(u).hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "[::1]", "::1"):
+            try:
+                sp_l = urllib.parse.urlsplit(u)
+                if sp_l.port == 18924 and "job=" in (sp_l.query or ""):
+                    return None
+            except Exception:
+                pass
+        if exclude_domain_filters and host and not domain_matches_filter(host, (), exclude_domain_filters):
+            return None
+        return u
+    if low.startswith(("file://", "ftp://", "data:", "mailto:")):
+        return u
+    if src_engine == dst_engine:
+        return u
+    if dst_engine == "gecko":
+        if low.startswith("chrome://extensions"):
+            return "about:addons"
+        if low.startswith("chrome://downloads"):
+            return "about:downloads"
+        if low.startswith(("about:", "moz-extension://")):
+            return u
+        return None
+    if dst_engine == "chromium":
+        if low.startswith("about:addons"):
+            return "chrome://extensions/"
+        if low.startswith("about:downloads"):
+            return "chrome://downloads/"
+        if low.startswith(("chrome://", "chrome-extension://")):
+            return u
+        return None
+    return u
+
+
+def _pickle_pack_bytes(raw: bytes) -> bytes:
+    pad = (-len(raw)) & 3
+    return struct.pack("<I", len(raw)) + raw + (b"\x00" * pad)
+
+
+def _pickle_pack_str(val: str) -> bytes:
+    return _pickle_pack_bytes(str(val or "").encode("utf-8", errors="surrogatepass"))
+
+
+def _pickle_pack_str16(val: str) -> bytes:
+    raw16 = str(val or "").encode("utf-16le", errors="surrogatepass")
+    pad = (-len(raw16)) & 3
+    return struct.pack("<I", len(raw16) // 2) + raw16 + (b"\x00" * pad)
+
+
+def _pickle_read_str(buf: bytes, pos: int) -> Optional[Tuple[str, int]]:
+    if pos + 4 > len(buf):
+        return None
+    blen = struct.unpack_from("<I", buf, pos)[0]
+    pos += 4
+    if blen > len(buf) - pos:
+        return None
+    s = buf[pos:pos + blen].decode("utf-8", errors="replace")
+    return s, (pos + blen + 3) & ~3
+
+
+def _pickle_read_str16(buf: bytes, pos: int) -> Optional[Tuple[str, int]]:
+    if pos + 4 > len(buf):
+        return None
+    ulen = struct.unpack_from("<I", buf, pos)[0]
+    pos += 4
+    blen = ulen * 2
+    if blen > len(buf) - pos:
+        return None
+    s = buf[pos:pos + blen].decode("utf-16le", errors="replace")
+    return s, (pos + blen + 3) & ~3
+
+
+def _snss_pack_cmd(cmd_id: int, payload: bytes = b"") -> bytes:
+    total = 1 + len(payload)
+    if total > 0xFFFF:
+        raise MigrationError(f"SNSS 命令记录超出 64 KiB 上限 (cmd={cmd_id}, len={total})", "snss_overflow")
+    return struct.pack("<HB", total, cmd_id & 0xFF) + payload
+
+
+_CHROMIUM_TAB_GROUP_COLORS: Tuple[str, ...] = (
+    "grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange",
+)
+
+
+def read_chromium_profile_open_tabs(
+    profile_dir: Path,
+    *,
+    arc_root: Optional[Path] = None,
+) -> List[MigratedTabItem]:
+    sess_dir = profile_dir / "Sessions"
+    candidates: List[Tuple[int, int, Path]] = []
+    if sess_dir.is_dir():
+        for fp in sess_dir.iterdir():
+            if not fp.is_file() or fp.is_symlink() or not fp.name.startswith("Session_"):
+                continue
+            ts_part = fp.name[len("Session_"):]
+            ts_num = int(ts_part) if ts_part.isdigit() else 0
+            try:
+                st = fp.stat()
+                if st.st_size >= 8:
+                    candidates.append((ts_num, st.st_mtime_ns, fp))
+            except OSError:
+                continue
+    candidates.sort(reverse=True)
+
+    for _, _, fp in candidates:
+        try:
+            raw = fp.read_bytes()
+        except OSError:
+            continue
+        if len(raw) < 8 or raw[:4] != b"SNSS":
+            continue
+        ver = struct.unpack_from("<I", raw, 4)[0]
+        if ver not in (1, 3):
+            continue
+        tab_win: Dict[int, int] = {}
+        tab_idx_map: Dict[int, int] = {}
+        tab_pinned: Dict[int, bool] = {}
+        tab_navs: Dict[int, Dict[int, Tuple[str, str]]] = {}
+        tab_sel_nav: Dict[int, int] = {}
+        tab_last_us: Dict[int, int] = {}
+        tab_grp_tok: Dict[int, Tuple[int, int]] = {}
+        grp_meta: Dict[Tuple[int, int], Tuple[str, str]] = {}
+        win_sel_idx: Dict[int, int] = {}
+        win_type: Dict[int, int] = {}
+        closed_tabs: Set[int] = set()
+        closed_wins: Set[int] = set()
+        active_win: Optional[int] = None
+        order_seq = 0
+        tab_seen_order: Dict[int, int] = {}
+
+        pos = 8
+        while pos + 2 <= len(raw):
+            sz = struct.unpack_from("<H", raw, pos)[0]
+            pos += 2
+            if sz == 0 or pos + sz > len(raw):
+                break
+            cid = raw[pos]
+            pl = raw[pos + 1:pos + sz]
+            pos += sz
+            if cid == 0 and len(pl) >= 8:
+                wid, tid = struct.unpack_from("<II", pl, 0)
+                tab_win[tid] = wid
+                closed_tabs.discard(tid)
+                closed_wins.discard(wid)
+                order_seq += 1
+                tab_seen_order.setdefault(tid, order_seq)
+            elif cid == 2 and len(pl) >= 8:
+                tid, vidx = struct.unpack_from("<II", pl, 0)
+                tab_idx_map[tid] = vidx
+            elif cid == 6 and len(pl) >= 16:
+                psize = struct.unpack_from("<I", pl, 0)[0]
+                pbuf = pl[4:4 + min(psize, len(pl) - 4)]
+                if len(pbuf) >= 12:
+                    tid, nidx = struct.unpack_from("<II", pbuf, 0)
+                    u_res = _pickle_read_str(pbuf, 8)
+                    if u_res is not None:
+                        u_str, p_next = u_res
+                        t_res = _pickle_read_str16(pbuf, p_next)
+                        t_str = t_res[0] if t_res is not None else ""
+                        tab_navs.setdefault(tid, {})[nidx] = (u_str, t_str)
+                        closed_tabs.discard(tid)
+                        order_seq += 1
+                        tab_seen_order.setdefault(tid, order_seq)
+            elif cid == 7 and len(pl) >= 8:
+                tid, sidx = struct.unpack_from("<II", pl, 0)
+                tab_sel_nav[tid] = sidx
+            elif cid == 8 and len(pl) >= 8:
+                wid, sidx = struct.unpack_from("<II", pl, 0)
+                win_sel_idx[wid] = sidx
+                closed_wins.discard(wid)
+            elif cid == 9 and len(pl) >= 8:
+                wid, wtp = struct.unpack_from("<II", pl, 0)
+                win_type[wid] = wtp
+                closed_wins.discard(wid)
+            elif cid == 12 and len(pl) >= 5:
+                tid = struct.unpack_from("<I", pl, 0)[0]
+                tab_pinned[tid] = bool(pl[4])
+            elif cid == 16 and len(pl) >= 4:
+                tid = struct.unpack_from("<I", pl, 0)[0]
+                closed_tabs.add(tid)
+            elif cid == 17 and len(pl) >= 4:
+                wid = struct.unpack_from("<I", pl, 0)[0]
+                closed_wins.add(wid)
+            elif cid == 20 and len(pl) >= 4:
+                active_win = struct.unpack_from("<I", pl, 0)[0]
+            elif cid == 21 and len(pl) >= 12:
+                if len(pl) >= 16:
+                    tid, _, t_us = struct.unpack_from("<IIQ", pl, 0)
+                    tab_last_us[tid] = t_us
+            elif cid == 25 and len(pl) >= 24:
+                tid = struct.unpack_from("<I", pl, 0)[0]
+                if len(pl) >= 32:
+                    gh, gl, has_g = struct.unpack_from("<QQQ", pl, 8)
+                    if has_g and (gh or gl):
+                        tab_grp_tok[tid] = (gh, gl)
+                    else:
+                        tab_grp_tok.pop(tid, None)
+                else:
+                    gh, gl = struct.unpack_from("<QQ", pl, 8)
+                    if gh or gl:
+                        tab_grp_tok[tid] = (gh, gl)
+                    else:
+                        tab_grp_tok.pop(tid, None)
+            elif cid == 27 and len(pl) >= 24:
+                psize = struct.unpack_from("<I", pl, 0)[0]
+                pbuf = pl[4:4 + min(psize, len(pl) - 4)]
+                if len(pbuf) >= 20:
+                    gh, gl = struct.unpack_from("<QQ", pbuf, 0)
+                    gt_res = _pickle_read_str16(pbuf, 16)
+                    if gt_res is not None:
+                        gt_str, c_pos = gt_res
+                        c_idx = struct.unpack_from("<I", pbuf, c_pos)[0] if c_pos + 4 <= len(pbuf) else 0
+                        c_name = _CHROMIUM_TAB_GROUP_COLORS[c_idx] if c_idx < len(_CHROMIUM_TAB_GROUP_COLORS) else "grey"
+                        grp_meta[(gh, gl)] = (gt_str, c_name)
+
+        live_tids = [tid for tid in tab_navs if tid not in closed_tabs and tab_navs[tid]]
+        if not live_tids:
+            continue
+        non_closed_tids = [tid for tid in live_tids if tab_win.get(tid, 0) not in closed_wins]
+        eff_tids = non_closed_tids if non_closed_tids else live_tids
+
+        by_win: Dict[int, List[int]] = {}
+        for tid in eff_tids:
+            wid = tab_win.get(tid, 1)
+            by_win.setdefault(wid, []).append(tid)
+
+        normal_wids = [w for w in by_win if win_type.get(w, 0) == 0]
+        eff_wids = normal_wids if normal_wids else list(by_win.keys())
+        eff_wids.sort(key=lambda w: (0 if (active_win is not None and w == active_win) else 1, w))
+
+        out_tabs: List[MigratedTabItem] = []
+        for w_idx, wid in enumerate(eff_wids):
+            tids = by_win[wid]
+            tids.sort(key=lambda t: (0 if tab_pinned.get(t, False) else 1, tab_idx_map.get(t, 999999), tab_seen_order.get(t, 0)))
+            sel_vidx = win_sel_idx.get(wid, -1)
+            win_items: List[MigratedTabItem] = []
+            active_assigned = False
+            for local_i, tid in enumerate(tids):
+                nmap = tab_navs[tid]
+                s_nav = tab_sel_nav.get(tid)
+                if s_nav is None or s_nav not in nmap:
+                    s_nav = max(nmap.keys())
+                u_str, t_str = nmap[s_nav]
+                if not u_str or u_str.strip().lower() in _BLANK_NEWTAB_URLS:
+                    continue
+                raw_us = tab_last_us.get(tid, 0)
+                la_ms = max(0, (raw_us - CHROMIUM_EPOCH_OFFSET_US) // 1000) if raw_us > CHROMIUM_EPOCH_OFFSET_US else 0
+                g_title, g_color = "", ""
+                gtok = tab_grp_tok.get(tid)
+                if gtok and gtok in grp_meta:
+                    g_title, g_color = grp_meta[gtok]
+                is_act = (w_idx == 0) and (tab_idx_map.get(tid, local_i) == sel_vidx) and not active_assigned
+                if is_act:
+                    active_assigned = True
+                win_items.append(
+                    MigratedTabItem(
+                        url=u_str.strip(),
+                        title=t_str.strip(),
+                        pinned=bool(tab_pinned.get(tid, False)),
+                        active=is_act,
+                        window_index=w_idx,
+                        tab_index=len(win_items),
+                        user_context_id=0,
+                        group_title=g_title,
+                        group_color=g_color,
+                        last_accessed_ms=la_ms,
+                    )
+                )
+            if w_idx == 0 and win_items and not any(x.active for x in win_items):
+                win_items[-1].active = True
+            out_tabs.extend(win_items)
+        if out_tabs:
+            return out_tabs
+
+    sb_root = arc_root if arc_root is not None else profile_dir.parent
+    sb_file = sb_root / "StorableSidebar.json"
+    if sb_file.is_file() and not sb_file.is_symlink():
+        try:
+            sb_obj = json.loads(sb_file.read_text(encoding="utf-8", errors="replace"))
+            arc_tabs: List[MigratedTabItem] = []
+            target_p_name = profile_dir.name
+
+            def _walk_arc(node: Any) -> None:
+                if isinstance(node, dict):
+                    td = node.get("data")
+                    if isinstance(td, dict) and isinstance(td.get("tab"), dict):
+                        tb = td["tab"]
+                        u_a = str(tb.get("savedURL") or tb.get("url") or "").strip()
+                        if u_a and u_a.lower() not in _BLANK_NEWTAB_URLS:
+                            arc_tabs.append(
+                                MigratedTabItem(
+                                    url=u_a,
+                                    title=str(tb.get("savedTitle") or node.get("title") or "").strip(),
+                                    pinned=True,
+                                    window_index=0,
+                                    tab_index=len(arc_tabs),
+                                )
+                            )
+                    for cv in node.values():
+                        _walk_arc(cv)
+                elif isinstance(node, list):
+                    for ci in node:
+                        _walk_arc(ci)
+
+            if target_p_name == "Default":
+                _walk_arc(sb_obj)
+            if arc_tabs:
+                arc_tabs[0].active = True
+                return arc_tabs
+        except Exception:
+            pass
+    return []
+
+
+def build_chromium_snss_v3_session_bytes(
+    tabs: Sequence[MigratedTabItem],
+    *,
+    now_us: Optional[int] = None,
+) -> bytes:
+    eff_now_us = int(now_us if now_us is not None else time.time() * 1_000_000)
+    ft_now_us = eff_now_us + CHROMIUM_EPOCH_OFFSET_US
+    by_win: Dict[int, List[Tuple[int, MigratedTabItem]]] = {}
+    for ord_i, tb in enumerate(tabs):
+        u_clean = str(tb.url or "").strip()
+        if not u_clean or u_clean.lower() in _BLANK_NEWTAB_URLS:
+            continue
+        by_win.setdefault(max(0, int(tb.window_index or 0)), []).append((ord_i, tb))
+
+    buf = bytearray(b"SNSS\x03\x00\x00\x00")
+    if not by_win:
+        buf.extend(_snss_pack_cmd(255, b""))
+        return bytes(buf)
+
+    next_tid = 1000
+    first_wid: Optional[int] = None
+    active_wid: Optional[int] = None
+    grp_tokens: Dict[Tuple[int, str, str], Tuple[int, int]] = {}
+
+    for w_ord, w_key in enumerate(sorted(by_win.keys())):
+        wid = 100 + w_ord
+        if first_wid is None:
+            first_wid = wid
+        entries = by_win[w_key]
+        entries.sort(key=lambda item: (0 if item[1].pinned else 1, int(item[1].tab_index or 0), item[0]))
+
+        buf.extend(_snss_pack_cmd(14, struct.pack("<iiiiii", wid, 60 + (w_ord * 24), 60 + (w_ord * 24), 1440, 900, 1)))
+        buf.extend(_snss_pack_cmd(9, struct.pack("<II", wid, 0)))
+
+        sel_vidx = len(entries) - 1
+        for v_idx, (_, tb) in enumerate(entries):
+            if tb.active:
+                sel_vidx = v_idx
+                active_wid = wid
+                break
+
+        for v_idx, (_, tb) in enumerate(entries):
+            tid = next_tid
+            next_tid += 1
+            raw_u_bytes = str(tb.url).strip().encode("utf-8", errors="surrogatepass")
+            url_s = (
+                str(tb.url).strip()
+                if len(raw_u_bytes) <= 16384
+                else raw_u_bytes[:16384].decode("utf-8", errors="ignore")
+            )
+            title_s = str(tb.title or url_s).strip()[:1024]
+            tab_ft = (
+                int(tb.last_accessed_ms) * 1000 + CHROMIUM_EPOCH_OFFSET_US
+                if int(tb.last_accessed_ms or 0) > 0
+                else ft_now_us
+            )
+
+            buf.extend(_snss_pack_cmd(0, struct.pack("<II", wid, tid)))
+            buf.extend(_snss_pack_cmd(2, struct.pack("<II", tid, v_idx)))
+            if tb.pinned:
+                buf.extend(_snss_pack_cmd(12, struct.pack("<II", tid, 1)))
+
+            if tb.group_title:
+                g_key = (w_ord, tb.group_title.strip()[:80], (tb.group_color or "grey").strip().lower())
+                if g_key not in grp_tokens:
+                    digest = hashlib.sha256(f"{g_key[0]}:{g_key[1]}:{g_key[2]}".encode("utf-8")).digest()
+                    gh, gl = struct.unpack_from("<QQ", digest, 0)
+                    if gh == 0 and gl == 0:
+                        gl = 1
+                    grp_tokens[g_key] = (gh, gl)
+                    c_idx = _CHROMIUM_TAB_GROUP_COLORS.index(g_key[2]) if g_key[2] in _CHROMIUM_TAB_GROUP_COLORS else 0
+                    g_pbody = struct.pack("<QQ", gh, gl) + _pickle_pack_str16(g_key[1]) + struct.pack("<I", c_idx)
+                    buf.extend(_snss_pack_cmd(27, struct.pack("<I", len(g_pbody)) + g_pbody))
+                gh_t, gl_t = grp_tokens[g_key]
+                buf.extend(_snss_pack_cmd(25, struct.pack("<IIQQQ", tid, 0, gh_t, gl_t, 1)))
+
+            def _build_nav_body(orig_u_str: str, ttl_str: str) -> bytes:
+                return (
+                    struct.pack("<II", tid, 0)
+                    + _pickle_pack_str(url_s)
+                    + _pickle_pack_str16(ttl_str)
+                    + _pickle_pack_bytes(b"")
+                    + struct.pack("<II", 8, 0)
+                    + _pickle_pack_str("")
+                    + struct.pack("<I", 2)
+                    + _pickle_pack_str(orig_u_str)
+                    + struct.pack("<IQ", 0, tab_ft)
+                    + _pickle_pack_str16("")
+                    + struct.pack("<IIIqQqI", 200, 1, 0, tab_ft, 0xFFFFFFFFFFFFFFFF, tab_ft, 0)
+                )
+
+            nav_body = _build_nav_body(url_s, title_s)
+            if 5 + len(nav_body) > 0xFFFF:
+                nav_body = _build_nav_body("", title_s[:256])
+            buf.extend(_snss_pack_cmd(6, struct.pack("<I", len(nav_body)) + nav_body))
+            buf.extend(_snss_pack_cmd(7, struct.pack("<II", tid, 0)))
+            buf.extend(_snss_pack_cmd(21, struct.pack("<IIQ", tid, 0, tab_ft)))
+
+        buf.extend(_snss_pack_cmd(8, struct.pack("<II", wid, max(0, sel_vidx))))
+
+    buf.extend(_snss_pack_cmd(20, struct.pack("<I", active_wid if active_wid is not None else (first_wid or 100))))
+    buf.extend(_snss_pack_cmd(255, b""))
+    return bytes(buf)
+
+
+def read_gecko_profile_open_tabs(profile_dir: Path) -> List[MigratedTabItem]:
+    out_tabs: List[MigratedTabItem] = []
+    seen_sync_ids: Set[str] = set()
+    seen_tuples: Set[Tuple[str, bool, int]] = set()
+
+    def _extract_gecko_tab_obj(
+        t_obj: Dict[str, Any],
+        *,
+        w_idx: int,
+        t_idx: int,
+        is_active: bool,
+        space_map: Dict[str, str],
+        grp_map: Dict[str, Tuple[str, str]],
+    ) -> Optional[MigratedTabItem]:
+        if bool(t_obj.get("zenIsEmpty")):
+            return None
+        entries = t_obj.get("entries")
+        if not isinstance(entries, list) or not entries:
+            return None
+        e_idx = int(t_obj.get("index") or len(entries)) - 1
+        if e_idx < 0 or e_idx >= len(entries):
+            e_idx = len(entries) - 1
+        ent = entries[e_idx]
+        if not isinstance(ent, dict):
+            return None
+        u_s = str(ent.get("url") or "").strip()
+        if not u_s or u_s.lower() in _BLANK_NEWTAB_URLS:
+            return None
+        t_s = str(ent.get("title") or t_obj.get("zenStaticLabel") or "").strip()
+        is_pin = bool(t_obj.get("pinned") or t_obj.get("zenEssential"))
+        try:
+            ucid = max(0, int(t_obj.get("userContextId") or 0))
+        except (TypeError, ValueError):
+            ucid = 0
+        if ucid >= 0x7FFFFFFF:
+            ucid = 0
+        g_id = str(t_obj.get("groupId") or "")
+        g_title, g_color = grp_map.get(g_id, ("", ""))
+        ws_uuid = str(t_obj.get("zenWorkspace") or "")
+        ws_name = space_map.get(ws_uuid, "")
+        try:
+            la_ms = max(0, int(t_obj.get("lastAccessed") or 0))
+        except (TypeError, ValueError):
+            la_ms = 0
+        return MigratedTabItem(
+            url=u_s,
+            title=t_s,
+            pinned=is_pin,
+            active=is_active,
+            window_index=w_idx,
+            tab_index=t_idx,
+            user_context_id=ucid,
+            group_title=g_title,
+            group_color=g_color,
+            last_accessed_ms=la_ms,
+            essential=bool(t_obj.get("zenEssential")),
+            workspace_name=ws_name,
+        )
+
+    zen_p = profile_dir / "zen-sessions.jsonlz4"
+    if zen_p.is_file() and not zen_p.is_symlink():
+        try:
+            z_obj = json.loads(decompress_mozlz4(zen_p.read_bytes()))
+            if isinstance(z_obj, dict) and isinstance(z_obj.get("tabs"), list):
+                sp_map = {
+                    str(sp.get("uuid") or ""): str(sp.get("name") or "")
+                    for sp in (z_obj.get("spaces") or [])
+                    if isinstance(sp, dict) and sp.get("uuid")
+                }
+                gr_map = {
+                    str(gr.get("id") or ""): (str(gr.get("name") or ""), str(gr.get("color") or "grey"))
+                    for gr in (z_obj.get("groups") or [])
+                    if isinstance(gr, dict) and gr.get("id")
+                }
+                for raw_t in z_obj["tabs"]:
+                    if not isinstance(raw_t, dict):
+                        continue
+                    item = _extract_gecko_tab_obj(
+                        raw_t,
+                        w_idx=0,
+                        t_idx=len(out_tabs),
+                        is_active=bool(raw_t.get("_zenIsActiveTab")),
+                        space_map=sp_map,
+                        grp_map=gr_map,
+                    )
+                    if item is not None:
+                        sid = str(raw_t.get("zenSyncId") or "")
+                        if sid:
+                            seen_sync_ids.add(sid)
+                        seen_tuples.add((item.url, item.pinned, item.user_context_id))
+                        out_tabs.append(item)
+        except Exception:
+            pass
+
+    for rel_ss in (
+        "sessionstore.jsonlz4",
+        "sessionstore-backups/recovery.jsonlz4",
+        "sessionstore-backups/recovery.baklz4",
+        "sessionstore-backups/previous.jsonlz4",
+    ):
+        ss_p = profile_dir / rel_ss
+        if not ss_p.is_file() or ss_p.is_symlink():
+            continue
+        try:
+            ss_obj = json.loads(decompress_mozlz4(ss_p.read_bytes()))
+        except Exception:
+            continue
+        if not isinstance(ss_obj, dict) or not isinstance(ss_obj.get("windows"), list):
+            continue
+        sel_win = int(ss_obj.get("selectedWindow") or 1)
+        added_from_ss = 0
+        for w_i, w_obj in enumerate(ss_obj["windows"]):
+            if not isinstance(w_obj, dict) or not isinstance(w_obj.get("tabs"), list):
+                continue
+            gr_map_w = {
+                str(gr.get("id") or ""): (str(gr.get("name") or ""), str(gr.get("color") or "grey"))
+                for gr in (w_obj.get("groups") or [])
+                if isinstance(gr, dict) and gr.get("id")
+            }
+            sel_tab_1b = int(w_obj.get("selected") or 1)
+            for t_i, raw_t in enumerate(w_obj["tabs"]):
+                if not isinstance(raw_t, dict):
+                    continue
+                sid = str(raw_t.get("zenSyncId") or "")
+                if sid and sid in seen_sync_ids:
+                    continue
+                item = _extract_gecko_tab_obj(
+                    raw_t,
+                    w_idx=w_i,
+                    t_idx=len(out_tabs),
+                    is_active=(w_i + 1 == sel_win and t_i + 1 == sel_tab_1b),
+                    space_map={},
+                    grp_map=gr_map_w,
+                )
+                if item is None:
+                    continue
+                tup = (item.url, item.pinned, item.user_context_id)
+                if out_tabs and tup in seen_tuples:
+                    continue
+                seen_tuples.add(tup)
+                if sid:
+                    seen_sync_ids.add(sid)
+                out_tabs.append(item)
+                added_from_ss += 1
+        if added_from_ss > 0 or out_tabs:
+            break
+
+    if out_tabs and not any(t.active for t in out_tabs):
+        out_tabs[-1].active = True
+    return out_tabs
+
+
+def serialize_migrated_tabs_for_bundle(tabs: Sequence[MigratedTabItem]) -> List[Dict[str, Any]]:
+    return [dataclasses.asdict(t) for t in tabs if str(t.url or "").strip()]
+
+
+def deserialize_migrated_tabs_from_bundle(raw_list: Any) -> List[MigratedTabItem]:
+    if not isinstance(raw_list, list):
+        return []
+    out: List[MigratedTabItem] = []
+    for idx, entry in enumerate(raw_list):
+        if not isinstance(entry, dict):
+            continue
+        u_s = str(entry.get("url") or "").strip()
+        if not u_s or u_s.lower() in _BLANK_NEWTAB_URLS:
+            continue
+        try:
+            ucid = max(0, int(entry.get("user_context_id") or 0))
+        except (TypeError, ValueError):
+            ucid = 0
+        if ucid >= 0x7FFFFFFF:
+            ucid = 0
+        out.append(
+            MigratedTabItem(
+                url=u_s,
+                title=str(entry.get("title") or "").strip(),
+                pinned=bool(entry.get("pinned")),
+                active=bool(entry.get("active")),
+                window_index=max(0, int(entry.get("window_index") or 0)),
+                tab_index=int(entry.get("tab_index") if entry.get("tab_index") is not None else idx),
+                user_context_id=ucid,
+                group_title=str(entry.get("group_title") or "").strip(),
+                group_color=str(entry.get("group_color") or "").strip(),
+                last_accessed_ms=max(0, int(entry.get("last_accessed_ms") or 0)),
+                essential=bool(entry.get("essential")),
+                workspace_name=str(entry.get("workspace_name") or "").strip(),
+            )
+        )
+    return out
+
+
+def _build_lumno_pinned_snapshot_payload(
+    tabs: Sequence[MigratedTabItem],
+    *,
+    now_ms: int,
+) -> Dict[str, Any]:
+    pinned_http: List[MigratedTabItem] = [
+        tb for tb in tabs
+        if tb.pinned and str(tb.url or "").strip().lower().startswith(("http://", "https://"))
+    ][:24]
+    entries: List[Dict[str, Any]] = []
+    urls: List[str] = []
+    for tb in pinned_http:
+        u_clean = str(tb.url).strip()
+        urls.append(u_clean)
+        ent: Dict[str, Any] = {"url": u_clean}
+        if tb.group_title:
+            grp_d: Dict[str, str] = {"title": tb.group_title.strip()[:80]}
+            if tb.group_color:
+                grp_d["color"] = tb.group_color.strip()
+            ent["group"] = grp_d
+        entries.append(ent)
+    return {
+        "version": 2,
+        "urls": urls,
+        "entries": entries,
+        "capturedAt": int(now_ms),
+    }
+
+
+def _find_chromium_lumno_ext_ids(profile_dir: Path) -> List[str]:
+    found: List[str] = []
+    seen_low: Set[str] = set()
+    les_root = profile_dir / "Local Extension Settings"
+    snap_kb = _LUMNO_PINNED_SNAPSHOT_KEY.encode("utf-8")
+    rec_kb = _LUMNO_PINNED_RECOVERY_KEY.encode("utf-8")
+    if les_root.is_dir():
+        for child in sorted(les_root.iterdir(), key=lambda p: p.name):
+            if not child.is_dir() or child.is_symlink():
+                continue
+            cid_low = child.name.lower()
+            if cid_low in _LUMNO_CRX_IDS:
+                found.append(child.name)
+                seen_low.add(cid_low)
+                continue
+            try:
+                raw_kv = _read_all_leveldb_live_entries(child)
+                if snap_kb in raw_kv or rec_kb in raw_kv:
+                    found.append(child.name)
+                    seen_low.add(cid_low)
+            except Exception:
+                continue
+    ext_root = profile_dir / "Extensions"
+    for known_cid in sorted(_LUMNO_CRX_IDS):
+        if known_cid in seen_low:
+            continue
+        if (ext_root / known_cid).is_dir():
+            found.append(known_cid)
+            seen_low.add(known_cid)
+            continue
+        for pf_name in ("Secure Preferences", "Preferences"):
+            pf_p = profile_dir / pf_name
+            if pf_p.is_file():
+                try:
+                    pf_d = json.loads(pf_p.read_text(encoding="utf-8", errors="replace"))
+                    settings_d = ((pf_d.get("extensions") or {}).get("settings") or {}) if isinstance(pf_d, dict) else {}
+                    if isinstance(settings_d, dict) and known_cid in settings_d:
+                        found.append(known_cid)
+                        seen_low.add(known_cid)
+                        break
+                except Exception:
+                    pass
+    return found
+
+
+def _sync_chromium_lumno_pinned_snapshot(
+    profile_dir: Path,
+    tabs: Sequence[MigratedTabItem],
+    *,
+    now_ms: int,
+) -> bool:
+    eids = _find_chromium_lumno_ext_ids(profile_dir)
+    if not eids:
+        return False
+    snap_payload = _build_lumno_pinned_snapshot_payload(tabs, now_ms=now_ms)
+    snap_kb = _LUMNO_PINNED_SNAPSHOT_KEY.encode("utf-8")
+    snap_vb = _json_dumps_utf8_safe(snap_payload, separators=(",", ":")).encode("utf-8")
+    synced_any = False
+    for eid in eids:
+        t_dir = profile_dir / "Local Extension Settings" / eid
+        if not t_dir.is_dir() and eid.lower() not in _LUMNO_CRX_IDS:
+            continue
+        existing_raw = dict(_read_all_leveldb_live_entries(t_dir)) if t_dir.is_dir() else {}
+        if not existing_raw and eid.lower() not in _LUMNO_CRX_IDS:
+            continue
+        t_dir.parent.mkdir(parents=True, exist_ok=True)
+        existing_raw[snap_kb] = snap_vb
+        sorted_puts: List[Tuple[bytes, Optional[bytes]]] = [(k, v) for k, v in sorted(existing_raw.items())]
+        log_bytes, last_seq = build_leveldb_write_batches(sorted_puts, start_seq=1)
+        man_bytes = build_leveldb_manifest_bytes("leveldb.BytewiseComparator", log_num=3, next_file_num=4, last_seq=last_seq)
+        tmp_d = t_dir.parent / f".{t_dir.name}-lumno-sync-{os.getpid()}"
+        if tmp_d.exists():
+            shutil.rmtree(tmp_d)
+        tmp_d.mkdir(parents=True, exist_ok=True)
+        (tmp_d / "MANIFEST-000001").write_bytes(man_bytes)
+        (tmp_d / "000003.log").write_bytes(log_bytes)
+        (tmp_d / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+        (tmp_d / "LOCK").write_bytes(b"")
+        if os.name != "nt":
+            for fn in ("MANIFEST-000001", "000003.log", "CURRENT", "LOCK"):
+                (tmp_d / fn).chmod(0o600)
+        if t_dir.exists():
+            shutil.rmtree(t_dir)
+        os.replace(tmp_d, t_dir)
+        synced_any = True
+    return synced_any
+
+
+def _find_gecko_lumno_uuids(profile_dir: Path) -> List[str]:
+    uuids: List[str] = []
+    seen_u: Set[str] = set()
+    def_root = profile_dir / "storage" / "default"
+    ek_snap = encode_gecko_idb_key(_LUMNO_PINNED_SNAPSHOT_KEY)
+    ek_rec = encode_gecko_idb_key(_LUMNO_PINNED_RECOVERY_KEY)
+    if def_root.is_dir():
+        for child in sorted(def_root.iterdir(), key=lambda p: p.name):
+            if not child.is_dir() or not child.name.startswith("moz-extension+++"):
+                continue
+            sq = child / "idb" / "3647222921wleabcEoxlt-eengsairo.sqlite"
+            if not sq.is_file():
+                continue
+            rest = child.name[len("moz-extension+++"):]
+            uuid_part = rest.split("^", 1)[0]
+            if not uuid_part or uuid_part in seen_u:
+                continue
+            try:
+                conn = sqlite3.connect(str(sq), timeout=5.0)
+                try:
+                    row = conn.execute(
+                        "SELECT 1 FROM object_data WHERE object_store_id = 1 AND key IN (?, ?) LIMIT 1",
+                        (ek_snap, ek_rec),
+                    ).fetchone()
+                    if row is not None:
+                        uuids.append(uuid_part)
+                        seen_u.add(uuid_part)
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                continue
+    ext_j = profile_dir / "extensions.json"
+    if ext_j.is_file():
+        try:
+            uuid_map = _parse_gecko_uuids_from_prefs(profile_dir)
+            ej_data = json.loads(ext_j.read_text(encoding="utf-8", errors="replace"))
+            for addon in (ej_data.get("addons") or []):
+                if not isinstance(addon, dict):
+                    continue
+                aid = str(addon.get("id") or "").strip()
+                nm = str(((addon.get("defaultLocale") or {}).get("name")) or "").strip().lower()
+                if "lumno" in aid.lower() or "lumno" in nm or any(cid in aid.lower() for cid in _LUMNO_CRX_IDS):
+                    u_cand = uuid_map.get(aid)
+                    if u_cand and u_cand not in seen_u:
+                        uuids.append(u_cand)
+                        seen_u.add(u_cand)
+        except Exception:
+            pass
+    return uuids
+
+
+def _sync_gecko_lumno_pinned_snapshot(
+    zen_prof: ZenProfileInfo,
+    tabs: Sequence[MigratedTabItem],
+    *,
+    now_us: int,
+) -> bool:
+    uuids = _find_gecko_lumno_uuids(zen_prof.path)
+    if not uuids:
+        return False
+    snap_payload = _build_lumno_pinned_snapshot_payload(tabs, now_ms=now_us // 1000)
+    idb_ver = _detect_zen_idb_user_version(zen_prof)
+    for u_str in uuids:
+        _write_gecko_webext_storage_local_sqlite(
+            zen_prof,
+            u_str,
+            {_LUMNO_PINNED_SNAPSHOT_KEY: snap_payload},
+            conflict_policy="overwrite",
+            now_us=now_us,
+            idb_user_ver=idb_ver,
+        )
+    return True
+
+
+def _merge_migrated_tabs(
+    existing_tabs: Sequence[MigratedTabItem],
+    incoming_tabs: Sequence[MigratedTabItem],
+    *,
+    conflict_policy: str,
+) -> Tuple[List[MigratedTabItem], int]:
+    clean_in = [dataclasses.replace(t) for t in incoming_tabs if str(t.url or "").strip()]
+    if conflict_policy == "overwrite" or not existing_tabs:
+        for i, tb in enumerate(clean_in):
+            tb.tab_index = i
+        if clean_in and not any(t.active for t in clean_in):
+            clean_in[-1].active = True
+        return clean_in, 0
+
+    merged: List[MigratedTabItem] = [dataclasses.replace(t, active=False) for t in existing_tabs if str(t.url or "").strip()]
+    seen_exact: Set[Tuple[str, bool, int]] = {(t.url, bool(t.pinned), int(t.user_context_id)) for t in merged}
+    seen_pinned_canon: Set[Tuple[str, int]] = {
+        (_canonicalize_tab_dedup_url(t.url), int(t.user_context_id))
+        for t in merged
+        if t.pinned
+    }
+    skipped = 0
+    for tb in clean_in:
+        ex_key = (tb.url, bool(tb.pinned), int(tb.user_context_id))
+        if ex_key in seen_exact:
+            skipped += 1
+            continue
+        if tb.pinned:
+            c_key = (_canonicalize_tab_dedup_url(tb.url), int(tb.user_context_id))
+            if c_key[0] and c_key in seen_pinned_canon:
+                skipped += 1
+                continue
+            seen_pinned_canon.add(c_key)
+        seen_exact.add(ex_key)
+        merged.append(dataclasses.replace(tb, window_index=0, active=False))
+
+    merged.sort(key=lambda t: (int(t.window_index or 0), 0 if t.pinned else 1, int(t.tab_index or 0)))
+    for i, tb in enumerate(merged):
+        tb.tab_index = i
+    if merged:
+        merged[-1].active = True
+    return merged, skipped
+
+
+def collect_source_open_tabs(
+    src_ep: Optional[ResolvedEndpoint],
+    *,
+    source_profile_filters: Sequence[str] = (),
+    bundle_data: Optional[Dict[str, Any]] = None,
+) -> List[Tuple[str, str, List[MigratedTabItem]]]:
+    low_pf = {str(x).strip().lower() for x in source_profile_filters if str(x).strip()}
+    results: List[Tuple[str, str, List[MigratedTabItem]]] = []
+    if bundle_data is not None:
+        for bp in bundle_data.get("profiles", []):
+            if not isinstance(bp, dict):
+                continue
+            pid = str(bp.get("id") or "Default")
+            plabel = str(bp.get("label") or pid)
+            if low_pf and pid.lower() not in low_pf and plabel.lower() not in low_pf:
+                continue
+            btabs = deserialize_migrated_tabs_from_bundle(bp.get("open_tabs"))
+            results.append((pid, plabel, btabs))
+        return results
+    if src_ep is None:
+        return results
+    if src_ep.engine == "chromium":
+        for cp in src_ep.chromium_profiles:
+            if low_pf and cp.dir_name.lower() not in low_pf and cp.display_name.lower() not in low_pf:
+                continue
+            ctabs = read_chromium_profile_open_tabs(cp.profile_dir, arc_root=src_ep.root_path)
+            results.append((cp.dir_name, cp.display_name, ctabs))
+    else:
+        for gp in src_ep.gecko_profiles:
+            if low_pf and gp.name.lower() not in low_pf and gp.path.name.lower() not in low_pf and str(gp.path).lower() not in low_pf:
+                continue
+            gtabs = read_gecko_profile_open_tabs(gp.path)
+            results.append((gp.name, gp.name, gtabs))
+    return results
+
+
+def print_tabs_table(
+    profile_tab_groups: Sequence[Tuple[str, str, Sequence[MigratedTabItem]]],
+    *,
+    source_name: str = "来源",
+) -> None:
+    all_cnt = sum(len(ts) for _, _, ts in profile_tab_groups)
+    pin_cnt = sum(1 for _, _, ts in profile_tab_groups for t in ts if t.pinned)
+    print("=" * 102)
+    print(f"  {source_name} 当前打开标签页目录 (共 {all_cnt} 个标签页 | 固定标签: {pin_cnt} 个 | 普通标签: {all_cnt - pin_cnt} 个)")
+    print("=" * 102)
+    print(f"  {'配置':<16} {'类型':<8} {'窗口':<6} {'标题':<28} {'网址'}")
+    print("-" * 102)
+    for pid, plabel, tlist in profile_tab_groups:
+        p_disp = (plabel or pid)[:15]
+        for tb in tlist:
+            kind_s = "固定" if tb.pinned else "普通"
+            win_s = f"W{int(tb.window_index or 0) + 1}"
+            ttl = (tb.title or "-")[:26]
+            if len(tb.title or "") > 26:
+                ttl = ttl[:24] + ".."
+            u_disp = tb.url if len(tb.url) <= 44 else (tb.url[:41] + "...")
+            print(f"  {p_disp:<16} {kind_s:<8} {win_s:<6} {ttl:<28} {u_disp}")
+    print("=" * 102 + "\n")
+
+
+def apply_tabs_to_chromium(
+    target_profile: ArcProfileInfo,
+    incoming_tabs: Sequence[MigratedTabItem],
+    stats: ProfileImportStats,
+    *,
+    src_engine: str,
+    conflict_policy: str = "overwrite",
+    ext_origin_map: Optional[Dict[str, str]] = None,
+    exclude_domain_filters: Sequence[str] = (),
+    now_us: int,
+    dry_run: bool = False,
+) -> List[MigratedTabItem]:
+    stats.tabs_read += len(incoming_tabs)
+    translated: List[MigratedTabItem] = []
+    for tb in incoming_tabs:
+        new_u = _translate_tab_url_for_target(
+            tb.url,
+            src_engine=src_engine,
+            dst_engine="chromium",
+            ext_origin_map=ext_origin_map,
+            exclude_domain_filters=exclude_domain_filters,
+        )
+        if not new_u:
+            stats.tabs_skipped += 1
+            continue
+        translated.append(dataclasses.replace(tb, url=new_u, user_context_id=0))
+
+    existing_tabs = (
+        read_chromium_profile_open_tabs(target_profile.profile_dir)
+        if conflict_policy != "overwrite"
+        else []
+    )
+    final_tabs, dup_skipped = _merge_migrated_tabs(existing_tabs, translated, conflict_policy=conflict_policy)
+    stats.tabs_skipped += dup_skipped
+    written_cnt = len(final_tabs) if conflict_policy == "overwrite" else max(0, len(final_tabs) - len(existing_tabs))
+    stats.tabs_written += written_cnt
+    stats.tabs_pinned_written += sum(1 for t in (final_tabs if conflict_policy == "overwrite" else final_tabs[len(existing_tabs):]) if t.pinned)
+
+    if dry_run or not final_tabs:
+        return final_tabs
+
+    snss_bytes = build_chromium_snss_v3_session_bytes(final_tabs, now_us=now_us)
+    sess_dir = target_profile.profile_dir / "Sessions"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        sess_dir.chmod(0o700)
+    ft_stamp = int(now_us) + CHROMIUM_EPOCH_OFFSET_US
+    new_sess_name = f"Session_{ft_stamp}"
+    new_sess_path = sess_dir / new_sess_name
+    while new_sess_path.exists():
+        ft_stamp += 1
+        new_sess_name = f"Session_{ft_stamp}"
+        new_sess_path = sess_dir / new_sess_name
+
+    tmp_snss = sess_dir / f".{new_sess_name}.tmp-{os.getpid()}"
+    tmp_snss.write_bytes(snss_bytes)
+    if os.name != "nt":
+        tmp_snss.chmod(0o600)
+    os.replace(tmp_snss, new_sess_path)
+
+    for old_f in list(sess_dir.iterdir()):
+        if old_f.is_file() and old_f.name.startswith("Session_") and old_f.name != new_sess_name:
+            old_f.unlink(missing_ok=True)
+    enc_sess_dir = target_profile.profile_dir / "Sessions_Encrypted"
+    if enc_sess_dir.is_dir():
+        for old_ef in list(enc_sess_dir.iterdir()):
+            if old_ef.is_file() and old_ef.name.startswith("Session_"):
+                old_ef.unlink(missing_ok=True)
+
+    pref_p = target_profile.profile_dir / "Preferences"
+    pref_obj: Dict[str, Any] = {}
+    if pref_p.is_file():
+        try:
+            loaded_pf = json.loads(pref_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded_pf, dict):
+                pref_obj = loaded_pf
+        except Exception:
+            pref_obj = {}
+    prof_d = dict(pref_obj.get("profile") or {}) if isinstance(pref_obj.get("profile"), dict) else {}
+    prof_d["exit_type"] = "Normal"
+    prof_d["exited_cleanly"] = True
+    pref_obj["profile"] = prof_d
+    sess_pref = dict(pref_obj.get("session") or {}) if isinstance(pref_obj.get("session"), dict) else {}
+    sess_pref["restore_on_startup"] = 1
+    pref_obj["session"] = sess_pref
+    tmp_pf = pref_p.parent / f".Preferences.tabs-tmp-{os.getpid()}"
+    tmp_pf.write_text(_json_dumps_utf8_safe(pref_obj), encoding="utf-8")
+    if os.name != "nt":
+        tmp_pf.chmod(0o600)
+    os.replace(tmp_pf, pref_p)
+
+    if _sync_chromium_lumno_pinned_snapshot(target_profile.profile_dir, final_tabs, now_ms=now_us // 1000):
+        stats.lumno_snapshot_synced = True
+        pinned_http_cnt = sum(1 for t in final_tabs if t.pinned and str(t.url or "").lower().startswith(("http://", "https://")))
+        if pinned_http_cnt > 24:
+            stats.warnings.append(f"固定 HTTP(S) 标签共 {pinned_http_cnt} 个（Lumno 快照上限为前 24 个，其余固定标签由浏览器原生会话恢复）。")
+    return final_tabs
+
+
+def _upsert_gecko_user_prefs(profile_dir: Path, updates: Dict[str, Any]) -> None:
+    if not updates:
+        return
+    prefs_path = profile_dir / "prefs.js"
+    existing_lines: List[str] = []
+    if prefs_path.is_file() and not prefs_path.is_symlink():
+        try:
+            existing_lines = prefs_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            existing_lines = []
+    target_keys = set(updates.keys())
+    kept_lines: List[str] = []
+    for line in existing_lines:
+        matched_key = False
+        for pref_key in target_keys:
+            if re.match(rf'^\s*user_pref\(\s*"{re.escape(pref_key)}"\s*,', line):
+                matched_key = True
+                break
+        if not matched_key:
+            kept_lines.append(line)
+    for pref_key, pref_val in updates.items():
+        if isinstance(pref_val, bool):
+            val_lit = "true" if pref_val else "false"
+        elif isinstance(pref_val, int):
+            val_lit = str(pref_val)
+        else:
+            val_lit = json.dumps(str(pref_val), ensure_ascii=False)
+        kept_lines.append(f'user_pref("{pref_key}", {val_lit});')
+    tmp_prefs = prefs_path.parent / f".prefs.tabs-tmp-{os.getpid()}"
+    tmp_prefs.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        tmp_prefs.chmod(0o600)
+    os.replace(tmp_prefs, prefs_path)
+
+
+def apply_tabs_to_gecko(
+    zen_prof: ZenProfileInfo,
+    incoming_tabs: Sequence[MigratedTabItem],
+    stats: ProfileImportStats,
+    *,
+    src_engine: str,
+    conflict_policy: str = "overwrite",
+    ext_origin_map: Optional[Dict[str, str]] = None,
+    exclude_domain_filters: Sequence[str] = (),
+    now_us: int,
+    dry_run: bool = False,
+) -> List[MigratedTabItem]:
+    stats.tabs_read += len(incoming_tabs)
+    translated: List[MigratedTabItem] = []
+    for tab_item in incoming_tabs:
+        new_url = _translate_tab_url_for_target(
+            tab_item.url,
+            src_engine=src_engine,
+            dst_engine="gecko",
+            ext_origin_map=ext_origin_map,
+            exclude_domain_filters=exclude_domain_filters,
+        )
+        if not new_url:
+            stats.tabs_skipped += 1
+            continue
+        ucid = max(0, int(tab_item.user_context_id or 0))
+        if ucid >= 0x7FFFFFFF:
+            ucid = 0
+        translated.append(dataclasses.replace(tab_item, url=new_url, user_context_id=ucid))
+
+    existing_tabs = (
+        read_gecko_profile_open_tabs(zen_prof.path)
+        if conflict_policy != "overwrite"
+        else []
+    )
+    final_tabs, dup_skipped = _merge_migrated_tabs(existing_tabs, translated, conflict_policy=conflict_policy)
+    stats.tabs_skipped += dup_skipped
+    written_cnt = len(final_tabs) if conflict_policy == "overwrite" else max(0, len(final_tabs) - len(existing_tabs))
+    stats.tabs_written += written_cnt
+    stats.tabs_pinned_written += sum(
+        1 for t in (final_tabs if conflict_policy == "overwrite" else final_tabs[len(existing_tabs):]) if t.pinned
+    )
+
+    if dry_run or not final_tabs:
+        return final_tabs
+
+    now_ms = max(1, int(now_us // 1000))
+    sys_principal = '{"3":{}}'
+    is_zen_browser = (zen_prof.path / "zen-sessions.jsonlz4").is_file() or infer_gecko_browser_spec(zen_prof.path).browser_id == "zen"
+
+    zen_obj: Dict[str, Any] = {}
+    default_ws_uuid = ""
+    ws_name_to_uuid: Dict[str, str] = {}
+    if is_zen_browser:
+        zen_sess_path = zen_prof.path / "zen-sessions.jsonlz4"
+        if zen_sess_path.is_file() and not zen_sess_path.is_symlink():
+            try:
+                loaded_zen = json.loads(decompress_mozlz4(zen_sess_path.read_bytes()))
+                if isinstance(loaded_zen, dict):
+                    zen_obj = loaded_zen
+            except Exception:
+                zen_obj = {}
+        spaces_list = zen_obj.get("spaces") if isinstance(zen_obj.get("spaces"), list) else []
+        if not spaces_list:
+            gen_uuid = "{" + f"1a03eb2f-7d2d-41d4-a527-{now_ms % 1000000000000:012d}" + "}"
+            spaces_list = [{"uuid": gen_uuid, "name": "Default", "icon": None, "containerTabId": 0, "position": 1000, "hasCollapsedPinnedTabs": False}]
+            zen_obj["spaces"] = spaces_list
+        for sp_item in spaces_list:
+            if isinstance(sp_item, dict) and sp_item.get("uuid"):
+                u_val = str(sp_item["uuid"])
+                if not default_ws_uuid:
+                    default_ws_uuid = u_val
+                if sp_item.get("name"):
+                    ws_name_to_uuid[str(sp_item["name"]).strip().lower()] = u_val
+
+    by_win: Dict[int, List[MigratedTabItem]] = {}
+    for tab_item in final_tabs:
+        by_win.setdefault(max(0, int(tab_item.window_index or 0)), []).append(tab_item)
+
+    ff_windows: List[Dict[str, Any]] = []
+    zen_tabs_out: List[Dict[str, Any]] = []
+    sync_counter = 0
+
+    for w_ord, w_key in enumerate(sorted(by_win.keys())):
+        w_items = by_win[w_key]
+        w_items.sort(key=lambda t: (0 if t.pinned else 1, int(t.tab_index or 0)))
+        w_tabs_json: List[Dict[str, Any]] = []
+        sel_1b = len(w_items)
+        for local_i, tab_item in enumerate(w_items):
+            sync_counter += 1
+            sync_id = f"{now_ms}-{sync_counter}"
+            if tab_item.active:
+                sel_1b = local_i + 1
+            la_val = int(tab_item.last_accessed_ms) if int(tab_item.last_accessed_ms or 0) > 0 else now_ms
+            entry_obj = {
+                "url": tab_item.url,
+                "title": tab_item.title or tab_item.url,
+                "cacheKey": 0,
+                "ID": sync_counter,
+                "triggeringPrincipal_base64": sys_principal,
+                "hasUserInteraction": True,
+            }
+            ff_tab: Dict[str, Any] = {
+                "entries": [entry_obj],
+                "lastAccessed": la_val,
+                "pinned": bool(tab_item.pinned),
+                "hidden": False,
+                "attributes": {},
+                "userContextId": int(tab_item.user_context_id or 0),
+                "index": 1,
+                "userTypedValue": "",
+                "userTypedClear": 0,
+                "image": None,
+            }
+            if is_zen_browser:
+                ws_uuid = ws_name_to_uuid.get((tab_item.workspace_name or "").strip().lower(), default_ws_uuid)
+                ff_tab["zenWorkspace"] = ws_uuid
+                ff_tab["zenSyncId"] = sync_id
+                ff_tab["zenEssential"] = bool(tab_item.essential)
+                ff_tab["zenIsEmpty"] = False
+                if tab_item.pinned:
+                    ff_tab["_zenPinnedInitialState"] = {
+                        "entry": {"url": tab_item.url, "title": tab_item.title or tab_item.url},
+                        "image": None,
+                    }
+                zen_tabs_out.append(dict(ff_tab))
+            w_tabs_json.append(ff_tab)
+
+        ff_windows.append({
+            "tabs": w_tabs_json,
+            "selected": max(1, sel_1b),
+            "_closedTabs": [],
+            "width": 1440,
+            "height": 900,
+            "screenX": 60 + (w_ord * 24),
+            "screenY": 60 + (w_ord * 24),
+            "sizemode": "normal",
+        })
+
+    ss_root_obj: Dict[str, Any] = {
+        "version": ["sessionrestore", 1],
+        "windows": ff_windows,
+        "selectedWindow": 1,
+        "_closedWindows": [],
+        "session": {"lastUpdate": now_ms, "startTime": now_ms, "recentCrashes": 0},
+        "global": {},
+    }
+    ss_raw = compress_mozlz4_literals(_json_dumps_utf8_safe(ss_root_obj).encode("utf-8"))
+    ss_dst = zen_prof.path / "sessionstore.jsonlz4"
+    tmp_ss = zen_prof.path / f".sessionstore.jsonlz4.tmp-{os.getpid()}"
+    tmp_ss.write_bytes(ss_raw)
+    if os.name != "nt":
+        tmp_ss.chmod(0o600)
+    os.replace(tmp_ss, ss_dst)
+
+    for stale_rel in ("sessionstore-backups/recovery.jsonlz4", "sessionstore-backups/recovery.baklz4"):
+        (zen_prof.path / stale_rel).unlink(missing_ok=True)
+    chk_obj = {
+        "profile-after-change": True,
+        "final-ui-startup": True,
+        "sessionstore-windows-restored": True,
+        "quit-application-granted": True,
+        "quit-application": True,
+        "sessionstore-final-state-write-complete": True,
+        "profile-change-net-teardown": True,
+        "profile-change-teardown": True,
+        "profile-before-change": True,
+    }
+    chk_dst = zen_prof.path / "sessionCheckpoints.json"
+    tmp_chk = zen_prof.path / f".sessionCheckpoints.json.tmp-{os.getpid()}"
+    tmp_chk.write_text(_json_dumps_utf8_safe(chk_obj), encoding="utf-8")
+    if os.name != "nt":
+        tmp_chk.chmod(0o600)
+    os.replace(tmp_chk, chk_dst)
+
+    pref_updates: Dict[str, Any] = {"browser.sessionstore.resume_session_once": True}
+    if is_zen_browser:
+        zen_obj["lastCollected"] = now_ms
+        zen_obj["tabs"] = zen_tabs_out
+        zen_obj.setdefault("folders", [])
+        zen_obj.setdefault("splitViewData", [])
+        zen_obj.setdefault("groups", [])
+        zen_raw = compress_mozlz4_literals(_json_dumps_utf8_safe(zen_obj).encode("utf-8"))
+        for z_rel in ("zen-sessions.jsonlz4", "zen-sessions-backup/clean.jsonlz4", "zen-sessions-backup/recovery.baklz4"):
+            z_dst = zen_prof.path / z_rel
+            z_dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp_z = z_dst.parent / f".{z_dst.name}.tmp-{os.getpid()}"
+            tmp_z.write_bytes(zen_raw)
+            if os.name != "nt":
+                tmp_z.chmod(0o600)
+            os.replace(tmp_z, z_dst)
+        pref_updates["zen.window-sync.enabled"] = True
+        if default_ws_uuid:
+            pref_updates["zen.workspaces.active"] = default_ws_uuid
+
+    _upsert_gecko_user_prefs(zen_prof.path, pref_updates)
+
+    if _sync_gecko_lumno_pinned_snapshot(zen_prof, final_tabs, now_us=now_us):
+        stats.lumno_snapshot_synced = True
+        g_pin_http_cnt = sum(1 for t in final_tabs if t.pinned and str(t.url or "").lower().startswith(("http://", "https://")))
+        if g_pin_http_cnt > 24:
+            stats.warnings.append(f"固定 HTTP(S) 标签共 {g_pin_http_cnt} 个（Lumno 快照上限为前 24 个，其余固定标签由浏览器原生会话恢复）。")
+    return final_tabs
+
+
 def export_sessions_to_bundle_dict(
     *,
     source_selector: Any = None,
@@ -16572,6 +18057,7 @@ def export_sessions_to_bundle_dict(
     include_session: bool = True,
     include_local_storage: bool = True,
     include_extensions: bool = False,
+    include_tabs: bool = False,
     selected_extension_ids: Optional[Sequence[str]] = None,
     strip_waf_cookies: bool = True,
     auto_link_sso: bool = True,
@@ -16585,7 +18071,7 @@ def export_sessions_to_bundle_dict(
     if selected_base_domains is not None:
         allowed_bds = {strip_brackets_and_dots(d) for d in selected_base_domains if strip_brackets_and_dots(d)}
         if not allowed_bds:
-            if include_extensions and (selected_extension_ids is None or len(selected_extension_ids) > 0):
+            if (include_extensions and (selected_extension_ids is None or len(selected_extension_ids) > 0)) or include_tabs:
                 include_cookies = False
                 include_local_storage = False
             else:
@@ -16663,8 +18149,18 @@ def export_sessions_to_bundle_dict(
                         if (allowed_bds is None or bd in allowed_bds) and domain_matches_filter(oh, domain_filters, exclude_domain_filters):
                             fb_out[orig_u] = recs
                             fb_ts_out[orig_u] = int(fbm_ts.get(orig_u, 0))
-                if cks or ls_out or fb_out:
-                    bundle_profiles.append({
+                tabs_out: List[Dict[str, Any]] = []
+                if include_tabs:
+                    raw_ctabs = read_chromium_profile_open_tabs(cp.profile_dir, arc_root=src_ep.root_path)
+                    if exclude_domain_filters:
+                        raw_ctabs = [
+                            t for t in raw_ctabs
+                            if not t.url.lower().startswith(("http://", "https://"))
+                            or domain_matches_filter((urllib.parse.urlsplit(t.url).hostname or "").lower(), (), exclude_domain_filters)
+                        ]
+                    tabs_out = serialize_migrated_tabs_for_bundle(raw_ctabs)
+                if cks or ls_out or fb_out or tabs_out:
+                    c_entry: Dict[str, Any] = {
                         "id": cp.dir_name,
                         "label": cp.display_name,
                         "spaces": list(cp.space_names),
@@ -16673,7 +18169,10 @@ def export_sessions_to_bundle_dict(
                         "local_storage_timestamps": ls_ts_out,
                         "firebase_idb": fb_out,
                         "firebase_idb_timestamps": fb_ts_out,
-                    })
+                    }
+                    if tabs_out:
+                        c_entry["open_tabs"] = tabs_out
+                    bundle_profiles.append(c_entry)
     else:
         g_profs = src_ep.gecko_profiles
         if low_pf:
@@ -16732,7 +18231,17 @@ def export_sessions_to_bundle_dict(
                     if fc_map:
                         fb_by_cid_out[str(cid)] = fc_map
                         fb_ts_by_cid_out[str(cid)] = fc_ts_map
-            if cks or ls_out or fb_out or ls_by_cid_out or fb_by_cid_out:
+            g_tabs_out: List[Dict[str, Any]] = []
+            if include_tabs:
+                raw_gtabs = read_gecko_profile_open_tabs(gp.path)
+                if exclude_domain_filters:
+                    raw_gtabs = [
+                        t for t in raw_gtabs
+                        if not t.url.lower().startswith(("http://", "https://"))
+                        or domain_matches_filter((urllib.parse.urlsplit(t.url).hostname or "").lower(), (), exclude_domain_filters)
+                    ]
+                g_tabs_out = serialize_migrated_tabs_for_bundle(raw_gtabs)
+            if cks or ls_out or fb_out or ls_by_cid_out or fb_by_cid_out or g_tabs_out:
                 g_entry: Dict[str, Any] = {
                     "id": gp.name,
                     "label": gp.name,
@@ -16743,6 +18252,11 @@ def export_sessions_to_bundle_dict(
                     "firebase_idb": fb_out,
                     "firebase_idb_timestamps": fb_ts_out,
                 }
+                if g_tabs_out:
+                    g_entry["open_tabs"] = g_tabs_out
+                    g_uuids_exp = _parse_gecko_uuids_from_prefs(gp.path)
+                    if g_uuids_exp:
+                        g_entry["gecko_ext_uuids"] = g_uuids_exp
                 if ls_by_cid_out:
                     g_entry["local_storage_by_container"] = ls_by_cid_out
                     g_entry["local_storage_ts_by_container"] = ls_ts_by_cid_out
@@ -16790,6 +18304,7 @@ def filter_bundle_dict_for_export(
     include_session: bool = True,
     include_local_storage: bool = True,
     include_extensions: bool = False,
+    include_tabs: bool = False,
     selected_extension_ids: Optional[Sequence[str]] = None,
     strip_waf_cookies: bool = True,
     auto_link_sso: bool = True,
@@ -16880,7 +18395,18 @@ def filter_bundle_dict_for_export(
                     fcts = raw_fct.get(cid_k) or raw_fct.get(str(cid_k)) or {}
                     out_fb_ts_by_c[str(cid_k)] = {k: int(fcts[k]) for k in km if k in fcts}
 
-        if out_cks or out_ls or out_fb or out_ls_by_c or out_fb_by_c:
+        out_tabs: List[Dict[str, Any]] = []
+        if include_tabs and isinstance(prof.get("open_tabs"), list):
+            parsed_bt = deserialize_migrated_tabs_from_bundle(prof.get("open_tabs"))
+            if exclude_domain_filters:
+                parsed_bt = [
+                    t for t in parsed_bt
+                    if not t.url.lower().startswith(("http://", "https://"))
+                    or domain_matches_filter((urllib.parse.urlsplit(t.url).hostname or "").lower(), (), exclude_domain_filters)
+                ]
+            out_tabs = serialize_migrated_tabs_for_bundle(parsed_bt)
+
+        if out_cks or out_ls or out_fb or out_ls_by_c or out_fb_by_c or out_tabs:
             np_entry: Dict[str, Any] = {
                 "id": pid,
                 "label": plabel,
@@ -16889,6 +18415,10 @@ def filter_bundle_dict_for_export(
                 "local_storage": out_ls,
                 "firebase_idb": out_fb,
             }
+            if out_tabs:
+                np_entry["open_tabs"] = out_tabs
+                if isinstance(prof.get("gecko_ext_uuids"), dict) and prof.get("gecko_ext_uuids"):
+                    np_entry["gecko_ext_uuids"] = {str(k): str(v) for k, v in prof["gecko_ext_uuids"].items() if k and v}
             if out_ls_ts:
                 np_entry["local_storage_timestamps"] = out_ls_ts
             if out_fb_ts:
@@ -17071,6 +18601,7 @@ def run_universal_session_migration(
     include_session: bool = False,
     include_local_storage: bool = True,
     include_extensions: bool = False,
+    include_tabs: bool = False,
     selected_extension_ids: Optional[Sequence[str]] = None,
     install_missing_extensions: bool = True,
     strip_waf_cookies: bool = True,
@@ -17138,6 +18669,7 @@ def run_universal_session_migration(
             include_session=include_session,
             include_local_storage=include_local_storage,
             include_extensions=include_extensions,
+            include_tabs=include_tabs,
             selected_extension_ids=selected_extension_ids,
             install_missing_extensions=install_missing_extensions,
             strip_waf_cookies=strip_waf_cookies,
@@ -17153,8 +18685,8 @@ def run_universal_session_migration(
             explicit_passphrase=explicit_passphrase,
         )
 
-    if not include_cookies and not include_local_storage and not include_extensions:
-        raise MigrationError("不能同时关闭 Cookie、Local Storage 与拓展迁移。", "bad_args")
+    if not include_cookies and not include_local_storage and not include_extensions and not include_tabs:
+        raise MigrationError("不能同时关闭 Cookie、Local Storage、拓展与标签页迁移。", "bad_args")
 
     if auto_link_sso and domain_filters:
         domain_filters = expand_domain_filters_with_sso(domain_filters)
@@ -17163,7 +18695,7 @@ def run_universal_session_migration(
     if selected_base_domains is not None:
         allowed_bds = {strip_brackets_and_dots(d) for d in selected_base_domains if strip_brackets_and_dots(d)}
         if not allowed_bds:
-            if include_extensions and (selected_extension_ids is None or len(selected_extension_ids) > 0):
+            if (include_extensions and (selected_extension_ids is None or len(selected_extension_ids) > 0)) or include_tabs:
                 include_cookies = False
                 include_local_storage = False
             else:
@@ -17529,6 +19061,10 @@ def run_universal_session_migration(
                 selected_extension_ids=selected_extension_ids,
             )
             touched_idb_names.extend(ext_plan_idbs)
+        if include_tabs or include_extensions:
+            for lumno_eid in _find_chromium_lumno_ext_ids(tgt_cp.profile_dir):
+                if lumno_eid not in ext_plan_ids:
+                    ext_plan_ids.append(lumno_eid)
 
         bk_dir: Optional[Path] = None
         db_ver, verified_tot = 24, None
@@ -17541,6 +19077,7 @@ def run_universal_session_migration(
                     touched_idb_dir_names=touched_idb_names,
                     touched_ext_ids=ext_plan_ids,
                     external_descriptor_paths=ext_plan_descs,
+                    include_tabs=include_tabs,
                 )
 
             tgt_ud = tgt_ep.root_path / "User Data" if (tgt_ep.root_path / "User Data").is_dir() else tgt_ep.root_path
@@ -17614,6 +19151,58 @@ def run_universal_session_migration(
                     now_us=now_us,
                     dry_run=dry_run,
                     explicit_passphrase=eff_tgt_pw,
+                )
+            if include_tabs and c_batches:
+                origin_map_to_chr: Dict[str, str] = {}
+                if src_ep is not None and src_ep.engine == "gecko":
+                    for gp_o in src_ep.gecko_profiles:
+                        for gid_o, guuid_o in _parse_gecko_uuids_from_prefs(gp_o.path).items():
+                            known_o = _GECKO_TO_KNOWN_EXT.get(gid_o.lower())
+                            if known_o and known_o[1]:
+                                origin_map_to_chr[f"moz-extension://{guuid_o}/"] = f"chrome-extension://{known_o[1][0].lower()}/"
+                elif bundle_data is not None:
+                    for bp_o in (bundle_data.get("profiles") or []):
+                        if isinstance(bp_o, dict) and isinstance(bp_o.get("gecko_ext_uuids"), dict):
+                            for gid_o, guuid_o in bp_o["gecko_ext_uuids"].items():
+                                known_o = _GECKO_TO_KNOWN_EXT.get(str(gid_o).lower())
+                                if known_o and known_o[1]:
+                                    origin_map_to_chr[f"moz-extension://{guuid_o}/"] = f"chrome-extension://{known_o[1][0].lower()}/"
+                    for bext_o in (bundle_data.get("extensions") or []):
+                        if isinstance(bext_o, dict):
+                            opfx = str(bext_o.get("origin_prefix") or "")
+                            crx_b = str(bext_o.get("crx_id") or "").strip().lower()
+                            if not crx_b and bext_o.get("gecko_id"):
+                                ko_b = _GECKO_TO_KNOWN_EXT.get(str(bext_o["gecko_id"]).lower())
+                                if ko_b and ko_b[1]:
+                                    crx_b = ko_b[1][0].lower()
+                            if opfx.startswith("moz-extension://") and crx_b:
+                                origin_map_to_chr[opfx] = f"chrome-extension://{crx_b}/"
+                src_tab_groups = collect_source_open_tabs(
+                    src_ep,
+                    source_profile_filters=source_profile_filters,
+                    bundle_data=bundle_data,
+                )
+                combined_chr_tabs: List[MigratedTabItem] = []
+                win_offset = 0
+                for _, _, tlist in src_tab_groups:
+                    if not tlist:
+                        continue
+                    max_w = max(max(0, int(tb.window_index or 0)) for tb in tlist)
+                    for tb in tlist:
+                        combined_chr_tabs.append(
+                            dataclasses.replace(tb, window_index=max(0, int(tb.window_index or 0)) + win_offset)
+                        )
+                    win_offset += max_w + 1
+                apply_tabs_to_chromium(
+                    tgt_cp,
+                    combined_chr_tabs,
+                    c_batches[0][1],
+                    src_engine=eff_source_engine or "chromium",
+                    conflict_policy=conflict_policy,
+                    ext_origin_map=origin_map_to_chr,
+                    exclude_domain_filters=exclude_domain_filters,
+                    now_us=now_us,
+                    dry_run=dry_run,
                 )
             write_ok = not dry_run
         except Exception:
@@ -17784,6 +19373,9 @@ def run_universal_session_migration(
             selected_extension_ids=selected_extension_ids,
         )
         touched_ls.extend(g_ext_dirs)
+    if include_tabs or include_extensions:
+        for lumno_u_g in _find_gecko_lumno_uuids(tgt_zp.path):
+            touched_ls.append(f"moz-extension+++{lumno_u_g}^userContextId=4294967295")
 
     bk_dir = None
     g_created_containers: List[ZenContainerInfo] = []
@@ -17906,6 +19498,52 @@ def run_universal_session_migration(
                 dry_run=dry_run,
                 backup_dir=bk_dir,
             )
+        if include_tabs and g_batches:
+            tgt_guuid_map = _parse_gecko_uuids_from_prefs(tgt_zp.path)
+            origin_map_to_g: Dict[str, str] = {}
+            for crx_id_m, known_m in _CRX_TO_KNOWN_EXT.items():
+                gid_Target = known_m[2] if isinstance(known_m, tuple) and len(known_m) > 2 else None
+                if gid_Target and gid_Target in tgt_guuid_map:
+                    origin_map_to_g[f"chrome-extension://{crx_id_m}/"] = f"moz-extension://{tgt_guuid_map[gid_Target]}/"
+            src_g_tab_groups = collect_source_open_tabs(
+                src_ep,
+                source_profile_filters=source_profile_filters,
+                bundle_data=bundle_data,
+            )
+            combined_g_tabs: List[MigratedTabItem] = []
+            for u_pid_t, u_lbl_t, t_items in src_g_tab_groups:
+                for tb_g in t_items:
+                    mapped_ucid = _resolve_mapped_cid(u_pid_t, u_lbl_t, int(tb_g.user_context_id or 0))
+                    if 0 < mapped_ucid < 0x7FFFFFFF:
+                        used_target_cids.add(mapped_ucid)
+                    combined_g_tabs.append(dataclasses.replace(tb_g, user_context_id=mapped_ucid))
+            if not dry_run and auto_create_containers and used_target_cids:
+                extra_cm = [
+                    ProfileMapping(
+                        arc_dir_name=f"cid_{ucid}",
+                        arc_display_name=src_container_names.get(ucid, f"Container #{ucid}"),
+                        arc_spaces=[],
+                        user_context_id=ucid,
+                        container_name=src_container_names.get(ucid, f"Container #{ucid}"),
+                        match_reason="preserve_source_gecko_container",
+                        needs_container_creation=True,
+                    )
+                    for ucid in sorted(used_target_cids)
+                ]
+                for created_ci in ensure_zen_containers_written(tgt_zp.containers_path, extra_cm):
+                    if all(c.user_context_id != created_ci.user_context_id for c in g_created_containers):
+                        g_created_containers.append(created_ci)
+            apply_tabs_to_gecko(
+                tgt_zp,
+                combined_g_tabs,
+                g_batches[0][1],
+                src_engine=eff_source_engine or "gecko",
+                conflict_policy=conflict_policy,
+                ext_origin_map=origin_map_to_g,
+                exclude_domain_filters=exclude_domain_filters,
+                now_us=now_us,
+                dry_run=dry_run,
+            )
         write_ok = not dry_run
     except Exception:
         if not dry_run and bk_dir is not None and not write_ok:
@@ -17962,6 +19600,7 @@ def run_cookie_migration(
     include_session: bool = False,
     include_local_storage: bool = True,
     include_extensions: bool = False,
+    include_tabs: bool = False,
     selected_extension_ids: Optional[Sequence[str]] = None,
     install_missing_extensions: bool = True,
     strip_waf_cookies: bool = True,
@@ -17996,6 +19635,7 @@ def run_cookie_migration(
         include_session=include_session,
         include_local_storage=include_local_storage,
         include_extensions=include_extensions,
+        include_tabs=include_tabs,
         selected_extension_ids=selected_extension_ids,
         install_missing_extensions=install_missing_extensions,
         strip_waf_cookies=strip_waf_cookies,
@@ -18214,6 +19854,13 @@ def print_import_report(report: ImportRunReport) -> None:
                 f"      拓展与配置    : 新装 {st.extensions_installed} 个 | 同步已有 {st.extensions_updated} 个 | "
                 f"跳过 {st.extensions_skipped} 个 | 写入配置键 {st.ext_storage_keys_written} 项"
                 + (f" (含样式/IDB {st.ext_idb_items_written} 项)" if st.ext_idb_items_written else "")
+            )
+        if st.tabs_read or st.tabs_written or st.tabs_skipped:
+            lumno_note = " | 已对齐 Lumno 固定标签快照防冲突" if st.lumno_snapshot_synced else ""
+            print(
+                f"      打开标签页    : 读取 {st.tabs_read} 个 | 写入 {st.tabs_written} 个 "
+                f"(固定 {st.tabs_pinned_written} / 普通 {max(0, st.tabs_written - st.tabs_pinned_written)}) | "
+                f"跳过重复/空白 {st.tabs_skipped} 个{lumno_note}"
             )
         for w_msg in st.warnings:
             print(f"      [提示]        : {w_msg}")
@@ -18784,6 +20431,10 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
             <input type="checkbox" id="includeExtensions" checked>
             <span>同步拓展与配置</span>
           </label>
+          <label class="check-label" title="迁移当前打开的固定标签页与普通标签页，并自动对齐 Lumno 固定标签快照防重复">
+            <input type="checkbox" id="includeTabs">
+            <span>同步打开标签页</span>
+          </label>
           <label class="check-label" title="剥离绑定旧浏览器指纹的瞬态反爬 Cookie (防 403)">
             <input type="checkbox" id="stripWafCookies" checked>
             <span>剥离 WAF</span>
@@ -19035,6 +20686,7 @@ const WORKBENCH_PREFS_STORAGE_KEY = "bs_workbench_prefs_v1";
 const STRATEGY_TOGGLE_IDS = [
   "includeLocalStorage",
   "includeExtensions",
+  "includeTabs",
   "stripWafCookies",
   "autoLinkSso",
   "includeSession",
@@ -19201,6 +20853,7 @@ let activeExtTab = "all";
 let visibleExtList = [];
 let lastClickedExtIdx = -1;
 let initializedExtSelection = false;
+let currentScanRows = [];
 let busy = false;
 let activeBusyMode = "none";
 let rollbackArmed = false;
@@ -19747,6 +21400,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts)
     }
 
     const scanRows = scan.rows || [];
+    currentScanRows = scanRows;
     const savedUncheckedSet = new Set(
       (!loadedBundleData && isPersistableBrowserId(currentSourceId))
         ? getSavedUncheckedSourceProfiles(currentSourceId)
@@ -19765,7 +21419,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts)
         '<input type="checkbox" class="profCheck" value="' + esc(r.dir_name) + '"' + (initChecked ? " checked" : "") + '>' +
         '<span class="prof-name">' + esc(r.display_name) + '</span>' +
         '<span class="prof-container mono">' + esc(cidLabel) + '</span>' +
-        '<span class="prof-metrics mono">' + r.total_rows + ' C / ' + lsCnt + ' LS</span>';
+        '<span class="prof-metrics mono">' + r.total_rows + ' C / ' + lsCnt + ' LS' + (r.open_tabs_count ? (' / ' + r.open_tabs_count + ' T') : '') + '</span>';
       const cb = lbl.querySelector("input");
       cb.addEventListener("change", function() {
         lbl.classList.toggle("is-checked", cb.checked);
@@ -20397,12 +22051,25 @@ function updateSummaryBar() {
     });
   }
 
+  const incTabs = document.getElementById("includeTabs").checked;
+  const checkedProfSet = new Set(getCheckedProfiles());
+  let openTabsTotal = 0, pinnedTabsTotal = 0;
+  currentScanRows.forEach(function(r) {
+    if (checkedProfSet.has(r.dir_name)) {
+      openTabsTotal += (r.open_tabs_count || 0);
+      pinnedTabsTotal += (r.pinned_tabs_count || 0);
+    }
+  });
+
   const ssoNote = implicitSsoCnt > 0 ? (" +" + implicitSsoCnt + " SSO关联") : "";
   let summaryStr = "已选 " + siteCnt + ssoNote + " / " + usablePoolCount + " 站点 (" + ckTotal + " Cookie · " + lsTotal + " LS)";
   if (incExt) {
     summaryStr += " · " + extCnt + " / " + migratableExts.length + " 拓展 (" + extCfgItems + " 项配置)";
   } else if (allExtensions.length > 0) {
     summaryStr += " · 拓展同步已关";
+  }
+  if (incTabs && openTabsTotal > 0) {
+    summaryStr += " · " + openTabsTotal + " 标签页 (固定 " + pinnedTabsTotal + ")";
   }
   document.getElementById("selectionSummary").textContent = catalogLoading
     ? (catalogLoadingTextVal || "正在同步站点与拓展目录…")
@@ -20412,14 +22079,16 @@ function updateSummaryBar() {
   if (busy && activeBusyMode === "import") {
     impLbl.textContent = "正在导入…";
   } else if (siteCnt > 0 && incExt && extCnt > 0) {
-    impLbl.textContent = "备份并一键导入 (站点 + 拓展)";
+    impLbl.textContent = "备份并一键导入 (站点 + 拓展" + ((incTabs && openTabsTotal > 0) ? " + 标签页)" : ")");
   } else if (siteCnt === 0 && incExt && extCnt > 0) {
-    impLbl.textContent = "备份并一键导入所选拓展";
+    impLbl.textContent = "备份并一键导入所选拓展" + ((incTabs && openTabsTotal > 0) ? "与标签页" : "");
+  } else if (siteCnt === 0 && incTabs && openTabsTotal > 0) {
+    impLbl.textContent = "备份并导入打开标签页";
   } else {
-    impLbl.textContent = "备份并导入所选站点";
+    impLbl.textContent = "备份并导入所选站点" + ((incTabs && openTabsTotal > 0) ? "与标签页" : "");
   }
 
-  const hasWork = (siteCnt > 0) || (incExt && extCnt > 0);
+  const hasWork = (siteCnt > 0) || (incExt && extCnt > 0) || (incTabs && openTabsTotal > 0);
   const lockActions = Boolean(busy || catalogLoading);
   document.getElementById("btnDryRun").disabled = lockActions || !hasWork;
   document.getElementById("btnImport").disabled = lockActions || !hasWork;
@@ -20575,7 +22244,12 @@ async function pollLiveSelfJobUntilExitOrDone(jobId, fallbackSiteCount) {
       const rNote = st.report.target_relaunched ? ("，已自动重启 " + tName) : "";
       const eCnt = st.ext_count || ((st.report.extension_results || []).length);
       const sCnt = st.site_count != null ? st.site_count : (fallbackSiteCount || 0);
-      const scopeDesc = (sCnt > 0 && eCnt > 0) ? (sCnt + " 个站点与 " + eCnt + " 个拓展/配置") : (eCnt > 0 ? (eCnt + " 个拓展及配置") : (sCnt + " 个站点会话"));
+      const tCnt = ((st.report.totals || {}).tabs_written || 0);
+      const scopeParts = [];
+      if (sCnt > 0) scopeParts.push(sCnt + " 个站点");
+      if (eCnt > 0) scopeParts.push(eCnt + " 个拓展/配置");
+      if (tCnt > 0) scopeParts.push(tCnt + " 个打开标签页");
+      const scopeDesc = scopeParts.length ? scopeParts.join(" + ") : "会话数据";
       showNotice("ok", "迁移完成：所选 " + scopeDesc + " 已写入并通过完整性自检" + rNote + "。");
       renderReportPanel(st.report, sCnt, eCnt);
     } else if (st.kind === "rollback") {
@@ -20612,13 +22286,22 @@ async function executeMigration(dryRun) {
     : [];
   const hasSites = chosen.length > 0;
   const hasExts = chosenExts.length > 0;
-  if (!hasSites && !hasExts) {
-    showNotice("warn", "请至少勾选一个有效站点或可迁移的拓展。");
+  const incTabsFlag = document.getElementById("includeTabs").checked;
+  const profSetMig = new Set(profs);
+  let migTabsCount = 0;
+  currentScanRows.forEach(function(r) {
+    if (profSetMig.has(r.dir_name)) migTabsCount += (r.open_tabs_count || 0);
+  });
+  const hasTabs = Boolean(incTabsFlag && migTabsCount > 0);
+  if (!hasSites && !hasExts && !hasTabs) {
+    showNotice("warn", "请至少勾选一个有效站点、可迁移的拓展或开启同步打开标签页。");
     return;
   }
-  const scopeLabel = (hasSites && hasExts)
-    ? (chosen.length + " 个站点与 " + chosenExts.length + " 个拓展/配置")
-    : (hasExts ? (chosenExts.length + " 个拓展及配置") : (chosen.length + " 个站点的 Cookie 与 Local Storage"));
+  const scopeParts = [];
+  if (hasSites) scopeParts.push(chosen.length + " 个站点");
+  if (hasExts) scopeParts.push(chosenExts.length + " 个拓展/配置");
+  if (hasTabs) scopeParts.push(migTabsCount + " 个打开标签页");
+  const scopeLabel = scopeParts.join("与 ");
   if (!dryRun && !confirmTargetQuitIfNeeded("写入所选 " + scopeLabel)) return;
 
   setBusy(true, dryRun);
@@ -20641,6 +22324,7 @@ async function executeMigration(dryRun) {
       include_session: document.getElementById("includeSession").checked,
       include_local_storage: hasSites && document.getElementById("includeLocalStorage").checked,
       include_extensions: hasExts,
+      include_tabs: incTabsFlag,
       selected_extension_ids: chosenExts,
       install_missing_extensions: document.getElementById("installMissingExt").checked,
       strip_waf_cookies: document.getElementById("stripWafCookies").checked,
@@ -20737,9 +22421,12 @@ function renderReportPanel(rep, siteCount, extCount) {
   const relaunchTag = (!rep.dry_run && rep.target_relaunched) ? (" · 已自动重启 " + currentTargetName) : "";
   const extRes = rep.extension_results || [];
   const effExtCnt = (extCount != null ? extCount : extRes.length);
-  const scopeTitle = (siteCount > 0 && effExtCnt > 0)
-    ? (siteCount + " 个站点 + " + effExtCnt + " 个拓展")
-    : (effExtCnt > 0 ? (effExtCnt + " 个拓展与配置") : (siteCount + " 个站点"));
+  const effTabCnt = ((rep.totals || {}).tabs_written || 0);
+  const titleParts = [];
+  if (siteCount > 0) titleParts.push(siteCount + " 个站点");
+  if (effExtCnt > 0) titleParts.push(effExtCnt + " 个拓展");
+  if (effTabCnt > 0) titleParts.push(effTabCnt + " 个标签页");
+  const scopeTitle = titleParts.length ? titleParts.join(" + ") : "0 项变更";
   title.textContent = (rep.dry_run ? "模拟预演报告" : "导入执行报告") + " · " + scopeTitle + relaunchTag;
   if (openBtn) {
     const openLbl = document.getElementById("openTargetBtnLabel");
@@ -20760,6 +22447,11 @@ function renderReportPanel(rep, siteCount, extCount) {
     '<div class="metric-box"><div class="metric-label">拓展直装 / 已装对齐</div><div class="metric-val mono">+' + extInst + ' / ~' + extUpd + '</div></div>' +
     '<div class="metric-box"><div class="metric-label">拓展配置键 / 脚本样式</div><div class="metric-val mono">' + extKeys + ' 键 / ' + extIdb + ' 项</div></div>'
   ) : '';
+  const tabsWritten = t.tabs_written || 0;
+  const tabsPinned = t.tabs_pinned_written || 0;
+  const tabsBoxHtml = (tabsWritten > 0 || (t.tabs_read || 0) > 0) ? (
+    '<div class="metric-box"><div class="metric-label">打开标签页迁移 (固定/普通)</div><div class="metric-val mono">' + tabsWritten + ' (' + tabsPinned + ' / ' + Math.max(0, tabsWritten - tabsPinned) + ')</div></div>'
+  ) : '';
   const extChipsHtml = extRes.length ? (
     '<div class="chip-list" style="max-height:72px;">' +
       extRes.map(function(r) {
@@ -20775,6 +22467,7 @@ function renderReportPanel(rep, siteCount, extCount) {
       '<div class="metric-box"><div class="metric-label">Local Storage 写入源</div><div class="metric-val mono">' + (t.ls_origins_written || 0) + ' 个源</div></div>' +
       '<div class="metric-box"><div class="metric-label">Firebase IDB 鉴权写入</div><div class="metric-val mono">' + (t.idb_origins_written || 0) + ' 源 (' + (t.idb_records_written || 0) + ' 项)</div></div>' +
       extBoxesHtml +
+      tabsBoxHtml +
       '<div class="metric-box"><div class="metric-label">目标库当前有效 Cookie</div><div class="metric-val mono">' + (rep.verified_target_total != null ? esc(String(rep.verified_target_total)) : "未改动/预演") + '</div></div>' +
     '</div>' +
     extChipsHtml +
@@ -20977,6 +22670,10 @@ document.getElementById("autoLinkSso").addEventListener("change", function() {
 document.getElementById("includeExtensions").addEventListener("change", function() {
   saveWorkbenchControlsToPrefs();
   renderExtensionsTable();
+  updateSummaryBar();
+});
+document.getElementById("includeTabs").addEventListener("change", function() {
+  saveWorkbenchControlsToPrefs();
   updateSummaryBar();
 });
 document.getElementById("viewModeTabs").addEventListener("click", function(e) {
@@ -21469,8 +23166,14 @@ document.getElementById("btnExport").addEventListener("click", async function(e)
   const chosenExts = incExtFlag
     ? allExtensions.filter(function(e) { return e.can_migrate && selectedExtIds.has(e.ext_key); }).map(function(e) { return e.ext_key; })
     : [];
-  if (!chosen.length && !chosenExts.length) {
-    showNotice("warn", "请先勾选要导出的站点或拓展。");
+  const incTabsExp = document.getElementById("includeTabs").checked;
+  const profSetExp = new Set(profs);
+  let expTabsCount = 0;
+  currentScanRows.forEach(function(r) {
+    if (profSetExp.has(r.dir_name)) expTabsCount += (r.open_tabs_count || 0);
+  });
+  if (!chosen.length && !chosenExts.length && !(incTabsExp && expTabsCount > 0)) {
+    showNotice("warn", "请先勾选要导出的站点、拓展或开启同步打开标签页。");
     return;
   }
   let exportPassphrase = null;
@@ -21493,6 +23196,7 @@ document.getElementById("btnExport").addEventListener("click", async function(e)
       include_session: document.getElementById("includeSession").checked,
       include_local_storage: chosen.length > 0 && document.getElementById("includeLocalStorage").checked,
       include_extensions: chosenExts.length > 0,
+      include_tabs: incTabsExp,
       selected_extension_ids: chosenExts,
       strip_waf_cookies: document.getElementById("stripWafCookies").checked,
       auto_link_sso: document.getElementById("autoLinkSso").checked
@@ -21510,9 +23214,11 @@ document.getElementById("btnExport").addEventListener("click", async function(e)
     a.click();
     a.remove();
     setTimeout(function() { URL.revokeObjectURL(a.href); }, 1500);
-    const expDesc = (chosen.length && chosenExts.length)
-      ? (chosen.length + " 个站点与 " + chosenExts.length + " 个拓展/配置")
-      : (chosenExts.length ? (chosenExts.length + " 个拓展及配置") : (chosen.length + " 个站点"));
+    const expParts = [];
+    if (chosen.length) expParts.push(chosen.length + " 个站点");
+    if (chosenExts.length) expParts.push(chosenExts.length + " 个拓展/配置");
+    if (incTabsExp && expTabsCount > 0) expParts.push(expTabsCount + " 个打开标签页");
+    const expDesc = expParts.length ? expParts.join(" + ") : "会话配置";
     showNotice("ok", "已导出 " + expDesc + " 的" + (isPsb ? "加密会话包" : "便携包") + " (" + (res.filename || (isPsb ? "psb" : "json")) + ")。");
   } catch (err) {
     showNotice("error", err.message);
@@ -21629,7 +23335,12 @@ async function bootWorkbench() {
         const rNote = st.report.target_relaunched ? ("，已自动重启 " + tName) : "";
         const eCnt = st.ext_count || ((st.report.extension_results || []).length);
         const sCnt = st.site_count || 0;
-        const scopeDesc = (sCnt > 0 && eCnt > 0) ? (sCnt + " 个站点与 " + eCnt + " 个拓展/配置") : (eCnt > 0 ? (eCnt + " 个拓展及配置") : (sCnt + " 个站点会话"));
+        const tCnt = ((st.report.totals || {}).tabs_written || 0);
+        const bParts = [];
+        if (sCnt > 0) bParts.push(sCnt + " 个站点");
+        if (eCnt > 0) bParts.push(eCnt + " 个拓展/配置");
+        if (tCnt > 0) bParts.push(tCnt + " 个打开标签页");
+        const scopeDesc = bParts.length ? bParts.join(" + ") : "会话数据";
         showNotice("ok", "迁移完成：所选 " + scopeDesc + " 已写入并通过完整性自检" + rNote + "。");
         renderReportPanel(st.report, sCnt, eCnt);
       } else if (st.kind === "rollback") {
@@ -21843,6 +23554,8 @@ def create_gui_http_server(
                             raise MigrationError("无效的会话包 `cookies` 字段。", "bundle_invalid")
                         if bp_chk.get("local_storage") is not None and not isinstance(bp_chk.get("local_storage"), dict):
                             raise MigrationError("无效的会话包 `local_storage` 字段。", "bundle_invalid")
+                        if bp_chk.get("open_tabs") is not None and not isinstance(bp_chk.get("open_tabs"), list):
+                            raise MigrationError("无效的会话包 `open_tabs` 字段。", "bundle_invalid")
                 raw_req_src = req.get("source_browser")
                 raw_req_tgt = req.get("target_browser")
                 if raw_req_src is not None and not isinstance(raw_req_src, str):
@@ -21854,9 +23567,13 @@ def create_gui_http_server(
                     clear_runtime_caches(running_only=not bool(req.get("force_refresh")))
                 eff_source = arc_path if (req_path == "/api/scan" and arc_path) else (raw_req_src or arc_path)
                 eff_target = zen_path if (req_path == "/api/scan" and zen_path) else (raw_req_tgt or zen_path)
-                all_choices_cached = discover_all_browser_endpoints()
-                installed_ids = {c["id"] for c in all_choices_cached}
-                viewer_bid = self._resolve_viewer_browser_id(installed_ids)
+                if arc_path and zen_path and req_path not in ("/api/scan", "/api/import", "/api/rollback"):
+                    all_choices_cached = []
+                    viewer_bid = None
+                else:
+                    all_choices_cached = discover_all_browser_endpoints()
+                    installed_ids = {c["id"] for c in all_choices_cached}
+                    viewer_bid = self._resolve_viewer_browser_id(installed_ids)
 
                 if req_path == "/api/scan":
                     if eff_source and not arc_path and not bundle_in:
@@ -21957,7 +23674,7 @@ def create_gui_http_server(
                 elif req_path == "/api/scan":
                     src_ep, tgt_ep = _resolve_gui_endpoints()
                     all_choices = all_choices_cached
-                    src_choices_ranked = discover_all_browser_endpoints(for_source=True)
+                    src_choices_ranked = [] if (arc_path and src_ep) else discover_all_browser_endpoints(for_source=True)
                     src_choices = (
                         [{"id": src_ep.browser_id, "name": src_ep.display_name, "engine": src_ep.engine, "root": str(src_ep.root_path)}]
                         if (arc_path and src_ep)
@@ -22014,10 +23731,13 @@ def create_gui_http_server(
                     if bundle_in:
                         for bp in bundle_in.get("profiles", []):
                             pid = str(bp.get("id") or "Default")
+                            btabs_scan = deserialize_migrated_tabs_from_bundle(bp.get("open_tabs"))
                             rows.append({
                                 "dir_name": pid, "display_name": str(bp.get("label") or pid),
                                 "spaces": bp.get("spaces") or [], "total_rows": len(bp.get("cookies") or []),
                                 "encrypted_rows": 0,
+                                "open_tabs_count": len(btabs_scan),
+                                "pinned_tabs_count": sum(1 for t in btabs_scan if t.pinned),
                                 "ls_origins_count": len(
                                     set((bp.get("local_storage") or {}).keys())
                                     | {
@@ -22047,10 +23767,13 @@ def create_gui_http_server(
                             m_by = {}
                         for ap in src_ep.chromium_profiles:
                             m = m_by.get(ap.dir_name)
+                            ctabs_scan = read_chromium_profile_open_tabs(ap.profile_dir, arc_root=src_ep.root_path)
                             rows.append({
                                 "dir_name": ap.dir_name, "display_name": ap.display_name, "spaces": ap.space_names,
                                 "total_rows": ap.total_rows, "encrypted_rows": ap.encrypted_rows,
                                 "ls_origins_count": ap.ls_origins_count, "ls_keys_count": ap.ls_keys_count,
+                                "open_tabs_count": len(ctabs_scan),
+                                "pinned_tabs_count": sum(1 for t in ctabs_scan if t.pinned),
                                 "user_context_id": m.user_context_id if m else 0,
                                 "container_name": m.container_name if m else Path(sel_tgt_path).name,
                                 "match_reason": m.match_reason if m else f"同内核重编码写入 {tgt_ep.display_name}",
@@ -22072,11 +23795,14 @@ def create_gui_http_server(
                                 ck_cnt = len(g_cks_scan)
                             else:
                                 ck_cnt = 0
+                            gtabs_scan = read_gecko_profile_open_tabs(gp.path)
                             rows.append({
                                 "dir_name": gp.name, "display_name": gp.name,
                                 "spaces": [w.name for w in gp.workspaces if w.name],
                                 "total_rows": ck_cnt, "encrypted_rows": 0,
                                 "ls_origins_count": ls_orig_cnt, "ls_keys_count": ls_key_cnt,
+                                "open_tabs_count": len(gtabs_scan),
+                                "pinned_tabs_count": sum(1 for t in gtabs_scan if t.pinned),
                                 "user_context_id": 0, "container_name": Path(sel_tgt_path).name,
                                 "match_reason": f"迁移至 {tgt_ep.display_name}", "needs_creation": False,
                             })
@@ -22121,6 +23847,19 @@ def create_gui_http_server(
                         bundle_data=bundle_in,
                     )
                     self._send_json(200, {"extensions": [dataclasses.asdict(e) for e in ext_cat]})
+                elif req_path == "/api/tabs":
+                    src_ep, _ = _resolve_gui_endpoints()
+                    tab_groups = collect_source_open_tabs(
+                        src_ep,
+                        source_profile_filters=req_arc_profs,
+                        bundle_data=bundle_in,
+                    )
+                    flat_tabs = [
+                        {"profile_id": pid_t, "profile_label": plbl_t, **dataclasses.asdict(tb_i)}
+                        for pid_t, plbl_t, t_arr in tab_groups
+                        for tb_i in t_arr
+                    ]
+                    self._send_json(200, {"tabs": flat_tabs})
                 elif req_path == "/api/export":
                     exp_pw = req.get("passphrase")
                     if exp_pw is not None and not isinstance(exp_pw, str):
@@ -22137,6 +23876,7 @@ def create_gui_http_server(
                             include_session=bool(req.get("include_session", True)),
                             include_local_storage=bool(req.get("include_local_storage", True)),
                             include_extensions=bool(req.get("include_extensions", False)),
+                            include_tabs=bool(req.get("include_tabs", False)),
                             selected_extension_ids=req_sel_exts,
                             strip_waf_cookies=bool(req.get("strip_waf_cookies", True)),
                             auto_link_sso=bool(req.get("auto_link_sso", True)),
@@ -22152,6 +23892,7 @@ def create_gui_http_server(
                             include_session=bool(req.get("include_session", True)),
                             include_local_storage=bool(req.get("include_local_storage", True)),
                             include_extensions=bool(req.get("include_extensions", False)),
+                            include_tabs=bool(req.get("include_tabs", False)),
                             selected_extension_ids=req_sel_exts,
                             strip_waf_cookies=bool(req.get("strip_waf_cookies", True)),
                             auto_link_sso=bool(req.get("auto_link_sso", True)),
@@ -22201,6 +23942,7 @@ def create_gui_http_server(
                     inc_ck = req.get("include_cookies")
                     inc_ls = req.get("include_local_storage")
                     inc_ext = bool(req.get("include_extensions"))
+                    inc_tabs_req = bool(req.get("include_tabs"))
                     inst_miss_ext = bool(req.get("install_missing_extensions", True))
                     st_waf = req.get("strip_waf_cookies")
                     lnk_sso = req.get("auto_link_sso")
@@ -22259,6 +24001,7 @@ def create_gui_http_server(
                                         include_session=bool(req.get("include_session")),
                                         include_local_storage=True if inc_ls is None else bool(inc_ls),
                                         include_extensions=inc_ext,
+                                        include_tabs=inc_tabs_req,
                                         selected_extension_ids=sel_exts if sel_exts is not None else None,
                                         install_missing_extensions=inst_miss_ext,
                                         strip_waf_cookies=True if st_waf is None else bool(st_waf),
@@ -22329,6 +24072,7 @@ def create_gui_http_server(
                             include_session=bool(req.get("include_session")),
                             include_local_storage=True if inc_ls is None else bool(inc_ls),
                             include_extensions=inc_ext,
+                            include_tabs=inc_tabs_req,
                             selected_extension_ids=sel_exts if sel_exts is not None else None,
                             install_missing_extensions=inst_miss_ext,
                             strip_waf_cookies=True if st_waf is None else bool(st_waf),
@@ -22602,6 +24346,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_exts.add_argument("--search", help="按拓展名称或 ID 过滤")
     p_exts.add_argument("--json", action="store_true", help="以 JSON 输出拓展目录")
 
+    p_tabs = sub.add_parser("tabs", help="免钥匙串列出来源浏览器或会话包内当前打开的固定与普通标签页")
+    p_tabs.add_argument("--source-profile", "--arc-profile", dest="arc_profile", action="append", default=[], help="仅显示指定来源 Profile 的标签页")
+    p_tabs.add_argument("--only-pinned", action="store_true", help="仅显示固定标签页 (Pinned Tabs)")
+    p_tabs.add_argument("--search", help="按标题或网址关键字过滤")
+    p_tabs.add_argument("--json", action="store_true", help="以 JSON 输出标签页列表")
+
     p_imp = sub.add_parser("import", help="读取来源浏览器或会话包的 Cookie、Local Storage 及拓展+配置并导入目标浏览器")
     p_imp.add_argument("--dry-run", action="store_true", help="仅在内存中预演解密与冲突统计，不写入目标浏览器")
     p_imp.add_argument("--yes", "-y", action="store_true", help="跳过交互确认直接执行")
@@ -22633,6 +24383,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--only-extensions", action="store_true", help="仅导入拓展与对应配置（跳过站点 Cookie 与网页 Local Storage，不触发钥匙串）")
     p_imp.add_argument("--extension", action="append", default=[], help="仅导入指定 ID 或名称的拓展 (可重复或逗号分隔)")
     p_imp.add_argument("--no-extension-install", action="store_true", help="仅同步目标浏览器已安装拓展的配置，不自动安装缺失拓展包")
+    p_imp.add_argument("--include-tabs", "--with-tabs", dest="include_tabs", action="store_true", help="一并迁移来源浏览器当前打开的固定与普通标签页（自动对齐 Lumno 固定标签快照防冲突）")
+    p_imp.add_argument("--only-tabs", action="store_true", help="仅迁移当前打开的固定与普通标签页（跳过站点 Cookie、Local Storage 与拓展，不触发钥匙串）")
     p_imp.add_argument("--json", action="store_true", help="以 JSON 输出导入统计报告（不含任何敏感值）")
 
     p_exp = sub.add_parser("export", help="将任意 Chromium 或 Firefox/Gecko 浏览器的登录会话与拓展配置导出为便携文件 (.json / .psb)")
@@ -22648,8 +24400,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--include-extensions", "--with-extensions", dest="include_extensions", action="store_true", help="连同已安装拓展与对应配置一并导出到便携文件")
     p_exp.add_argument("--only-extensions", action="store_true", help="仅导出拓展与对应配置（不含网页 Cookie/LS）")
     p_exp.add_argument("--extension", action="append", default=[], help="仅导出指定 ID 或名称的拓展 (可重复或逗号分隔)")
+    p_exp.add_argument("--include-tabs", "--with-tabs", dest="include_tabs", action="store_true", help="连同当前打开的固定与普通标签页一并导出到便携文件")
+    p_exp.add_argument("--only-tabs", action="store_true", help="仅导出当前打开的固定与普通标签页（不含网页 Cookie/LS）")
     p_exp.add_argument("--keep-waf-cookies", action="store_true", help="保留瞬态 WAF 记录")
     p_exp.add_argument("--no-sso-link", action="store_true", help="禁止自动联动 SSO 关联主域")
+    p_exp.add_argument("--bundle-passphrase", default=argparse.SUPPRESS, help="便携会话包保护口令（可选）")
 
     p_rb = sub.add_parser("rollback", help="一键回滚目标浏览器的 Cookie、Local Storage、IndexedDB 与容器配置到导入前备份")
     p_rb.add_argument("--backup-dir", help="指定具体备份目录（默认恢复最新一次备份）")
@@ -22697,7 +24452,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return deserialize_session_bundle_bytes(raw_b, passphrase=passphrase)
 
         if args.from_bundle and args.command in (None, "scan", "rollback"):
-            raise MigrationError("`--from-bundle` 仅支持搭配 `sites`、`extensions`、`import` 或 `export` 子命令使用。", "invalid_args")
+            raise MigrationError("`--from-bundle` 仅支持搭配 `sites`、`extensions`、`tabs`、`import` 或 `export` 子命令使用。", "invalid_args")
 
         if args.command is None:
             s_ep, t_ep = _resolve_cli_pair(args.arc, args.zen)
@@ -22916,6 +24671,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             return 0
 
+        if args.command == "tabs":
+            b_in = _read_cli_bundle(args.from_bundle, args.bundle_passphrase) if args.from_bundle else None
+            s_ep_t = None if b_in else resolve_any_endpoint(args.arc, for_source=True)
+            t_groups = collect_source_open_tabs(
+                s_ep_t,
+                source_profile_filters=args.arc_profile,
+                bundle_data=b_in,
+            )
+            if args.only_pinned or args.search:
+                kw_t = (args.search or "").strip().lower()
+                filtered_g: List[Tuple[str, str, List[MigratedTabItem]]] = []
+                for pid_t, plbl_t, t_items in t_groups:
+                    kept_t = [
+                        tb for tb in t_items
+                        if (not args.only_pinned or tb.pinned)
+                        and (not kw_t or kw_t in tb.url.lower() or kw_t in (tb.title or "").lower())
+                    ]
+                    filtered_g.append((pid_t, plbl_t, kept_t))
+                t_groups = filtered_g
+            if args.json:
+                flat_t = [
+                    {"profile_id": pid_t, "profile_label": plbl_t, **dataclasses.asdict(tb_i)}
+                    for pid_t, plbl_t, t_items in t_groups
+                    for tb_i in t_items
+                ]
+                print(_json_dumps_utf8_safe(flat_t, indent=2))
+            else:
+                print_tabs_table(t_groups, source_name=(s_ep_t.display_name if s_ep_t else "会话包"))
+            return 0
+
         if args.command == "import":
             cmap = parse_container_map_arg(args.container_map)
             domains: List[str] = []
@@ -22933,8 +24718,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             ext_filters: List[str] = [x.strip() for item in args.extension for x in item.split(",") if x.strip()]
             inc_exts_cli = bool(args.include_extensions or args.only_extensions or ext_filters)
-            inc_ck_cli = False if args.only_extensions else (not args.no_cookies)
-            inc_ls_cli = False if args.only_extensions else (not args.no_local_storage)
+            inc_tabs_cli = bool(args.include_tabs or args.only_tabs)
+            only_non_site_cli = bool(args.only_extensions or args.only_tabs)
+            inc_ck_cli = False if only_non_site_cli else (not args.no_cookies)
+            inc_ls_cli = False if only_non_site_cli else (not args.no_local_storage)
 
             b_in = _read_cli_bundle(args.from_bundle, args.bundle_passphrase) if args.from_bundle else None
             rep = run_cookie_migration(
@@ -22955,6 +24742,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 include_session=args.include_session,
                 include_local_storage=inc_ls_cli,
                 include_extensions=inc_exts_cli,
+                include_tabs=inc_tabs_cli,
                 selected_extension_ids=(ext_filters if ext_filters else None),
                 install_missing_extensions=not args.no_extension_install,
                 strip_waf_cookies=not args.keep_waf_cookies,
@@ -22996,6 +24784,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             excl_e = [x.strip() for item in args.exclude_domain for x in item.split(",") if x.strip()]
             ext_e = [x.strip() for item in args.extension for x in item.split(",") if x.strip()]
             inc_ext_e = bool(args.include_extensions or args.only_extensions or ext_e)
+            inc_tabs_e = bool(args.include_tabs or args.only_tabs)
+            only_non_site_e = bool(args.only_extensions or args.only_tabs)
             if args.bundle_passphrase is not None and not str(args.bundle_passphrase).strip():
                 raise MigrationError("保护口令不能为空字符串。", "invalid_args")
             if args.from_bundle:
@@ -23015,10 +24805,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     domain_filters=domains_e,
                     exclude_domain_filters=excl_e,
                     selected_base_domains=sel_bds_e,
-                    include_cookies=False if args.only_extensions else (not args.no_cookies),
+                    include_cookies=False if only_non_site_e else (not args.no_cookies),
                     include_session=not args.no_session,
-                    include_local_storage=False if args.only_extensions else (not args.no_local_storage),
+                    include_local_storage=False if only_non_site_e else (not args.no_local_storage),
                     include_extensions=inc_ext_e,
+                    include_tabs=inc_tabs_e,
                     selected_extension_ids=(ext_e if ext_e else None),
                     strip_waf_cookies=not args.keep_waf_cookies,
                     auto_link_sso=not args.no_sso_link,
@@ -23031,10 +24822,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     exclude_domain_filters=excl_e,
                     only_auth_sites=args.only_auth_sites,
                     skip_tracker_domains=args.skip_trackers,
-                    include_cookies=False if args.only_extensions else (not args.no_cookies),
+                    include_cookies=False if only_non_site_e else (not args.no_cookies),
                     include_session=not args.no_session,
-                    include_local_storage=False if args.only_extensions else (not args.no_local_storage),
+                    include_local_storage=False if only_non_site_e else (not args.no_local_storage),
                     include_extensions=inc_ext_e,
+                    include_tabs=inc_tabs_e,
                     selected_extension_ids=(ext_e if ext_e else None),
                     strip_waf_cookies=not args.keep_waf_cookies,
                     auto_link_sso=not args.no_sso_link,
@@ -23055,8 +24847,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 for p in (b_dict.get("profiles") or [])
             )
             ext_cnt = len(b_dict.get("extensions") or [])
+            tab_cnt = sum(len(p.get("open_tabs") or []) for p in (b_dict.get("profiles") or []))
             ext_tag = f", {ext_cnt} 个拓展+配置" if ext_cnt else ""
-            print(f"已导出会话包 ({p_cnt} 个配置, {ck_cnt} 条记录, {ls_cnt} 个 LS 源{ext_tag}): {saved_p}")
+            tab_tag = f", {tab_cnt} 个标签页" if tab_cnt else ""
+            print(f"已导出会话包 ({p_cnt} 个配置, {ck_cnt} 条记录, {ls_cnt} 个 LS 源{ext_tag}{tab_tag}): {saved_p}")
             return 0
 
         if args.command == "rollback":
