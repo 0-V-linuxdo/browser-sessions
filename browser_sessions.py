@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 
-TOOL_VERSION = "0.2.18"
+TOOL_VERSION = "0.2.19"
 
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
@@ -15779,6 +15779,7 @@ def _build_pending_chromium_extensions_guide_html(
     joined = "\n".join(sections_html)
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>待确认拓展安装引导 — {html_escape_attr(target_browser_name)}</title>
+<link rel="icon" type="image/svg+xml" href="{FAVICON_DATA_URI}">
 <style>
 body{{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#141413;color:#ECEAE4;max-width:780px;margin:36px auto;padding:0 20px;line-height:1.5}}
 h1{{font-size:18px;margin:0 0 6px}}h2{{font-size:15px;margin:24px 0 6px}}p{{font-size:13px;color:#9C988E;margin:0 0 18px}}
@@ -19882,12 +19883,252 @@ def print_import_report(report: ImportRunReport) -> None:
     print("=" * 78 + "\n")
 
 
+FAVICON_SVG_TEXT = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><filter id="sh_fv" x="-22%" '
+    'y="-22%" width="148%" height="148%"><feDropShadow dx="0" dy="3" stdDeviation="2.6" flood-color="'
+    '#0F172A" flood-opacity="0.22"/></filter><filter id="shL_fv" x="-25%" y="-25%" width="152%" heigh'
+    't="152%"><feDropShadow dx="-0.6" dy="2.8" stdDeviation="2.5" flood-color="#090D16" flood-opacity'
+    '="0.28"/></filter><filter id="shD_fv" x="-35%" y="-35%" width="170%" height="170%"><feDropShadow'
+    ' dx="0" dy="1.4" stdDeviation="1.3" flood-color="#060A14" flood-opacity="0.36"/></filter><radial'
+    'Gradient id="ck_fv" cx="38%" cy="32%" r="68%"><stop offset="0%" stop-color="#FDE073"/><stop offs'
+    'et="48%" stop-color="#F6AD2B"/><stop offset="84%" stop-color="#DF8318"/><stop offset="100%" stop'
+    '-color="#BA5E0C"/></radialGradient><linearGradient id="blu_fv" x1="0.1" y1="0" x2="0.9" y2="1"><'
+    'stop offset="0%" stop-color="#60A5FA"/><stop offset="48%" stop-color="#2563EB"/><stop offset="10'
+    '0%" stop-color="#1E3A8A"/></linearGradient><linearGradient id="emDot_fv" x1="0" y1="0" x2="1" y2'
+    '="1"><stop offset="0%" stop-color="#A7F3D0"/><stop offset="55%" stop-color="#10B981"/><stop offs'
+    'et="100%" stop-color="#059669"/></linearGradient><linearGradient id="vio_fv" x1="0.1" y1="0" x2='
+    '"0.9" y2="1"><stop offset="0%" stop-color="#C4B5FD"/><stop offset="42%" stop-color="#8B5CF6"/><s'
+    'top offset="86%" stop-color="#6D28D9"/><stop offset="100%" stop-color="#4C1D95"/></linearGradien'
+    't><radialGradient id="vioSheen_fv" cx="24%" cy="18%" r="64%"><stop offset="0%" stop-color="#FFFF'
+    'FF" stop-opacity="0.22"/><stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.05"/><stop offs'
+    'et="100%" stop-color="#FFFFFF" stop-opacity="0"/></radialGradient></defs><g filter="url(#sh_fv)"'
+    '><circle cx="59" cy="35.8" r="24.6" fill="#172554"/><circle cx="59" cy="34" r="24.6" fill="url(#'
+    'blu_fv)"/><circle cx="59" cy="27.36" r="7.75" fill="#FFFFFF"/><path d="M 44.98 47.53 C 44.98 38.'
+    '18 73.02 38.18 73.02 47.53 Z" fill="#FFFFFF"/><circle cx="77.2" cy="48.27" r="6.27" fill="url(#e'
+    'mDot_fv)" filter="url(#shD_fv)"/></g><g filter="url(#shL_fv)"><defs><clipPath id="btmClip_fv_c3"'
+    '><rect x="3.8" y="87" width="62.4" height="35.2"/></clipPath></defs><path d="M 42.23 63.37 Q 44.'
+    '69 63.6 45.57 65.8 A 5.29 5.29 0 0 0 48.78 72.98 A 5.04 5.04 0 0 0 52.89 78.85 A 5.29 5.29 0 0 0'
+    ' 58.54 84.32 Q 60.3 85.9 60.58 88.34 C 60.3 89.35 59.6 92.45 58.88 94.39 C 58.16 96.33 57.25 98.'
+    '16 56.25 99.97 C 55.25 101.78 54.32 103.8 52.89 105.27 C 51.46 106.74 49.5 107.79 47.67 108.77 C'
+    ' 45.84 109.75 43.9 110.6 41.92 111.13 C 39.94 111.66 37.85 111.77 35.78 111.93 C 33.71 112.09 31'
+    '.49 112.49 29.49 112.07 C 27.49 111.65 25.56 110.47 23.77 109.43 C 21.98 108.39 20.34 107.14 18.'
+    '74 105.83 C 17.14 104.52 15.4 103.22 14.17 101.58 C 12.94 99.94 12.03 97.94 11.33 95.99 C 10.63 '
+    '94.04 10.15 91.94 10 89.89 C 9.85 87.84 10.21 85.79 10.41 83.72 C 10.61 81.65 10.47 79.39 11.17 '
+    '77.47 C 11.87 75.55 13.32 73.8 14.63 72.2 C 15.94 70.6 17.47 69.19 19.05 67.86 C 20.63 66.53 22.'
+    '27 65.19 24.09 64.23 C 25.91 63.27 27.96 62.51 29.98 62.1 C 32 61.69 34.19 61.56 36.23 61.77 C 3'
+    '8.27 61.98 41.23 63.1 42.23 63.37 Z" fill="#8F3B08" clip-path="url(#btmClip_fv_c3)"/><path d="M '
+    '42.23 61.37 Q 44.69 61.6 45.57 63.8 A 5.29 5.29 0 0 0 48.78 70.98 A 5.04 5.04 0 0 0 52.89 76.85 '
+    'A 5.29 5.29 0 0 0 58.54 82.32 Q 60.3 83.9 60.58 86.34 C 60.3 87.35 59.6 90.45 58.88 92.39 C 58.1'
+    '6 94.33 57.25 96.16 56.25 97.97 C 55.25 99.78 54.32 101.8 52.89 103.27 C 51.46 104.74 49.5 105.7'
+    '9 47.67 106.77 C 45.84 107.75 43.9 108.6 41.92 109.13 C 39.94 109.66 37.85 109.77 35.78 109.93 C'
+    ' 33.71 110.09 31.49 110.49 29.49 110.07 C 27.49 109.65 25.56 108.47 23.77 107.43 C 21.98 106.39 '
+    '20.34 105.14 18.74 103.83 C 17.14 102.52 15.4 101.22 14.17 99.58 C 12.94 97.94 12.03 95.94 11.33'
+    ' 93.99 C 10.63 92.04 10.15 89.94 10 87.89 C 9.85 85.84 10.21 83.79 10.41 81.72 C 10.61 79.65 10.'
+    '47 77.39 11.17 75.47 C 11.87 73.55 13.32 71.8 14.63 70.2 C 15.94 68.6 17.47 67.19 19.05 65.86 C '
+    '20.63 64.53 22.27 63.19 24.09 62.23 C 25.91 61.27 27.96 60.51 29.98 60.1 C 32 59.69 34.19 59.56 '
+    '36.23 59.77 C 38.27 59.98 41.23 61.1 42.23 61.37 Z" fill="url(#ck_fv)"/><circle cx="32.98" cy="7'
+    '2.9" r="0.88" fill="#A14A0A" opacity="0.34"/><circle cx="33.49" cy="89.79" r="0.83" fill="#A14A0'
+    'A" opacity="0.32"/><circle cx="47.1" cy="91.55" r="0.88" fill="#8C3B06" opacity="0.34"/><circle '
+    'cx="23.91" cy="70.89" r="0.73" fill="#A14A0A" opacity="0.28"/><g transform="translate(25.93 78.9'
+    '5) rotate(-14)"><ellipse cx="0.2" cy="0.97" rx="4.27" ry="3.87" fill="rgba(140, 62, 10, 0.32)"/>'
+    '<path d="M -3.63 0.56 C -3.87 -2.18 -1.69 -3.83 0.65 -3.55 C 2.98 -3.23 3.87 -1.05 3.55 1.13 C 3'
+    '.23 3.23 1.05 3.83 -1.05 3.47 C -2.98 3.14 -3.47 2.02 -3.63 0.56 Z" fill="#2B0E03"/><path d="M -'
+    '3.31 0.32 C -3.47 -1.94 -1.45 -3.47 0.73 -3.14 C 2.1 -2.9 2.82 -1.69 2.34 -0.48 C 0.73 -0.89 -1.'
+    '37 -0.4 -3.31 0.32 Z" fill="#5E2910"/></g><g transform="translate(39.28 86.51) rotate(24)"><elli'
+    'pse cx="0.2" cy="1.04" rx="4.59" ry="4.16" fill="rgba(140, 62, 10, 0.32)"/><path d="M -3.9 0.61 '
+    'C -4.16 -2.34 -1.82 -4.12 0.69 -3.81 C 3.21 -3.47 4.16 -1.13 3.81 1.21 C 3.47 3.47 1.13 4.12 -1.'
+    '13 3.73 C -3.21 3.38 -3.73 2.17 -3.9 0.61 Z" fill="#2B0E03"/><path d="M -3.55 0.35 C -3.73 -2.08'
+    ' -1.56 -3.73 0.78 -3.38 C 2.25 -3.12 3.03 -1.82 2.51 -0.52 C 0.78 -0.95 -1.47 -0.43 -3.55 0.35 Z'
+    '" fill="#5E2910"/></g><g transform="translate(27.69 94.58) rotate(58)"><ellipse cx="0.2" cy="0.9'
+    '1" rx="4.01" ry="3.63" fill="rgba(140, 62, 10, 0.32)"/><path d="M -3.4 0.53 C -3.63 -2.04 -1.59 '
+    '-3.59 0.6 -3.33 C 2.8 -3.02 3.63 -0.98 3.33 1.06 C 3.02 3.02 0.98 3.59 -0.98 3.25 C -2.8 2.95 -3'
+    '.25 1.89 -3.4 0.53 Z" fill="#2B0E03"/><path d="M -3.1 0.3 C -3.25 -1.81 -1.36 -3.25 0.68 -2.95 C'
+    ' 1.97 -2.72 2.65 -1.59 2.19 -0.45 C 0.68 -0.83 -1.29 -0.38 -3.1 0.3 Z" fill="#5E2910"/></g><g tr'
+    'ansform="translate(41.3 98.1) rotate(-32)"><ellipse cx="0.2" cy="0.8" rx="3.53" ry="3.19" fill="'
+    'rgba(140, 62, 10, 0.32)"/><path d="M -2.99 0.47 C -3.19 -1.8 -1.4 -3.16 0.53 -2.93 C 2.46 -2.66 '
+    '3.19 -0.86 2.93 0.93 C 2.66 2.66 0.86 3.16 -0.86 2.86 C -2.46 2.59 -2.86 1.66 -2.99 0.47 Z" fill'
+    '="#2B0E03"/><path d="M -2.73 0.27 C -2.86 -1.6 -1.2 -2.86 0.6 -2.59 C 1.73 -2.4 2.33 -1.4 1.93 -'
+    '0.4 C 0.6 -0.73 -1.13 -0.33 -2.73 0.27 Z" fill="#5E2910"/></g><g transform="translate(21.39 87.7'
+    '7) rotate(108)"><ellipse cx="0.2" cy="0.73" rx="3.21" ry="2.9" fill="rgba(140, 62, 10, 0.32)"/><'
+    'path d="M -2.72 0.42 C -2.9 -1.63 -1.27 -2.87 0.48 -2.66 C 2.24 -2.42 2.9 -0.79 2.66 0.85 C 2.42'
+    ' 2.42 0.79 2.87 -0.79 2.6 C -2.24 2.36 -2.6 1.51 -2.72 0.42 Z" fill="#2B0E03"/><path d="M -2.48 '
+    '0.24 C -2.6 -1.45 -1.09 -2.6 0.54 -2.36 C 1.57 -2.18 2.12 -1.27 1.75 -0.36 C 0.54 -0.67 -1.03 -0'
+    '.3 -2.48 0.24 Z" fill="#5E2910"/></g><circle cx="55.41" cy="67.86" r="2.17" fill="#F09E28"/><cir'
+    'cle cx="61.46" cy="74.16" r="1.51" fill="#D97A14"/><circle cx="58.44" cy="71.9" r="0.91" fill="#'
+    'F7B844"/></g><g transform="translate(92 84)" filter="url(#shL_fv)"><g transform="translate(0 1.9'
+    ') rotate(6) scale(0.87) translate(-24.5 -17.5)"><path d="M 8.5 0 L 13.8 0 Q 17.8 0 16.2 -2.36 A '
+    '5.8 5.8 0 1 1 25.8 -2.36 Q 24.2 0 28.2 0 L 33.5 0 Q 42 0 42 8.5 L 42 13.8 Q 42 17.8 44.36 16.2 A'
+    ' 5.8 5.8 0 1 1 44.36 25.8 Q 42 24.2 42 28.2 L 42 33.5 Q 42 42 33.5 42 L 27.8 42 Q 24 42 25.4 39.'
+    '92 A 5.3 5.3 0 1 0 16.6 39.92 Q 18 42 14.2 42 L 8.5 42 Q 0 42 0 33.5 L 0 8.5 Q 0 0 8.5 0 Z" fill'
+    '="#3B0764"/></g><g transform="rotate(6) scale(0.87) translate(-24.5 -17.5)"><path d="M 8.5 0 L 1'
+    '3.8 0 Q 17.8 0 16.2 -2.36 A 5.8 5.8 0 1 1 25.8 -2.36 Q 24.2 0 28.2 0 L 33.5 0 Q 42 0 42 8.5 L 42'
+    ' 13.8 Q 42 17.8 44.36 16.2 A 5.8 5.8 0 1 1 44.36 25.8 Q 42 24.2 42 28.2 L 42 33.5 Q 42 42 33.5 4'
+    '2 L 27.8 42 Q 24 42 25.4 39.92 A 5.3 5.3 0 1 0 16.6 39.92 Q 18 42 14.2 42 L 8.5 42 Q 0 42 0 33.5'
+    ' L 0 8.5 Q 0 0 8.5 0 Z" fill="url(#vio_fv)"/><path d="M 8.5 0 L 13.8 0 Q 17.8 0 16.2 -2.36 A 5.8'
+    ' 5.8 0 1 1 25.8 -2.36 Q 24.2 0 28.2 0 L 33.5 0 Q 42 0 42 8.5 L 42 13.8 Q 42 17.8 44.36 16.2 A 5.'
+    '8 5.8 0 1 1 44.36 25.8 Q 42 24.2 42 28.2 L 42 33.5 Q 42 42 33.5 42 L 27.8 42 Q 24 42 25.4 39.92 '
+    'A 5.3 5.3 0 1 0 16.6 39.92 Q 18 42 14.2 42 L 8.5 42 Q 0 42 0 33.5 L 0 8.5 Q 0 0 8.5 0 Z" fill="u'
+    'rl(#vioSheen_fv)"/></g></g></svg>'
+)
+FAVICON_SVG_BYTES = FAVICON_SVG_TEXT.encode("utf-8")
+FAVICON_DATA_URI = "data:image/svg+xml," + urllib.parse.quote(FAVICON_SVG_TEXT, safe="")
+_FAVICON_CACHE_LOCK = threading.Lock()
+_FAVICON_ASSET_CACHE: Dict[str, bytes] = {}
+
+
+def _render_favicon_png_bytes(size: int) -> bytes:
+    import math
+    import zlib
+
+    d2r = math.pi / 180.0
+    cos6 = math.cos(-6.0 * d2r)
+    sin6 = math.sin(-6.0 * d2r)
+    inv_sc = 1.0 / 0.87
+    bite_arcs = ((46.2, 66.2, 5.4), (51.8, 72.0, 5.1), (57.2, 78.2, 5.4))
+    chips = ((25.9, 79.0, 3.6), (39.3, 86.5, 3.9), (27.7, 94.6, 3.4), (41.3, 98.1, 3.0), (21.4, 87.8, 2.7))
+    crumbs = ((55.4, 67.9, 2.2, (240.0, 158.0, 40.0)), (61.5, 74.2, 1.6, (217.0, 122.0, 20.0)), (58.4, 71.9, 1.0, (247.0, 184.0, 68.0)))
+
+    def _in_puzzle_local(lx: float, ly: float) -> bool:
+        if math.hypot(lx - 21.0, ly + 5.62) <= 5.85 or (16.4 <= lx <= 25.6 and -3.0 <= ly <= 2.0):
+            return True
+        if math.hypot(lx - 47.62, ly - 21.0) <= 5.85 or (40.0 <= lx <= 45.0 and 16.4 <= ly <= 25.6):
+            return True
+        qx, qy = abs(lx - 21.0) - 12.5, abs(ly - 21.0) - 12.5
+        if math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) > 8.5:
+            return False
+        if math.hypot(lx - 21.0, ly - 37.0) < 5.35 or (16.8 < lx < 25.2 and 38.5 < ly <= 42.5):
+            return False
+        return True
+
+    def _sample(px: float, py: float) -> Tuple[float, float, float, float]:
+        ro = go = bo = ao = 0.0
+
+        def _over(cr: float, cg: float, cb: float, ca: float) -> None:
+            nonlocal ro, go, bo, ao
+            inv = 1.0 - ca
+            oa = ca + ao * inv
+            if oa > 1e-6:
+                ro = (cr * ca + ro * ao * inv) / oa
+                go = (cg * ca + go * ao * inv) / oa
+                bo = (cb * ca + bo * ao * inv) / oa
+            ao = oa
+
+        if math.hypot(px - 59.0, py - 35.8) <= 24.6:
+            _over(23.0, 37.0, 84.0, 1.0)
+        if math.hypot(px - 59.0, py - 34.0) <= 24.6:
+            tu = max(0.0, min(1.0, ((px - 34.4) * 0.6 + (py - 9.4) * 0.8) / 49.2))
+            cr, cg, cb = 96.0 * (1.0 - tu) + 30.0 * tu, 165.0 * (1.0 - tu) + 58.0 * tu, 250.0 * (1.0 - tu) + 138.0 * tu
+            if math.hypot(px - 59.0, py - 27.36) <= 7.75:
+                cr = cg = cb = 255.0
+            elif 45.0 <= px <= 73.0 and py <= 47.53:
+                nx = (px - 59.0) / 14.02
+                if py >= 47.53 - 7.1 * math.sqrt(max(0.0, 1.0 - nx * nx)):
+                    cr = cg = cb = 255.0
+            _over(cr, cg, cb, 1.0)
+        if math.hypot(px - 77.2, py - 48.27) <= 6.27:
+            td = max(0.0, min(1.0, ((px - 71.0) + (py - 42.0)) / 12.5))
+            _over(167.0 * (1.0 - td) + 5.0 * td, 243.0 * (1.0 - td) + 150.0 * td, 208.0 * (1.0 - td) + 105.0 * td, 1.0)
+
+        if py >= 87.0 and math.hypot(px - 35.0, py - 87.0) <= 25.2:
+            if not any(math.hypot(px - bx, py - by) < br for bx, by, br in bite_arcs):
+                _over(143.0, 59.0, 8.0, 1.0)
+        if math.hypot(px - 35.0, py - 85.0) <= 25.2:
+            if not any(math.hypot(px - bx, py - by) < br for bx, by, br in bite_arcs):
+                tc = max(0.0, min(1.0, math.hypot(px - 28.0, py - 76.0) / 34.0))
+                cr, cg, cb = 253.0 * (1.0 - tc) + 194.0 * tc, 224.0 * (1.0 - tc) + 102.0 * tc, 115.0 * (1.0 - tc) + 14.0 * tc
+                for cx_i, cy_i, cr_i in chips:
+                    if math.hypot(px - cx_i, py - cy_i) <= cr_i:
+                        cr, cg, cb = (94.0, 41.0, 16.0) if (px - cx_i) + (py - cy_i) < -0.25 * cr_i else (43.0, 14.0, 3.0)
+                        break
+                _over(cr, cg, cb, 1.0)
+        for crx, cry, crr, crc in crumbs:
+            if math.hypot(px - crx, py - cry) <= crr:
+                _over(crc[0], crc[1], crc[2], 1.0)
+
+        dx_b, dy_b = px - 92.0, (py - 1.9) - 84.0
+        lxb, lyb = (dx_b * cos6 - dy_b * sin6) * inv_sc + 24.5, (dx_b * sin6 + dy_b * cos6) * inv_sc + 17.5
+        if -13.0 <= lyb <= 43.0 and -1.0 <= lxb <= 54.5 and _in_puzzle_local(lxb, lyb):
+            _over(59.0, 7.0, 100.0, 1.0)
+        dx_j, dy_j = px - 92.0, py - 84.0
+        lx, ly = (dx_j * cos6 - dy_j * sin6) * inv_sc + 24.5, (dx_j * sin6 + dy_j * cos6) * inv_sc + 17.5
+        if -13.0 <= ly <= 43.0 and -1.0 <= lx <= 54.5 and _in_puzzle_local(lx, ly):
+            tj = max(0.0, min(1.0, (lx * 0.55 + (ly + 11.0) * 0.65) / 58.0))
+            _over(196.0 * (1.0 - tj) + 91.0 * tj, 181.0 * (1.0 - tj) + 33.0 * tj, 253.0 * (1.0 - tj) + 182.0 * tj, 1.0)
+
+        return ro, go, bo, ao
+
+    step = 128.0 / float(size)
+    rows: List[bytes] = []
+    for y in range(size):
+        row = bytearray([0])
+        by = y * step
+        for x in range(size):
+            bx = x * step
+            sr = sg = sb = sa = 0.0
+            for oy in (0.25, 0.75):
+                py = by + oy * step
+                for ox in (0.25, 0.75):
+                    cr, cg, cb, ca = _sample(bx + ox * step, py)
+                    sr += cr * ca
+                    sg += cg * ca
+                    sb += cb * ca
+                    sa += ca
+            ma = sa * 0.25
+            if ma <= 1e-4:
+                row.extend((0, 0, 0, 0))
+            else:
+                inv_sa = 1.0 / sa
+                row.extend((
+                    int(round(max(0.0, min(255.0, sr * inv_sa)))),
+                    int(round(max(0.0, min(255.0, sg * inv_sa)))),
+                    int(round(max(0.0, min(255.0, sb * inv_sa)))),
+                    int(round(max(0.0, min(255.0, ma * 255.0)))),
+                ))
+        rows.append(bytes(row))
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + _chunk(b"IEND", b"")
+
+
+def _get_favicon_asset(req_path: str) -> Optional[Tuple[bytes, str]]:
+    if req_path == "/favicon.svg":
+        return FAVICON_SVG_BYTES, "image/svg+xml; charset=utf-8"
+    if req_path not in ("/favicon.ico", "/favicon.png", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
+        return None
+    with _FAVICON_CACHE_LOCK:
+        if req_path == "/favicon.png":
+            if "png32" not in _FAVICON_ASSET_CACHE:
+                _FAVICON_ASSET_CACHE["png32"] = _render_favicon_png_bytes(32)
+            return _FAVICON_ASSET_CACHE["png32"], "image/png"
+        if req_path in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
+            if "png64" not in _FAVICON_ASSET_CACHE:
+                _FAVICON_ASSET_CACHE["png64"] = _render_favicon_png_bytes(64)
+            return _FAVICON_ASSET_CACHE["png64"], "image/png"
+        if "ico" not in _FAVICON_ASSET_CACHE:
+            p16 = _FAVICON_ASSET_CACHE.setdefault("png16", _render_favicon_png_bytes(16))
+            p32 = _FAVICON_ASSET_CACHE.setdefault("png32", _render_favicon_png_bytes(32))
+            off16 = 6 + 16 * 2
+            off32 = off16 + len(p16)
+            hdr = struct.pack("<HHH", 0, 1, 2)
+            e16 = struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, len(p16), off16)
+            e32 = struct.pack("<BBBBHHII", 32, 32, 0, 0, 1, 32, len(p32), off32)
+            _FAVICON_ASSET_CACHE["ico"] = hdr + e16 + e32 + p16 + p32
+        return _FAVICON_ASSET_CACHE["ico"], "image/x-icon"
+
+
 GUI_TEMPLATE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>browser-sessions v__TOOL_VERSION__ — 可视化站点筛选与跨浏览器全向登录会话互导工作台</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon.png">
+<link rel="alternate icon" type="image/x-icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <script>
 (function() {
   var saved = null;
@@ -19973,6 +20214,7 @@ html, body {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: nowrap;
 }
 .brand-group { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; overflow: hidden; }
+.brand-mark { width: 18px; height: 18px; flex-shrink: 0; display: block; }
 .brand-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink); flex-shrink: 0; }
 .version-tag {
   display: inline-flex; align-items: center; height: 18px; padding: 0 5px;
@@ -20325,6 +20567,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand-group">
+        <img class="brand-mark" src="/favicon.svg" alt="" aria-hidden="true">
         <span class="brand-title mono">browser-sessions</span>
         <span class="version-tag mono">v__TOOL_VERSION__</span>
         <span class="v-sep" aria-hidden="true"></span>
@@ -23442,12 +23685,38 @@ def create_gui_http_server(
                     return False
             return True
 
-        def do_GET(self) -> None:
+        def _serve_get_or_head(self, send_body: bool) -> None:
             if not self._check_loopback_security(is_post=False):
                 return
             req_path = urllib.parse.urlsplit(self.path).path
             if req_path == "/api/health":
-                self._send_json(200, {"ok": True, "app": "browser-sessions", "version": TOOL_VERSION, "pid": os.getpid()})
+                payload = json.dumps({"ok": True, "app": "browser-sessions", "version": TOOL_VERSION, "pid": os.getpid()}).encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    if send_body:
+                        self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            fav_asset = _get_favicon_asset(req_path)
+            if fav_asset is not None:
+                fav_bytes, fav_ctype = fav_asset
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", fav_ctype)
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Length", str(len(fav_bytes)))
+                    self.end_headers()
+                    if send_body:
+                        self.wfile.write(fav_bytes)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             if req_path == "/extensions-guide":
                 with jobs_lock:
@@ -23460,13 +23729,16 @@ def create_gui_http_server(
                         self.send_header("Cache-Control", "no-store")
                         self.send_header("Content-Length", str(len(gbody)))
                         self.end_headers()
-                        self.wfile.write(gbody)
+                        if send_body:
+                            self.wfile.write(gbody)
                     except (BrokenPipeError, ConnectionResetError):
                         pass
                     return
                 expired_html = (
                     "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
                     "<title>拓展安装向导未生成或已过期</title>"
+                    "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">"
+                    "<link rel=\"alternate icon\" type=\"image/x-icon\" href=\"/favicon.ico\">"
                     "<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:40px;color:#1f2328;background:#f6f8fa;}"
                     ".card{max-width:520px;margin:0 auto;background:#fff;border:1px solid #d0d7de;border-radius:10px;padding:24px;}"
                     "h1{font-size:16px;margin:0 0 10px;}p{font-size:13px;line-height:1.6;color:#57606a;margin:0;}</style></head>"
@@ -23480,7 +23752,8 @@ def create_gui_http_server(
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", str(len(expired_html)))
                     self.end_headers()
-                    self.wfile.write(expired_html)
+                    if send_body:
+                        self.wfile.write(expired_html)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 return
@@ -23494,9 +23767,16 @@ def create_gui_http_server(
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                if send_body:
+                    self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
                 return
+
+        def do_GET(self) -> None:
+            self._serve_get_or_head(send_body=True)
+
+        def do_HEAD(self) -> None:
+            self._serve_get_or_head(send_body=False)
 
         def do_POST(self) -> None:
             if not self._check_loopback_security(is_post=True):

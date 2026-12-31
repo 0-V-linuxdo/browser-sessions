@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.18")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.18")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.19")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.19")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,31 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.18", html)
+            self.assertIn("v0.2.19", html)
+            self.assertIn('href="/favicon.svg"', html)
+            self.assertIn('href="/favicon.ico"', html)
+            self.assertIn('href="/apple-touch-icon.png"', html)
+            with urllib.request.urlopen(url + "/favicon.svg", timeout=5) as rf_svg:
+                svg_bytes = rf_svg.read()
+                self.assertIn("image/svg+xml", rf_svg.headers.get("Content-Type", ""))
+                self.assertIn(b"<svg", svg_bytes)
+                self.assertIn(b'viewBox="0 0 128 128"', svg_bytes)
+                self.assertIn(b"blu_fv", svg_bytes)
+                self.assertIn(b"ck_fv", svg_bytes)
+                self.assertIn(b"vio_fv", svg_bytes)
+            with urllib.request.urlopen(url + "/favicon.ico", timeout=5) as rf_ico:
+                ico_bytes = rf_ico.read()
+                self.assertIn("image/x-icon", rf_ico.headers.get("Content-Type", ""))
+                self.assertEqual(ico_bytes[:6], b"\x00\x00\x01\x00\x02\x00")
+                self.assertIn(b"\x89PNG\r\n\x1a\n", ico_bytes)
+            with urllib.request.urlopen(url + "/apple-touch-icon.png", timeout=5) as rf_png:
+                png_bytes = rf_png.read()
+                self.assertIn("image/png", rf_png.headers.get("Content-Type", ""))
+                self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+            head_req = urllib.request.Request(url + "/favicon.ico", method="HEAD")
+            with urllib.request.urlopen(head_req, timeout=5) as rf_head:
+                self.assertEqual(rf_head.status, 200)
+                self.assertEqual(rf_head.read(), b"")
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +772,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.18")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.18")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.19")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.19")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
