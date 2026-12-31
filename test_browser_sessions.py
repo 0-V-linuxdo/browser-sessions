@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.16")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.16")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.17")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.17")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.16", html)
+            self.assertIn("v0.2.17", html)
             self.assertIn("自动重启目标浏览器", html)
             self.assertIn("拓展与配置", html)
             self.assertIn('data-ext-tab="disabled"', html)
@@ -748,8 +748,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.16")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.16")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.17")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.17")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -6436,6 +6436,350 @@ const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname
             js_tmp.write_text(f"function _syntax_only() {{\n{sc_blocks[-1]}\n}}\n", encoding="utf-8")
             cp = subprocess.run([jsc_bin, str(js_tmp)], capture_output=True, text=True, timeout=10)
             self.assertEqual(cp.returncode, 0, cp.stderr or cp.stdout)
+
+    def test_26_extension_page_prefs_secure_mac_encrypted_hash_and_profile_isolation(self) -> None:
+        import base64
+
+        pw = "unit-test-safe-storage-pw"
+        dev_id = mod._get_chromium_pref_device_ids()[0]
+        vm_beta = "opokoaglpekkimldnlggpoagmjegichg"
+        lumno_id = "nggfkkbmogmadfoikakkfegkoilfcfao"
+        unp_id = "bdblhecpihlhafnkhdbkdfgdpldihmbn"
+        vm_gid = "{aecec67f-0d10-4fa7-b7c7-609a2db280cf}"
+
+        # 1. Build source Chromium ("Tabbit") with split Preferences + Secure Preferences
+        src_chr = self.root / "SrcTabbit"
+        src_p0 = src_chr / "Default"
+        self._create_arc_db(src_p0 / "Network" / "Cookies", [])
+
+        for cid_x, nm_x, ver_x, perms_x in (
+            (vm_beta, "Violentmonkey BETA", "2.50.8", ["storage", "userScripts", "<all_urls>"]),
+            (lumno_id, "Lumno", "1.4.0", ["storage", "<all_urls>"]),
+        ):
+            vd = src_p0 / "Extensions" / cid_x / f"{ver_x}_0"
+            (vd / "_metadata").mkdir(parents=True, exist_ok=True)
+            (vd / "manifest.json").write_text(
+                json.dumps({"manifest_version": 3, "name": nm_x, "version": ver_x, "permissions": perms_x}),
+                encoding="utf-8",
+            )
+            (vd / "_metadata" / "verified_contents.json").write_text('[{"signed_content":{}}]', encoding="utf-8")
+
+        unp_src = self.root / "ChatClubUnpacked"
+        unp_src.mkdir(parents=True, exist_ok=True)
+        (unp_src / "manifest.json").write_text(
+            json.dumps({
+                "manifest_version": 3,
+                "name": "ChatClub Dev",
+                "version": "2.0.0",
+                "permissions": ["storage"],
+                "optional_permissions": ["userScripts"],
+            }),
+            encoding="utf-8",
+        )
+
+        # Split keys across plain Preferences (newAllowFileAccess, commands, pinned) and Secure Preferences (user_scripts_enabled, incognito, withholding)
+        (src_p0 / "Preferences").write_text(
+            json.dumps({
+                "extensions": {
+                    "pinned_extensions": [vm_beta, unp_id],
+                    "commands": {
+                        "mac:Alt+Shift+V": {"command_name": "toggleInjection", "extension": vm_beta, "global": False},
+                    },
+                    "settings": {
+                        vm_beta: {"newAllowFileAccess": True},
+                    },
+                }
+            }),
+            encoding="utf-8",
+        )
+        worlds_cfg = {"configuration": {"_default": {"csp": "script-src 'self' 'unsafe-eval'", "messaging": True}}}
+        (src_p0 / "Secure Preferences").write_text(
+            json.dumps({
+                "extensions": {
+                    "settings": {
+                        vm_beta: {
+                            "state": 1,
+                            "location": 1,
+                            "path": f"{vm_beta}/2.50.8_0",
+                            "from_webstore": True,
+                            "incognito": True,
+                            "user_scripts_enabled": True,
+                            "user_scripts_worlds": worlds_cfg,
+                            "withholding_permissions": True,
+                            "runtime_granted_permissions": {
+                                "api": [],
+                                "explicit_host": ["https://example.com/*"],
+                                "manifest_permissions": [],
+                                "scriptable_host": ["https://example.com/*"],
+                            },
+                        },
+                        lumno_id: {
+                            "state": 1,
+                            "location": 1,
+                            "path": f"{lumno_id}/1.4.0_0",
+                            "from_webstore": True,
+                        },
+                        unp_id: {
+                            "state": 1,
+                            "location": 4,
+                            "path": str(unp_src),
+                            "from_webstore": False,
+                            "newAllowFileAccess": True,
+                            "runtime_granted_permissions": {
+                                "api": ["userScripts"],
+                                "explicit_host": [],
+                                "manifest_permissions": [],
+                                "scriptable_host": [],
+                            },
+                        },
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+        mod._write_chromium_json_leveldb_dir(src_p0 / "Local Extension Settings" / vm_beta, {"scripts": [1]}, conflict_policy="overwrite")
+
+        disc_src = {e["source_id"]: e for e in mod.discover_chromium_profile_extensions(src_p0, "Default")}
+        self.assertTrue(disc_src[vm_beta]["allow_user_scripts"])
+        self.assertTrue(disc_src[vm_beta]["allow_file_access"])
+        self.assertTrue(disc_src[vm_beta]["allow_incognito"])
+        self.assertTrue(disc_src[vm_beta]["withholding_permissions"])
+        self.assertIn("mac:Alt+Shift+V", disc_src[vm_beta]["shortcut_commands"])
+        self.assertTrue(disc_src[unp_id]["allow_user_scripts"])
+        self.assertTrue(disc_src[unp_id]["allow_file_access"])
+
+        # 2. Build multi-profile target Chromium ("ego lite": Profile 1 sibling + Profile 2 target) with MAC + EncryptedHashStore
+        tgt_chr = self.root / "TgtEgoLite"
+        tgt_p1 = tgt_chr / "Profile 1"
+        tgt_p2 = tgt_chr / "Profile 2"
+        self._create_arc_db(tgt_p1 / "Network" / "Cookies", [])
+        self._create_arc_db(tgt_p2 / "Network" / "Cookies", [])
+        (tgt_chr / "Local State").write_text(
+            json.dumps({"profile": {"info_cache": {"Profile 1": {"name": "For Agents"}, "Profile 2": {"name": "Work"}}}}),
+            encoding="utf-8",
+        )
+
+        # Helper to build cryptographically valid Secure Preferences (MAC + v10 EncryptedHashStore)
+        v_tmp = mod.EphemeralArcKeyVault(tgt_chr, explicit_passphrase=pw)
+        v_tmp.unlock()
+        aes_key = bytearray(v_tmp._mac_cbc_key)
+        v_tmp.forget()
+        signer_seed = mod._ChromiumSecurePrefsSigner(
+            can_write=True, uses_macs=True, uses_enc_hashes=True, device_id=dev_id, cbc_key=aes_key, enc_prefix=b"v10"
+        )
+        try:
+            # Pre-existing legacy External Extensions/<vm_beta>.json caused location=6 in Profile 2 & unacked [8192] in Profile 1
+            ext_json_dir = tgt_chr / "External Extensions"
+            ext_json_dir.mkdir(parents=True, exist_ok=True)
+            stale_vm_json = ext_json_dir / f"{vm_beta}.json"
+            stale_vm_json.write_text('{"external_update_url":"https://clients2.google.com/service/update2/crx"}', encoding="utf-8")
+
+            for pf_d in (tgt_p1, tgt_p2):
+                v_d = pf_d / "Extensions" / vm_beta / "2.50.8_0"
+                (v_d / "_metadata").mkdir(parents=True, exist_ok=True)
+                (v_d / "manifest.json").write_text(
+                    json.dumps({"manifest_version": 3, "name": "Violentmonkey BETA", "version": "2.50.8", "permissions": ["storage", "userScripts"]}),
+                    encoding="utf-8",
+                )
+                (v_d / "_metadata" / "verified_contents.json").write_text('[{"signed_content":{}}]', encoding="utf-8")
+
+            (tgt_p1 / "Preferences").write_text(json.dumps({"extensions": {"pinned_extensions": []}}), encoding="utf-8")
+            (tgt_p2 / "Preferences").write_text(
+                json.dumps({
+                    "extensions": {
+                        "external_uninstalls": [vm_beta],
+                        "commands": {
+                            "mac:Alt+Shift+V": {"command_name": "deadCmd", "extension": "deadbeefdeadbeefdeadbeefdeadbeef", "global": False}
+                        },
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            sp1_init: Dict[str, object] = {"extensions": {"settings": {}}, "protection": {"macs": {}}}
+            signer_seed.sign_extension_setting(
+                sp1_init,
+                vm_beta,
+                {"location": 6, "path": f"{vm_beta}/2.50.8_0", "disable_reasons": [8192], "from_webstore": True},
+            )
+            signer_seed.finalize(sp1_init)
+            (tgt_p1 / "Secure Preferences").write_text(json.dumps(sp1_init), encoding="utf-8")
+
+            sp2_init: Dict[str, object] = {
+                "account_values": {"extensions": {"ui": {"developer_mode": False}}},
+                "extensions": {"settings": {}, "ui": {"developer_mode": False}},
+                "protection": {"macs": {"account_values": {"extensions": {"ui": {}}}}},
+            }
+            signer_seed.sign_developer_mode(sp2_init, False)
+            signer_seed.sign_extension_setting(
+                sp2_init,
+                vm_beta,
+                {
+                    "location": 6,
+                    "path": f"{vm_beta}/2.50.8_0",
+                    "ack_external": True,
+                    "from_webstore": True,
+                    "withholding_permissions": False,
+                    "granted_permissions": {"api": ["storage"], "explicit_host": ["<all_urls>"], "manifest_permissions": [], "scriptable_host": []},
+                    "active_permissions": {"api": ["storage"], "explicit_host": ["<all_urls>"], "manifest_permissions": [], "scriptable_host": []},
+                },
+            )
+            signer_seed.finalize(sp2_init)
+            (tgt_p2 / "Secure Preferences").write_text(json.dumps(sp2_init), encoding="utf-8")
+        finally:
+            signer_seed.close()
+
+        snap_p1_pref = (tgt_p1 / "Preferences").read_bytes()
+        snap_p1_sec = (tgt_p1 / "Secure Preferences").read_bytes()
+        snap_p2_pref = (tgt_p2 / "Preferences").read_bytes()
+        snap_p2_sec = (tgt_p2 / "Secure Preferences").read_bytes()
+
+        # 3. Execute migration SrcTabbit -> TgtEgoLite (Profile 2)
+        rep26 = mod.run_universal_session_migration(
+            source_selector=str(src_chr),
+            target_selector=str(tgt_chr),
+            target_profile_selector="Profile 2",
+            selected_base_domains=[],
+            include_cookies=False,
+            include_local_storage=False,
+            include_extensions=True,
+            install_missing_extensions=True,
+            conflict_policy="overwrite",
+            target_explicit_passphrase=pw,
+            dry_run=False,
+        )
+        self.assertEqual(rep26.summary_totals()["extensions_updated"], 1)
+        self.assertEqual(rep26.summary_totals()["extensions_installed"], 2)
+        self.assertIsNone(rep26.pending_extension_guide)
+
+        # Verify Profile 2 Secure Preferences has valid MAC + EncryptedHashStore and full details-page settings
+        sp2_after = json.loads((tgt_p2 / "Secure Preferences").read_text(encoding="utf-8"))
+        v_chk2 = mod._ChromiumSecurePrefsSigner.from_target(sp2_after, tgt_chr, mod.infer_chromium_browser_spec(tgt_chr), explicit_passphrase=pw)
+        try:
+            self.assertTrue(v_chk2.can_write and v_chk2.uses_macs and v_chk2.uses_enc_hashes)
+        finally:
+            v_chk2.close()
+
+        st2 = sp2_after["extensions"]["settings"]
+        self.assertEqual(st2[vm_beta]["location"], 1)
+        self.assertNotIn("ack_external", st2[vm_beta])
+        self.assertIs(st2[vm_beta]["user_scripts_enabled"], True)
+        self.assertEqual(st2[vm_beta]["user_scripts_worlds"], worlds_cfg)
+        self.assertIs(st2[vm_beta]["incognito"], True)
+        self.assertIs(st2[vm_beta]["newAllowFileAccess"], True)
+        self.assertIs(st2[vm_beta]["withholding_permissions"], True)
+        self.assertIn("userScripts", st2[vm_beta]["granted_permissions"]["api"])
+        self.assertEqual(st2[vm_beta]["runtime_granted_permissions"]["explicit_host"], ["https://example.com/*"])
+
+        # Lumno installed per-profile (location=1) without writing External Extensions/lumno.json
+        self.assertEqual(st2[lumno_id]["location"], 1)
+        self.assertTrue((tgt_p2 / "Extensions" / lumno_id / "1.4.0_0" / "manifest.json").is_file())
+        self.assertFalse((tgt_chr / "External Extensions" / f"{lumno_id}.json").exists())
+
+        # Unpacked extension registered at location=4 with developer_mode=True (+ account_values mirror) and userScripts runtime grant
+        self.assertEqual(st2[unp_id]["location"], 4)
+        self.assertIs(st2[unp_id]["user_scripts_enabled"], True)
+        self.assertIs(st2[unp_id]["newAllowFileAccess"], True)
+        self.assertIn("userScripts", st2[unp_id]["runtime_granted_permissions"]["api"])
+        self.assertIs(sp2_after["extensions"]["ui"]["developer_mode"], True)
+        self.assertIs(sp2_after["account_values"]["extensions"]["ui"]["developer_mode"], True)
+
+        # Plain Preferences: ghost shortcut reclaimed, vm_beta removed from external_uninstalls
+        pf2_after = json.loads((tgt_p2 / "Preferences").read_text(encoding="utf-8"))
+        self.assertNotIn(vm_beta, pf2_after["extensions"].get("external_uninstalls") or [])
+        self.assertEqual(pf2_after["extensions"]["commands"]["mac:Alt+Shift+V"]["extension"], vm_beta)
+
+        # Sibling Profile 1: unacked [8192] entry cleaned up & re-signed, external_uninstalls populated, stale vm_beta.json deleted
+        sp1_after = json.loads((tgt_p1 / "Secure Preferences").read_text(encoding="utf-8"))
+        v_chk1 = mod._ChromiumSecurePrefsSigner.from_target(sp1_after, tgt_chr, mod.infer_chromium_browser_spec(tgt_chr), explicit_passphrase=pw)
+        try:
+            self.assertTrue(v_chk1.can_write and v_chk1.uses_macs and v_chk1.uses_enc_hashes)
+        finally:
+            v_chk1.close()
+        self.assertNotIn(vm_beta, (sp1_after.get("extensions") or {}).get("settings") or {})
+        pf1_after = json.loads((tgt_p1 / "Preferences").read_text(encoding="utf-8"))
+        self.assertIn(vm_beta, pf1_after["extensions"]["external_uninstalls"])
+        self.assertFalse(stale_vm_json.exists())
+
+        # 4. Atomic rollback restores Profile 2, sibling Profile 1, and External Extensions byte-for-byte
+        mod.rollback_chromium_backup(tgt_p2, backup_dir=Path(rep26.backup_dir), quit_target=False, relaunch_target=False)
+        self.assertEqual((tgt_p1 / "Preferences").read_bytes(), snap_p1_pref)
+        self.assertEqual((tgt_p1 / "Secure Preferences").read_bytes(), snap_p1_sec)
+        self.assertEqual((tgt_p2 / "Preferences").read_bytes(), snap_p2_pref)
+        self.assertEqual((tgt_p2 / "Secure Preferences").read_bytes(), snap_p2_sec)
+        self.assertTrue(stale_vm_json.is_file())
+        self.assertFalse((tgt_p2 / "Extensions" / lumno_id).exists())
+        self.assertFalse((tgt_chr / "Migrated Unpacked Extensions" / unp_id).exists())
+
+        # 5. Cross-engine Chromium -> Gecko (MV3 optional_permissions userScripts) -> .psb Bundle -> Multi-Profile Chromium sibling guard
+        import unittest.mock
+        import zipfile
+
+        def _fake_amo_lk(slug_or_guid=None, search_name="", homepage_url="", crx_id=None):
+            return {"guid": vm_gid, "slug": "violentmonkey", "version": "2.50.8"}
+
+        def _fake_amo_dl(meta, dest_xpi):
+            dest_xpi.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(dest_xpi, "w") as zf:
+                zf.writestr(
+                    "manifest.json",
+                    json.dumps({
+                        "manifest_version": 3,
+                        "name": "Violentmonkey",
+                        "version": "2.50.8",
+                        "optional_permissions": ["userScripts"],
+                        "browser_specific_settings": {"gecko": {"id": vm_gid}},
+                    }),
+                )
+            return True
+
+        empty_p = {"gecko_by_id": {}, "gecko_by_name": {}, "gecko_by_hp": {}, "crx_by_id": {}, "crx_by_name": {}, "crx_by_hp": {}}
+        with unittest.mock.patch.object(mod, "_get_local_peer_extension_index", return_value=empty_p), \
+             unittest.mock.patch.object(mod, "_lookup_amo_addon", side_effect=_fake_amo_lk), \
+             unittest.mock.patch.object(mod, "_download_verified_amo_xpi", side_effect=_fake_amo_dl):
+            mod.run_universal_session_migration(
+                source_selector=str(src_chr),
+                target_selector=str(self.zen_root),
+                selected_base_domains=[],
+                include_cookies=False,
+                include_local_storage=False,
+                include_extensions=True,
+                selected_extension_ids=[vm_beta],
+                dry_run=False,
+            )
+            ep_g = mod._read_gecko_extension_preferences(self.zen_prof_dir)
+            self.assertIn("userScripts", ep_g[vm_gid]["permissions"])
+            self.assertIn("internal:privateBrowsingAllowed", ep_g[vm_gid]["permissions"])
+
+            bdl_us = mod.export_sessions_to_bundle_dict(
+                source_selector=str(self.zen_root),
+                selected_base_domains=[],
+                include_cookies=False,
+                include_local_storage=False,
+                include_extensions=True,
+            )
+            self.assertTrue(bdl_us["extensions"][0]["allow_user_scripts"])
+
+            cross_chr = self.root / "CrossMultiChr"
+            for pn in ("Default", "Profile 2"):
+                self._create_arc_db(cross_chr / pn / "Network" / "Cookies", [])
+                (cross_chr / pn / "Preferences").write_text("{}", encoding="utf-8")
+            (cross_chr / "Local State").write_text(
+                json.dumps({"profile": {"info_cache": {"Default": {"name": "Main"}, "Profile 2": {"name": "Work"}}}}),
+                encoding="utf-8",
+            )
+            mod.run_universal_session_migration(
+                bundle_data=bdl_us,
+                target_selector=str(cross_chr),
+                target_profile_selector="Profile 2",
+                selected_base_domains=[],
+                include_cookies=False,
+                include_local_storage=False,
+                include_extensions=True,
+                dry_run=False,
+            )
+            sib_def_pf = json.loads((cross_chr / "Default" / "Preferences").read_text(encoding="utf-8"))
+            self.assertIn("jinjaccalgkegednnccohejagnlnfdag", sib_def_pf["extensions"]["external_uninstalls"])
 
 
 if __name__ == "__main__":

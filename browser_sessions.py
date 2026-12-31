@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 
-TOOL_VERSION = "0.2.16"
+TOOL_VERSION = "0.2.17"
 
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
@@ -9302,14 +9302,14 @@ def rollback_chromium_backup(
                     tmp_ed_f = ap.parent / f".{ap.name}.restore-tmp-{os.getpid()}"
                     shutil.copy2(sb, tmp_ed_f)
                     if os.name != "nt":
-                        tmp_ed_f.chmod(0o644)
+                        tmp_ed_f.chmod(0o600 if ap.name in ("Preferences", "Secure Preferences") else 0o644)
                     os.replace(tmp_ed_f, ap)
             else:
                 if ap.is_dir():
                     shutil.rmtree(ap, ignore_errors=True)
                 else:
                     ap.unlink(missing_ok=True)
-                if ap.parent.is_dir() and ap.parent.name in ("External Extensions", "Migrated Unpacked Extensions", "Migrated Extensions"):
+                if ap.parent.is_dir() and ap.parent.name in ("External Extensions", "Migrated Unpacked Extensions", "Migrated Extensions", "Extensions"):
                     try:
                         ap.parent.rmdir()
                     except OSError:
@@ -11691,6 +11691,8 @@ class ExtensionCatalogEntry:
     can_migrate: bool
     allow_incognito: bool = False
     pinned: bool = False
+    allow_user_scripts: bool = False
+    allow_file_access: bool = False
 
 
 def decompress_snappy_framed(buf: bytes, *, max_output_bytes: int = 64 * 1024 * 1024) -> bytes:
@@ -12139,14 +12141,334 @@ def _parse_ext_semver_tuple(raw_ver: str) -> Tuple[Tuple[int, ...], str]:
     return (nums, str(raw_ver or ""))
 
 
+def _prune_chromium_pref_empty_containers(val: Any) -> Any:
+    if isinstance(val, dict):
+        out_d: Dict[str, Any] = {}
+        for k, v in val.items():
+            if isinstance(v, (dict, list)):
+                pv = _prune_chromium_pref_empty_containers(v)
+                if not pv:
+                    continue
+                out_d[k] = pv
+            else:
+                out_d[k] = v
+        return out_d
+    if isinstance(val, list):
+        out_l: List[Any] = []
+        for item in val:
+            if isinstance(item, (dict, list)):
+                pv = _prune_chromium_pref_empty_containers(item)
+                if not pv:
+                    continue
+                out_l.append(pv)
+            else:
+                out_l.append(item)
+        return out_l
+    return val
+
+
+def _chromium_pref_hash_serialize(val: Any) -> str:
+    if val is None:
+        return ""
+    pruned = _prune_chromium_pref_empty_containers(val) if isinstance(val, (dict, list)) else val
+    s = json.dumps(pruned, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
+    s = re.sub(r"\\u00([0-1][0-9a-f])", lambda m: "\\u00" + m.group(1).upper(), s)
+    return s.replace("<", "\\u003C").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def _only_chromium_encrypted_hashes_tree(node: Any) -> Dict[str, Any]:
+    if not isinstance(node, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for k, v in node.items():
+        if str(k).endswith("_encrypted_hash"):
+            out[k] = v
+        elif isinstance(v, dict):
+            sub = _only_chromium_encrypted_hashes_tree(v)
+            if sub:
+                out[k] = sub
+    return out
+
+
+def _get_chromium_pref_device_ids() -> List[str]:
+    cands: List[str] = []
+    if sys.platform == "darwin":
+        try:
+            lib_sys_p = ctypes.util.find_library("System") or "/usr/lib/libSystem.B.dylib"
+            libc = ctypes.CDLL(lib_sys_p)
+
+            class _Timespec(ctypes.Structure):
+                _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+            ubuf = (ctypes.c_ubyte * 16)()
+            wt = _Timespec(3, 0)
+            if libc.gethostuuid(ubuf, ctypes.byref(wt)) == 0:
+                hu = str(uuid.UUID(bytes=bytes(ubuf))).upper()
+                if hu and hu not in cands:
+                    cands.append(hu)
+        except Exception:
+            pass
+        if not cands:
+            try:
+                io_r = subprocess.run(
+                    ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                )
+                m_u = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', io_r.stdout or "")
+                if m_u and m_u.group(1).strip():
+                    cands.append(m_u.group(1).strip().upper())
+            except Exception:
+                pass
+    if "" not in cands:
+        cands.append("")
+    return cands
+
+
+class _ChromiumSecurePrefsSigner:
+    def __init__(
+        self,
+        *,
+        can_write: bool,
+        uses_macs: bool = False,
+        uses_enc_hashes: bool = False,
+        device_id: str = "",
+        cbc_key: Optional[bytearray] = None,
+        enc_prefix: bytes = b"v10",
+    ) -> None:
+        self.can_write = can_write
+        self.uses_macs = uses_macs
+        self.uses_enc_hashes = uses_enc_hashes
+        self.device_id = device_id
+        self._cbc_key = cbc_key
+        self._enc_prefix = enc_prefix
+
+    def close(self) -> None:
+        if self._cbc_key is not None:
+            for i in range(len(self._cbc_key)):
+                self._cbc_key[i] = 0
+            self._cbc_key = None
+
+    def _calc_mac(self, pref_path: str, serialized_val: str) -> str:
+        msg = (self.device_id + pref_path + serialized_val).encode("utf-8")
+        return hmac.new(b"", msg, hashlib.sha256).hexdigest().upper()
+
+    def _encrypt_digest(self, digest_32: bytes) -> str:
+        if self._cbc_key is None:
+            raise MigrationError("缺少 Secure Preferences 加密哈希密钥。", "encrypt_failed")
+        ct = _DEFAULT_CBC_ENCRYPT(bytes(self._cbc_key), CHROME_CBC_IV, digest_32)
+        if ct is None:
+            raise MigrationError("Secure Preferences 加密哈希计算失败。", "encrypt_failed")
+        return base64.b64encode(self._enc_prefix + ct).decode("ascii")
+
+    def _calc_enc_hash(self, pref_path: str, serialized_val: str) -> str:
+        dig = hashlib.sha256((pref_path + serialized_val).encode("utf-8")).digest()
+        return self._encrypt_digest(dig)
+
+    @classmethod
+    def from_target(
+        cls,
+        sec_obj: Dict[str, Any],
+        target_ud: Path,
+        target_spec: ChromiumBrowserSpec,
+        explicit_passphrase: Optional[str] = None,
+    ) -> "_ChromiumSecurePrefsSigner":
+        prot = sec_obj.get("protection")
+        if not isinstance(prot, dict):
+            if sec_obj.get("super_encrypted_hash"):
+                return cls(can_write=False)
+            return cls(can_write=True, uses_macs=False, uses_enc_hashes=False)
+        macs = prot.get("macs")
+        super_mac = prot.get("super_mac")
+        super_enc = prot.get("super_encrypted_hash") or sec_obj.get("super_encrypted_hash")
+        if not macs and not super_mac and not super_enc:
+            return cls(can_write=True, uses_macs=False, uses_enc_hashes=False)
+        if not isinstance(macs, dict):
+            return cls(can_write=False)
+
+        mac_leaves: List[Tuple[str, str, Any]] = []
+        enc_leaves: List[Tuple[str, str, Any]] = []
+
+        def _collect(m_node: Dict[str, Any], s_node: Any, pfx: str) -> None:
+            for k, v in m_node.items():
+                ks = str(k)
+                if ks.endswith("_encrypted_hash"):
+                    orig_k = ks[: -len("_encrypted_hash")]
+                    sub_s = s_node.get(orig_k) if isinstance(s_node, dict) else None
+                    base_p = f"{pfx}.{orig_k}" if pfx else orig_k
+                    if isinstance(v, str) and v:
+                        enc_leaves.append((base_p, v, sub_s))
+                    elif isinstance(v, dict):
+                        for sk, sv in v.items():
+                            if isinstance(sv, str) and sv:
+                                iv = sub_s.get(sk) if isinstance(sub_s, dict) else None
+                                enc_leaves.append((f"{base_p}.{sk}", sv, iv))
+                    continue
+                fp = f"{pfx}.{ks}" if pfx else ks
+                sub_s = s_node.get(ks) if isinstance(s_node, dict) else None
+                if isinstance(v, str) and v:
+                    mac_leaves.append((fp, v, sub_s))
+                elif isinstance(v, dict):
+                    _collect(v, sub_s, fp)
+
+        _collect(macs, sec_obj, "")
+        verified_dev: Optional[str] = None
+        ser_macs = _chromium_pref_hash_serialize(macs)
+        for cand_dev in _get_chromium_pref_device_ids():
+            if isinstance(super_mac, str) and super_mac:
+                sm_c = hmac.new(b"", (cand_dev + ser_macs).encode("utf-8"), hashlib.sha256).hexdigest().upper()
+                if sm_c != super_mac:
+                    continue
+            if mac_leaves:
+                fp0, m0, val0 = mac_leaves[0]
+                lm_c = hmac.new(b"", (cand_dev + fp0 + _chromium_pref_hash_serialize(val0)).encode("utf-8"), hashlib.sha256).hexdigest().upper()
+                if lm_c != m0:
+                    continue
+            elif not (isinstance(super_mac, str) and super_mac):
+                continue
+            verified_dev = cand_dev
+            break
+        if verified_dev is None:
+            return cls(can_write=False)
+
+        has_enc = bool(super_enc or enc_leaves)
+        if not has_enc:
+            return cls(can_write=True, uses_macs=True, uses_enc_hashes=False, device_id=verified_dev)
+
+        sample_b64 = ""
+        exp_dig = b""
+        if isinstance(super_enc, str) and super_enc:
+            sample_b64 = super_enc
+            exp_dig = hashlib.sha256(_chromium_pref_hash_serialize(_only_chromium_encrypted_hashes_tree(macs)).encode("utf-8")).digest()
+        elif enc_leaves:
+            efp, eb64, eval0 = enc_leaves[0]
+            sample_b64 = eb64
+            exp_dig = hashlib.sha256((efp + _chromium_pref_hash_serialize(eval0)).encode("utf-8")).digest()
+        try:
+            raw_sample = base64.b64decode(sample_b64)
+        except Exception:
+            return cls(can_write=False)
+        if len(raw_sample) < 19 or raw_sample[:3] not in (b"v10", b"v11"):
+            return cls(can_write=False)
+
+        cc_dec = _build_macos_commoncrypto_cbc_decryptor()
+        py_dec, _ = _build_cryptography_decryptors()
+        dec_fn = cc_dec or py_dec or _openssl_cbc_decrypt
+
+        vault_specs: List[Tuple[Optional[str], Tuple[Tuple[str, str], ...]]] = []
+        if explicit_passphrase is not None:
+            vault_specs.append((explicit_passphrase, target_spec.keychain_services or (("Chrome Safe Storage", "Chrome"),)))
+        for kc_pair in (target_spec.keychain_services or (("Chrome Safe Storage", "Chrome"),)):
+            vault_specs.append((None, (kc_pair,)))
+
+        for pw_opt, kc_tuple in vault_specs:
+            v = EphemeralArcKeyVault(
+                target_ud,
+                keychain_service=kc_tuple[0][0],
+                keychain_account=kc_tuple[0][1],
+                explicit_passphrase=pw_opt,
+                keychain_candidates=kc_tuple,
+            )
+            try:
+                v.unlock()
+                key_cands: List[Tuple[bytes, bytes]] = []
+                if raw_sample[:3] == b"v11" and v._linux_v11_cbc_key is not None:
+                    key_cands.append((b"v11", bytes(v._linux_v11_cbc_key)))
+                if v._mac_cbc_key is not None:
+                    key_cands.append((raw_sample[:3], bytes(v._mac_cbc_key)))
+                for pfx_b, kb in key_cands:
+                    pt = dec_fn(kb, CHROME_CBC_IV, raw_sample[3:])
+                    if pt is not None and hmac.compare_digest(pt, exp_dig):
+                        return cls(
+                            can_write=True,
+                            uses_macs=True,
+                            uses_enc_hashes=True,
+                            device_id=verified_dev,
+                            cbc_key=bytearray(kb),
+                            enc_prefix=pfx_b,
+                        )
+            except Exception:
+                pass
+            finally:
+                v.forget()
+        return cls(can_write=False)
+
+    def sign_extension_setting(self, sec_obj: Dict[str, Any], cid: str, rec_dict: Dict[str, Any]) -> None:
+        ext_o = sec_obj.setdefault("extensions", {})
+        st_o = ext_o.setdefault("settings", {})
+        st_o[cid] = rec_dict
+        if self.uses_macs:
+            p_str = f"extensions.settings.{cid}"
+            ser = _chromium_pref_hash_serialize(rec_dict)
+            ext_m = sec_obj.setdefault("protection", {}).setdefault("macs", {}).setdefault("extensions", {})
+            ext_m.setdefault("settings", {})[cid] = self._calc_mac(p_str, ser)
+            if self.uses_enc_hashes:
+                ext_m.setdefault("settings_encrypted_hash", {})[cid] = self._calc_enc_hash(p_str, ser)
+
+    def remove_extension_setting(self, sec_obj: Dict[str, Any], cid: str) -> None:
+        st_o = (sec_obj.get("extensions") or {}).get("settings")
+        if isinstance(st_o, dict):
+            st_o.pop(cid, None)
+        if self.uses_macs:
+            ext_m = ((sec_obj.get("protection") or {}).get("macs") or {}).get("extensions")
+            if isinstance(ext_m, dict):
+                if isinstance(ext_m.get("settings"), dict):
+                    ext_m["settings"].pop(cid, None)
+                if isinstance(ext_m.get("settings_encrypted_hash"), dict):
+                    ext_m["settings_encrypted_hash"].pop(cid, None)
+
+    def sign_developer_mode(self, sec_obj: Dict[str, Any], enabled: bool) -> None:
+        b_val = bool(enabled)
+        sec_obj.setdefault("extensions", {}).setdefault("ui", {})["developer_mode"] = b_val
+        if self.uses_macs:
+            ser = _chromium_pref_hash_serialize(b_val)
+            macs_r = sec_obj.setdefault("protection", {}).setdefault("macs", {})
+            ui_m = macs_r.setdefault("extensions", {}).setdefault("ui", {})
+            ui_m["developer_mode"] = self._calc_mac("extensions.ui.developer_mode", ser)
+            if self.uses_enc_hashes:
+                ui_m["developer_mode_encrypted_hash"] = self._calc_enc_hash("extensions.ui.developer_mode", ser)
+            av_o = sec_obj.get("account_values")
+            av_m = macs_r.get("account_values")
+            if isinstance(av_o, dict) and (
+                isinstance((av_o.get("extensions") or {}).get("ui"), dict)
+                or isinstance(((av_m or {}).get("extensions") or {}).get("ui"), dict)
+            ):
+                av_o.setdefault("extensions", {}).setdefault("ui", {})["developer_mode"] = b_val
+                if isinstance(av_m, dict):
+                    av_ui_m = av_m.setdefault("extensions", {}).setdefault("ui", {})
+                    av_ui_m["developer_mode"] = self._calc_mac("account_values.extensions.ui.developer_mode", ser)
+                    if self.uses_enc_hashes:
+                        av_ui_m["developer_mode_encrypted_hash"] = self._calc_enc_hash(
+                            "account_values.extensions.ui.developer_mode", ser
+                        )
+
+    def finalize(self, sec_obj: Dict[str, Any]) -> None:
+        if not self.uses_macs:
+            return
+        prot = sec_obj.setdefault("protection", {})
+        macs = prot.setdefault("macs", {})
+        if self.uses_enc_hashes:
+            only_e = _only_chromium_encrypted_hashes_tree(macs)
+            dig_se = hashlib.sha256(_chromium_pref_hash_serialize(only_e).encode("utf-8")).digest()
+            prot["super_encrypted_hash"] = self._encrypt_digest(dig_se)
+        prot["super_mac"] = hmac.new(
+            b"",
+            (self.device_id + _chromium_pref_hash_serialize(macs)).encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest().upper()
+
+
 def _chromium_ext_version_sort_key(ver_dir: Union[Path, str]) -> Tuple[Tuple[int, ...], str]:
     return _parse_ext_semver_tuple(ver_dir.name if isinstance(ver_dir, Path) else str(ver_dir))
 
 
 def discover_chromium_profile_extensions(profile_dir: Path, profile_label: str) -> List[Dict[str, Any]]:
-    pref_settings: Dict[str, Any] = {}
+    pref_settings: Dict[str, Dict[str, Any]] = {}
     pinned_ids: Set[str] = set()
-    for pfn in ("Secure Preferences", "Preferences"):
+    commands_by_ext: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    profile_dev_mode = False
+    for pfn in ("Preferences", "Secure Preferences"):
         fp = profile_dir / pfn
         if fp.is_file():
             try:
@@ -12155,13 +12477,31 @@ def discover_chromium_profile_extensions(profile_dir: Path, profile_label: str) 
                 es = ext_root_obj.get("settings") or {}
                 if isinstance(es, dict):
                     for k, v in es.items():
-                        if isinstance(v, dict) and k not in pref_settings:
-                            pref_settings[k] = v
+                        if isinstance(v, dict):
+                            kl = str(k).strip().lower()
+                            merged_e = dict(pref_settings.get(kl) or {})
+                            merged_e.update(v)
+                            pref_settings[kl] = merged_e
+                ui_obj = ext_root_obj.get("ui")
+                if isinstance(ui_obj, dict) and ui_obj.get("developer_mode") is True:
+                    profile_dev_mode = True
                 pe = ext_root_obj.get("pinned_extensions")
                 if isinstance(pe, list):
                     for pid_x in pe:
                         if isinstance(pid_x, str) and pid_x.strip():
                             pinned_ids.add(pid_x.strip().lower())
+                cmds_obj = ext_root_obj.get("commands")
+                if isinstance(cmds_obj, dict):
+                    for chord_k, cmd_v in cmds_obj.items():
+                        if isinstance(chord_k, str) and isinstance(cmd_v, dict):
+                            cmd_eid = str(cmd_v.get("extension") or "").strip().lower()
+                            cmd_nm = str(cmd_v.get("command_name") or "").strip()
+                            if cmd_eid and cmd_nm:
+                                commands_by_ext.setdefault(cmd_eid, {})[chord_k] = {
+                                    "command_name": cmd_nm,
+                                    "extension": cmd_eid,
+                                    "global": bool(cmd_v.get("global", False)),
+                                }
             except Exception:
                 pass
 
@@ -12229,6 +12569,18 @@ def discover_chromium_profile_extensions(profile_dir: Path, profile_label: str) 
         enabled = (state_val != 0) and not bool(dis_reasons)
         allow_incognito = bool(pinfo.get("incognito") is True)
         pinned = eid in pinned_ids
+        rgp_raw = pinfo.get("runtime_granted_permissions") if isinstance(pinfo.get("runtime_granted_permissions"), dict) else None
+        rgp_apis = [str(x) for x in ((rgp_raw or {}).get("api") or []) if isinstance(x, str)]
+        raw_use = pinfo.get("user_scripts_enabled")
+        allow_user_scripts = bool(raw_use is True or ("userScripts" in rgp_apis and raw_use is not False))
+        explicit_user_scripts_disabled = bool(raw_use is False)
+        us_worlds = json.loads(json.dumps(pinfo["user_scripts_worlds"])) if isinstance(pinfo.get("user_scripts_worlds"), dict) else None
+        raw_fa = pinfo.get("newAllowFileAccess")
+        allow_file_access = bool(raw_fa is True or (raw_fa is None and pinfo.get("allowFileAccess") is True))
+        explicit_file_access_disabled = bool(raw_fa is False)
+        withholding_perms = pinfo["withholding_permissions"] if isinstance(pinfo.get("withholding_permissions"), bool) else None
+        rgp_clean = json.loads(json.dumps(rgp_raw)) if isinstance(rgp_raw, dict) else None
+        ext_shortcuts = json.loads(json.dumps(commands_by_ext.get(eid) or {}))
 
         granted_origins_set: Set[str] = set(_extract_manifest_origin_patterns(mf))
         for perm_k in ("granted_permissions", "active_permissions", "runtime_granted_permissions"):
@@ -12256,6 +12608,16 @@ def discover_chromium_profile_extensions(profile_dir: Path, profile_label: str) 
             "manifest_gecko_id": manifest_gecko_id,
             "enabled": enabled,
             "allow_incognito": allow_incognito,
+            "allow_user_scripts": allow_user_scripts,
+            "explicit_user_scripts_disabled": explicit_user_scripts_disabled,
+            "user_scripts_worlds": us_worlds,
+            "allow_file_access": allow_file_access,
+            "explicit_file_access_disabled": explicit_file_access_disabled,
+            "withholding_permissions": withholding_perms,
+            "runtime_granted_permissions": rgp_clean,
+            "shortcut_commands": ext_shortcuts,
+            "developer_mode": profile_dev_mode,
+            "chromium_pref_record": json.loads(json.dumps(pinfo)),
             "pinned": pinned,
             "granted_origins": sorted(granted_origins_set),
             "is_unpacked": is_unpacked,
@@ -12458,7 +12820,13 @@ def discover_gecko_profile_extensions(profile_dir: Path, profile_label: str) -> 
             for o in ((a.get("userPermissions") or {}).get("origins") or [])
             if isinstance(o, str) and _VALID_WEBEXT_ORIGIN_RE.match(str(o).strip())
         ]
+        user_perms_apis = [
+            str(p_a).strip()
+            for p_a in ((a.get("userPermissions") or {}).get("permissions") or [])
+            if isinstance(p_a, str)
+        ]
         allow_incognito = "internal:privateBrowsingAllowed" in ep_perms
+        allow_user_scripts = ("userScripts" in ep_perms) or ("userScripts" in user_perms_apis)
         pinned = f"{_gecko_make_widget_id(aid)}-browser-action" in pinned_widgets
 
         results.append({
@@ -12471,6 +12839,8 @@ def discover_gecko_profile_extensions(profile_dir: Path, profile_label: str) -> 
             "homepage_url": hp,
             "enabled": enabled,
             "allow_incognito": allow_incognito,
+            "allow_user_scripts": allow_user_scripts,
+            "allow_file_access": False,
             "pinned": pinned,
             "granted_origins": sorted(set(ep_origins) | set(user_perms_origins)),
             "is_unpacked": xpi_p.is_dir(),
@@ -12645,6 +13015,11 @@ def _merge_ext_profile_item(
             combined_profs.append(ep_name)
     comb_en = bool(prev.get("enabled", False) or item.get("enabled", False))
     comb_inc = bool(prev.get("allow_incognito", False) or item.get("allow_incognito", False))
+    comb_us = bool(prev.get("allow_user_scripts", False) or item.get("allow_user_scripts", False))
+    comb_us_dis = False if comb_us else bool(prev.get("explicit_user_scripts_disabled", False) or item.get("explicit_user_scripts_disabled", False))
+    comb_fa = bool(prev.get("allow_file_access", False) or item.get("allow_file_access", False))
+    comb_fa_dis = False if comb_fa else bool(prev.get("explicit_file_access_disabled", False) or item.get("explicit_file_access_disabled", False))
+    comb_dev = bool(prev.get("developer_mode", False) or item.get("developer_mode", False))
     comb_pin = bool(prev.get("pinned", False) or item.get("pinned", False))
     comb_orig = sorted(set(prev.get("granted_origins") or ()) | set(item.get("granted_origins") or ()))
     item_score = (
@@ -12685,6 +13060,32 @@ def _merge_ext_profile_item(
     winner["source_profiles"] = combined_profs
     winner["enabled"] = comb_en
     winner["allow_incognito"] = comb_inc
+    winner["allow_user_scripts"] = comb_us
+    winner["explicit_user_scripts_disabled"] = comb_us_dis
+    winner["user_scripts_worlds"] = winner.get("user_scripts_worlds") or loser.get("user_scripts_worlds")
+    winner["allow_file_access"] = comb_fa
+    winner["explicit_file_access_disabled"] = comb_fa_dis
+    winner["developer_mode"] = comb_dev
+    if not isinstance(winner.get("withholding_permissions"), bool) and isinstance(loser.get("withholding_permissions"), bool):
+        winner["withholding_permissions"] = loser["withholding_permissions"]
+    w_rgp = winner.get("runtime_granted_permissions")
+    l_rgp = loser.get("runtime_granted_permissions")
+    if isinstance(w_rgp, dict) or isinstance(l_rgp, dict):
+        m_rgp: Dict[str, List[str]] = {}
+        for rk in ("api", "explicit_host", "scriptable_host", "manifest_permissions"):
+            vals = sorted(
+                {str(x) for x in (((w_rgp or {}).get(rk) or []) if isinstance(w_rgp, dict) else []) if isinstance(x, str)}
+                | {str(x) for x in (((l_rgp or {}).get(rk) or []) if isinstance(l_rgp, dict) else []) if isinstance(x, str)}
+            )
+            m_rgp[rk] = vals
+        winner["runtime_granted_permissions"] = m_rgp
+    m_cmds: Dict[str, Any] = {}
+    if isinstance(loser.get("shortcut_commands"), dict):
+        m_cmds.update(loser["shortcut_commands"])
+    if isinstance(winner.get("shortcut_commands"), dict):
+        m_cmds.update(winner["shortcut_commands"])
+    if m_cmds:
+        winner["shortcut_commands"] = m_cmds
     winner["pinned"] = comb_pin
     winner["granted_origins"] = comb_orig
     return winner
@@ -12727,6 +13128,14 @@ def _collect_source_extensions_raw(
                 "homepage_url": str(b_ext.get("homepage_url") or ""),
                 "enabled": bool(b_ext.get("enabled", True)),
                 "allow_incognito": bool(b_ext.get("allow_incognito", False)),
+                "allow_user_scripts": bool(b_ext.get("allow_user_scripts", False)),
+                "explicit_user_scripts_disabled": bool(b_ext.get("explicit_user_scripts_disabled", False)),
+                "user_scripts_worlds": b_ext.get("user_scripts_worlds") if isinstance(b_ext.get("user_scripts_worlds"), dict) else None,
+                "allow_file_access": bool(b_ext.get("allow_file_access", False)),
+                "explicit_file_access_disabled": bool(b_ext.get("explicit_file_access_disabled", False)),
+                "withholding_permissions": b_ext["withholding_permissions"] if isinstance(b_ext.get("withholding_permissions"), bool) else None,
+                "runtime_granted_permissions": b_ext.get("runtime_granted_permissions") if isinstance(b_ext.get("runtime_granted_permissions"), dict) else None,
+                "shortcut_commands": b_ext.get("shortcut_commands") if isinstance(b_ext.get("shortcut_commands"), dict) else {},
                 "pinned": bool(b_ext.get("pinned", False)),
                 "granted_origins": [str(x) for x in (b_ext.get("granted_origins") or []) if isinstance(x, str)],
                 "is_unpacked": False,
@@ -12855,7 +13264,16 @@ def scan_any_extension_catalog(
                 can_mig = True
             elif item.get("is_unpacked") and item.get("ext_dir") and tgt_id:
                 inst_mode = "unpacked_copy"
-                inst_label = f"复制未打包目录{dis_sfx} + 预写入配置"
+                inst_label = f"复制未打包目录{dis_sfx} + 注册拓展与配置"
+                can_mig = True
+            elif (
+                item.get("source_engine") == "chromium"
+                and item.get("ext_dir")
+                and (Path(item["ext_dir"]) / "_metadata" / "verified_contents.json").is_file()
+                and tgt_id
+            ):
+                inst_mode = "crx_profile_copy"
+                inst_label = f"单身份离线直装{dis_sfx} + 完整拓展页配置"
                 can_mig = True
             elif tgt_id:
                 inst_mode = "external_json"
@@ -12896,6 +13314,8 @@ def scan_any_extension_catalog(
                 can_migrate=can_mig,
                 allow_incognito=bool(item.get("allow_incognito", False)),
                 pinned=bool(item.get("pinned", False)),
+                allow_user_scripts=bool(item.get("allow_user_scripts", False)),
+                allow_file_access=bool(item.get("allow_file_access", False)),
             )
         )
 
@@ -14013,8 +14433,33 @@ def plan_chromium_extension_backup_targets(
             desc_paths.append(target_root / "External Extensions" / f"{cid}.json")
         if item.get("is_unpacked"):
             desc_paths.append(ud / "Migrated Unpacked Extensions" / cid)
+        elif not (target_profile.profile_dir / "Extensions" / cid).exists():
+            desc_paths.append(target_profile.profile_dir / "Extensions" / cid)
     if ext_ids:
         desc_paths.append(ud / "Migrated Extensions" / "install_pending_extensions.html")
+        try:
+            tgt_res = target_profile.profile_dir.resolve()
+            for sib_p in discover_arc_profiles(target_root, include_storage_counts=False):
+                if sib_p.profile_dir.resolve() != tgt_res:
+                    for sib_fn in ("Preferences", "Secure Preferences"):
+                        sib_fp = sib_p.profile_dir / sib_fn
+                        if sib_fp.is_file():
+                            desc_paths.append(sib_fp)
+                    sib_sp = sib_p.profile_dir / "Secure Preferences"
+                    if sib_sp.is_file():
+                        try:
+                            s_d = json.loads(sib_sp.read_text(encoding="utf-8", errors="replace"))
+                            s_st = ((s_d.get("extensions") or {}).get("settings") or {}) if isinstance(s_d, dict) else {}
+                            for ec_id in ext_ids:
+                                v_e = s_st.get(ec_id)
+                                if isinstance(v_e, dict) and 8192 in (v_e.get("disable_reasons") or []):
+                                    sib_ed = sib_p.profile_dir / "Extensions" / ec_id
+                                    if sib_ed.is_dir():
+                                        desc_paths.append(sib_ed)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
     return idb_dirs, ext_ids, desc_paths
 
 
@@ -14796,6 +15241,24 @@ def apply_extensions_to_gecko(
             elif (not src_incognito) and conflict_policy == "overwrite" and "internal:privateBrowsingAllowed" in new_perms:
                 new_perms = [p for p in new_perms if p != "internal:privateBrowsingAllowed"]
 
+            src_allow_us = bool(item.get("allow_user_scripts", False))
+            mf_opt_p = [str(x) for x in (xpi_mf.get("optional_permissions") or []) if isinstance(x, str)]
+            mf_req_p = [str(x) for x in (xpi_mf.get("permissions") or []) if isinstance(x, str)]
+            rec_opt_d = (already_rec or {}).get("optionalPermissions") if isinstance(already_rec, dict) else None
+            rec_opt_p = [str(x) for x in ((rec_opt_d or {}).get("permissions") or []) if isinstance(x, str)] if isinstance(rec_opt_d, dict) else []
+            supports_gecko_us = ("userScripts" in mf_opt_p) or ("userScripts" in mf_req_p) or ("userScripts" in rec_opt_p)
+            if src_allow_us and (supports_gecko_us or not xpi_mf):
+                if "userScripts" not in new_perms:
+                    new_perms.append("userScripts")
+                if isinstance(already_rec, dict) and isinstance(already_rec.get("userPermissions"), dict):
+                    up_l = [str(x) for x in (already_rec["userPermissions"].get("permissions") or []) if isinstance(x, str)]
+                    if "userScripts" not in up_l:
+                        up_l.append("userScripts")
+                        already_rec["userPermissions"]["permissions"] = up_l
+                        did_touch_xpis_or_state = True
+            elif (not src_allow_us) and conflict_policy == "overwrite" and "userScripts" in new_perms and "userScripts" not in mf_req_p:
+                new_perms = [p for p in new_perms if p != "userScripts"]
+
             src_granted = [
                 str(o).strip()
                 for o in (item.get("granted_origins") or [])
@@ -15225,6 +15688,155 @@ def html_escape_attr(s: str) -> str:
     return _html_mod.escape(str(s or ""), quote=True)
 
 
+def _apply_chromium_ext_page_prefs_to_record(
+    rec_u: Dict[str, Any],
+    item: Dict[str, Any],
+    *,
+    conflict_policy: str,
+    profile_dir: Optional[Path] = None,
+) -> None:
+    src_en = bool(item.get("enabled", True))
+    if src_en:
+        rec_u["state"] = 1
+        rec_u.pop("disable_reasons", None)
+        loc_now = int(rec_u.get("location") or 0)
+        rel_p = str(rec_u.get("path") or "").strip()
+        if (
+            loc_now == 6
+            and profile_dir is not None
+            and rel_p
+            and not Path(rel_p).is_absolute()
+            and (profile_dir / "Extensions" / rel_p / "manifest.json").is_file()
+        ):
+            rec_u["location"] = 1
+            rec_u["from_webstore"] = True
+            rec_u["creation_flags"] = int(rec_u.get("creation_flags") or 9) | 1
+            rec_u.pop("ack_external", None)
+        elif loc_now in (2, 3, 6, 7):
+            rec_u["ack_external"] = True
+    else:
+        rec_u["state"] = 0
+        cur_dr = [int(x) for x in (rec_u.get("disable_reasons") or []) if isinstance(x, int) and int(x) > 0 and int(x) != 8192]
+        rec_u["disable_reasons"] = cur_dr if cur_dr else [1]
+
+    mf_d = rec_u.get("manifest") if isinstance(rec_u.get("manifest"), dict) else {}
+    if not mf_d:
+        rel_mf_p = str(rec_u.get("path") or "").strip()
+        mf_cands: List[Path] = []
+        if profile_dir is not None and rel_mf_p:
+            p_cand = Path(rel_mf_p) if Path(rel_mf_p).is_absolute() else (profile_dir / "Extensions" / rel_mf_p)
+            mf_cands.append(p_cand / "manifest.json")
+        if item.get("ext_dir"):
+            mf_cands.append(Path(item["ext_dir"]) / "manifest.json")
+        for mc in mf_cands:
+            if mc.is_file():
+                try:
+                    loaded_m = json.loads(mc.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(loaded_m, dict):
+                        mf_d = loaded_m
+                        break
+                except Exception:
+                    continue
+    mf_inc = str((mf_d or {}).get("incognito") or "")
+    if bool(item.get("allow_incognito", False)) and mf_inc != "not_allowed":
+        rec_u["incognito"] = True
+    elif conflict_policy == "overwrite" and "incognito" in rec_u:
+        rec_u["incognito"] = False
+
+    if bool(item.get("allow_file_access", False)):
+        rec_u["newAllowFileAccess"] = True
+        rec_u.pop("allowFileAccess", None)
+    elif (bool(item.get("explicit_file_access_disabled", False)) or conflict_policy == "overwrite") and "newAllowFileAccess" in rec_u:
+        rec_u["newAllowFileAccess"] = False
+
+    src_wp = item.get("withholding_permissions")
+    if isinstance(src_wp, bool) and (conflict_policy == "overwrite" or "withholding_permissions" not in rec_u):
+        rec_u["withholding_permissions"] = src_wp
+
+    src_rgp = item.get("runtime_granted_permissions")
+    if isinstance(src_rgp, dict):
+        cur_rgp = rec_u.get("runtime_granted_permissions") if isinstance(rec_u.get("runtime_granted_permissions"), dict) else {}
+        merged_rgp: Dict[str, List[str]] = {}
+        for rk in ("api", "explicit_host", "scriptable_host", "manifest_permissions"):
+            s_l = [str(x) for x in (src_rgp.get(rk) or []) if isinstance(x, str)]
+            c_l = [str(x) for x in (cur_rgp.get(rk) or []) if isinstance(x, str)]
+            merged_rgp[rk] = s_l if (conflict_policy == "overwrite" and (s_l or not c_l)) else sorted(set(c_l) | set(s_l))
+        rec_u["runtime_granted_permissions"] = merged_rgp
+
+    if bool(item.get("allow_user_scripts", False)):
+        rec_u["user_scripts_enabled"] = True
+        us_w = item.get("user_scripts_worlds")
+        if isinstance(us_w, dict) and us_w and (conflict_policy == "overwrite" or not rec_u.get("user_scripts_worlds")):
+            rec_u["user_scripts_worlds"] = json.loads(json.dumps(us_w))
+        mf_req_api = [str(x) for x in ((mf_d or {}).get("permissions") or []) if isinstance(x, str)]
+        mf_opt_api = [str(x) for x in ((mf_d or {}).get("optional_permissions") or []) if isinstance(x, str)]
+        src_rgp_api = [str(x) for x in (((src_rgp or {}).get("api") or []) if isinstance(src_rgp, dict) else []) if isinstance(x, str)]
+        if ("userScripts" in mf_req_api) or ("userScripts" in mf_opt_api) or ("userScripts" in src_rgp_api):
+            for pk in ("granted_permissions", "active_permissions"):
+                if isinstance(rec_u.get(pk), dict):
+                    a_l = [str(x) for x in (rec_u[pk].get("api") or []) if isinstance(x, str)]
+                    if "userScripts" not in a_l:
+                        a_l.append("userScripts")
+                        rec_u[pk]["api"] = a_l
+            if ("userScripts" in mf_opt_api) or ("userScripts" in src_rgp_api):
+                rgp_u = dict(rec_u.get("runtime_granted_permissions") or {"api": [], "explicit_host": [], "manifest_permissions": [], "scriptable_host": []})
+                ra_l = [str(x) for x in (rgp_u.get("api") or []) if isinstance(x, str)]
+                if "userScripts" not in ra_l:
+                    ra_l.append("userScripts")
+                    rgp_u["api"] = ra_l
+                rec_u["runtime_granted_permissions"] = rgp_u
+    elif (bool(item.get("explicit_user_scripts_disabled", False)) or conflict_policy == "overwrite") and "user_scripts_enabled" in rec_u:
+        rec_u["user_scripts_enabled"] = False
+
+
+def _build_direct_chromium_ext_pref_record(
+    item: Dict[str, Any],
+    *,
+    installed_path: str,
+    location_code: int,
+    now_us: int,
+    conflict_policy: str,
+) -> Dict[str, Any]:
+    raw_rec = item.get("chromium_pref_record")
+    rec: Dict[str, Any] = json.loads(json.dumps(raw_rec)) if isinstance(raw_rec, dict) else {}
+    for drop_k in ("lastpingday", "needs_sync", "external_first_run", "pending_on_installed_event_dispatch_info", "install_time_for_action_metric"):
+        rec.pop(drop_k, None)
+    if location_code == 1:
+        rec.pop("ack_external", None)
+    mf_obj = rec.get("manifest") if isinstance(rec.get("manifest"), dict) else None
+    if mf_obj is None and item.get("ext_dir") and (Path(item["ext_dir"]) / "manifest.json").is_file():
+        try:
+            loaded_mf = json.loads((Path(item["ext_dir"]) / "manifest.json").read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded_mf, dict):
+                mf_obj = loaded_mf
+                rec["manifest"] = mf_obj
+        except Exception:
+            mf_obj = {}
+    rec["account_extension_type"] = 0
+    rec["location"] = int(location_code)
+    rec["path"] = installed_path
+    rec["from_webstore"] = bool(location_code == 1)
+    if location_code == 1:
+        rec["creation_flags"] = int(rec.get("creation_flags") or 9) | 1
+    else:
+        rec["creation_flags"] = int(rec.get("creation_flags") or 38)
+    ft_str = str(max(0, int(now_us)) + 11644473600000000)
+    rec.setdefault("first_install_time", ft_str)
+    rec.setdefault("last_update_time", ft_str)
+    if not isinstance(rec.get("granted_permissions"), dict) or not isinstance(rec.get("active_permissions"), dict):
+        apis = [
+            str(p)
+            for p in ((mf_obj or {}).get("permissions") or [])
+            if isinstance(p, str) and not _VALID_WEBEXT_ORIGIN_RE.match(p.strip())
+        ]
+        hosts = sorted(set(_extract_manifest_origin_patterns(mf_obj or {})) | set(item.get("granted_origins") or ()))
+        perm_d = {"api": apis, "explicit_host": hosts, "manifest_permissions": [], "scriptable_host": []}
+        rec.setdefault("granted_permissions", json.loads(json.dumps(perm_d)))
+        rec.setdefault("active_permissions", json.loads(json.dumps(perm_d)))
+    _apply_chromium_ext_page_prefs_to_record(rec, item, conflict_policy=conflict_policy)
+    return rec
+
+
 def apply_extensions_to_chromium(
     src_ep: Optional[ResolvedEndpoint],
     target_profile: ArcProfileInfo,
@@ -15239,6 +15851,7 @@ def apply_extensions_to_chromium(
     conflict_policy: str = "overwrite",
     now_us: int,
     dry_run: bool = False,
+    explicit_passphrase: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     raw_items = _filter_selected_raw_extensions(
         _collect_source_extensions_raw(src_ep, source_profile_filters=source_profile_filters, bundle_data=bundle_data),
@@ -15263,25 +15876,112 @@ def apply_extensions_to_chromium(
     pending_store_items: List[Dict[str, Any]] = []
     pin_cids: List[str] = []
     unpin_cids: List[str] = []
-    pref_state_updates: Dict[str, Tuple[bool, bool]] = {}
+    pref_item_updates: Dict[str, Dict[str, Any]] = {}
+    direct_installed_records: Dict[str, Dict[str, Any]] = {}
+    external_json_cids: List[str] = []
+    reenabled_cids: List[str] = []
+    shortcut_updates: List[Tuple[str, str, Dict[str, Any]]] = []
+    need_developer_mode = False
     results: List[Dict[str, Any]] = []
 
     sec_prefs_p = target_profile.profile_dir / "Secure Preferences"
     plain_prefs_p = target_profile.profile_dir / "Preferences"
-    sec_has_ext_mac = False
+    sd_obj: Dict[str, Any] = {}
     sec_has_settings_dict = False
+    sec_parse_failed = False
     if sec_prefs_p.is_file():
         try:
-            sd_obj = json.loads(sec_prefs_p.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(sd_obj, dict):
+            loaded_sd = json.loads(sec_prefs_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded_sd, dict):
+                sd_obj = loaded_sd
                 sec_has_settings_dict = isinstance((sd_obj.get("extensions") or {}).get("settings"), dict)
-                prot = sd_obj.get("protection") or {}
-                macs = prot.get("macs") or {}
-                ext_macs = (macs.get("extensions") or {}).get("settings")
-                if ext_macs or prot.get("super_mac") or sd_obj.get("super_encrypted_hash"):
-                    sec_has_ext_mac = True
+            else:
+                sec_parse_failed = True
         except Exception:
-            sec_has_ext_mac = True
+            sec_parse_failed = True
+
+    sec_signer = (
+        _ChromiumSecurePrefsSigner(can_write=False, uses_macs=True)
+        if sec_parse_failed
+        else _ChromiumSecurePrefsSigner.from_target(sd_obj, ud, target_spec, explicit_passphrase=explicit_passphrase)
+    )
+    use_sec_prefs = bool(sec_prefs_p.is_file() and (sec_has_settings_dict or sec_signer.uses_macs or sec_parse_failed))
+    can_write_ext_settings = bool(sec_signer.can_write if use_sec_prefs else True)
+
+    try:
+      return _apply_extensions_to_chromium_inner(
+          raw_items=raw_items,
+          peer_idx=peer_idx,
+          existing_target_ids=existing_target_ids,
+          ud=ud,
+          update_url=update_url,
+          target_profile=target_profile,
+          target_root=target_root,
+          target_spec=target_spec,
+          stats=stats,
+          bundle_data=bundle_data,
+          install_missing=install_missing,
+          conflict_policy=conflict_policy,
+          now_us=now_us,
+          dry_run=dry_run,
+          ext_ls_batches=ext_ls_batches,
+          pending_store_items=pending_store_items,
+          pin_cids=pin_cids,
+          unpin_cids=unpin_cids,
+          pref_item_updates=pref_item_updates,
+          direct_installed_records=direct_installed_records,
+          external_json_cids=external_json_cids,
+          reenabled_cids=reenabled_cids,
+          shortcut_updates=shortcut_updates,
+          need_developer_mode=need_developer_mode,
+          results=results,
+          sec_prefs_p=sec_prefs_p,
+          plain_prefs_p=plain_prefs_p,
+          sd_obj=sd_obj,
+          sec_signer=sec_signer,
+          use_sec_prefs=use_sec_prefs,
+          can_write_ext_settings=can_write_ext_settings,
+          explicit_passphrase=explicit_passphrase,
+      )
+    finally:
+        sec_signer.close()
+
+
+def _apply_extensions_to_chromium_inner(
+    *,
+    raw_items: List[Dict[str, Any]],
+    peer_idx: Dict[str, Any],
+    existing_target_ids: Set[str],
+    ud: Path,
+    update_url: str,
+    target_profile: ArcProfileInfo,
+    target_root: Path,
+    target_spec: ChromiumBrowserSpec,
+    stats: ProfileImportStats,
+    bundle_data: Optional[Dict[str, Any]],
+    install_missing: bool,
+    conflict_policy: str,
+    now_us: int,
+    dry_run: bool,
+    ext_ls_batches: List[Tuple[str, Dict[str, str], int]],
+    pending_store_items: List[Dict[str, Any]],
+    pin_cids: List[str],
+    unpin_cids: List[str],
+    pref_item_updates: Dict[str, Dict[str, Any]],
+    direct_installed_records: Dict[str, Dict[str, Any]],
+    external_json_cids: List[str],
+    reenabled_cids: List[str],
+    shortcut_updates: List[Tuple[str, str, Dict[str, Any]]],
+    need_developer_mode: bool,
+    results: List[Dict[str, Any]],
+    sec_prefs_p: Path,
+    plain_prefs_p: Path,
+    sd_obj: Dict[str, Any],
+    sec_signer: _ChromiumSecurePrefsSigner,
+    use_sec_prefs: bool,
+    can_write_ext_settings: bool,
+    explicit_passphrase: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
 
     for item in raw_items:
         cid, _, _, _ = _match_extension_to_target(item, "chromium", peer_idx)
@@ -15297,8 +15997,9 @@ def apply_extensions_to_chromium(
             continue
 
         src_enabled = bool(item.get("enabled", True))
-        src_incognito = bool(item.get("allow_incognito", False))
         src_pinned = bool(item.get("pinned", False))
+        if src_enabled and cid not in reenabled_cids:
+            reenabled_cids.append(cid)
         if src_pinned and src_enabled:
             if cid not in pin_cids:
                 pin_cids.append(cid)
@@ -15306,7 +16007,19 @@ def apply_extensions_to_chromium(
             if cid not in unpin_cids:
                 unpin_cids.append(cid)
         if already_installed and conflict_policy != "skip":
-            pref_state_updates[cid] = (src_enabled, src_incognito)
+            pref_item_updates[cid] = item
+        if conflict_policy != "skip" and isinstance(item.get("shortcut_commands"), dict):
+            for chord_k, cmd_d in item["shortcut_commands"].items():
+                if isinstance(chord_k, str) and isinstance(cmd_d, dict) and cmd_d.get("command_name"):
+                    shortcut_updates.append((
+                        cid,
+                        chord_k,
+                        {
+                            "command_name": str(cmd_d["command_name"]),
+                            "extension": cid,
+                            "global": bool(cmd_d.get("global", False)),
+                        },
+                    ))
 
         src_eng = str(item.get("source_engine") or "")
         keys_w = 0
@@ -15446,16 +16159,50 @@ def apply_extensions_to_chromium(
             status_str = "updated"
         else:
             if not dry_run:
-                if item.get("is_unpacked") and item.get("ext_dir") and Path(item["ext_dir"]).is_dir():
+                ext_src_dir = Path(item["ext_dir"]) if item.get("ext_dir") else None
+                if item.get("is_unpacked") and ext_src_dir is not None and ext_src_dir.is_dir():
                     up_dst = ud / "Migrated Unpacked Extensions" / cid
                     if up_dst.exists():
                         shutil.rmtree(up_dst)
                     up_dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copytree(
-                        Path(item["ext_dir"]),
+                        ext_src_dir,
                         up_dst,
                         symlinks=False,
                         ignore=lambda d_p, ns: [n_i for n_i in ns if (Path(d_p) / n_i).is_symlink()],
+                    )
+                    if can_write_ext_settings:
+                        direct_installed_records[cid] = _build_direct_chromium_ext_pref_record(
+                            item,
+                            installed_path=str(up_dst),
+                            location_code=4,
+                            now_us=now_us,
+                            conflict_policy=conflict_policy,
+                        )
+                        need_developer_mode = True
+                elif (
+                    src_eng == "chromium"
+                    and ext_src_dir is not None
+                    and ext_src_dir.is_dir()
+                    and (ext_src_dir / "_metadata" / "verified_contents.json").is_file()
+                    and can_write_ext_settings
+                ):
+                    ver_dst = target_profile.profile_dir / "Extensions" / cid / ext_src_dir.name
+                    if ver_dst.exists():
+                        shutil.rmtree(ver_dst)
+                    ver_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(
+                        ext_src_dir,
+                        ver_dst,
+                        symlinks=False,
+                        ignore=lambda d_p, ns: [n_i for n_i in ns if (Path(d_p) / n_i).is_symlink()],
+                    )
+                    direct_installed_records[cid] = _build_direct_chromium_ext_pref_record(
+                        item,
+                        installed_path=f"{cid}/{ext_src_dir.name}",
+                        location_code=1,
+                        now_us=now_us,
+                        conflict_policy=conflict_policy,
                     )
                 else:
                     if src_enabled:
@@ -15466,6 +16213,8 @@ def apply_extensions_to_chromium(
                             jf.write_text(desc_json, encoding="utf-8")
                             if os.name != "nt":
                                 jf.chmod(0o644)
+                        if cid not in external_json_cids:
+                            external_json_cids.append(cid)
                     pending_store_items.append({
                         "crx_id": cid,
                         "name": str(item["name"]),
@@ -15487,12 +16236,15 @@ def apply_extensions_to_chromium(
             "idb_written": idb_w,
         })
 
-    if not dry_run and pref_state_updates and sec_has_ext_mac:
+    if not dry_run and (pref_item_updates or direct_installed_records) and not can_write_ext_settings:
         stats.warnings.append(
-            f"目标 Chromium 配置启用了 Secure Preferences HMAC 保护，已安全保留现有启停/无痕校验签名（共 {len(pref_state_updates)} 个拓展配置数据已正常写入）。"
+            f"目标 Chromium 配置启用了不可重签的私有 Secure Preferences 签名，已安全保留现有受保护拓展状态（共 {len(pref_item_updates) + len(direct_installed_records)} 个拓展存储数据已正常写入）。"
         )
-    if not dry_run and (pin_cids or unpin_cids or (pref_state_updates and not sec_has_ext_mac)):
-        if pin_cids or unpin_cids or (pref_state_updates and not sec_has_settings_dict and not sec_has_ext_mac):
+
+    if not dry_run:
+        all_known_target_cids = set(existing_target_ids) | set(direct_installed_records.keys()) | set(external_json_cids) | set(pref_item_updates.keys())
+        need_plain_settings = (not use_sec_prefs) and can_write_ext_settings and bool(pref_item_updates or direct_installed_records or need_developer_mode)
+        if pin_cids or unpin_cids or reenabled_cids or shortcut_updates or need_plain_settings:
             p_obj: Dict[str, Any] = {}
             if plain_prefs_p.is_file():
                 try:
@@ -15503,6 +16255,7 @@ def apply_extensions_to_chromium(
                     p_obj = {}
             ext_p_obj = dict(p_obj.get("extensions") or {})
             did_change_plain = False
+
             if pin_cids or unpin_cids:
                 cur_pins = [str(x).lower() for x in (ext_p_obj.get("pinned_extensions") or []) if isinstance(x, str)]
                 new_pins = [x for x in cur_pins if x not in unpin_cids]
@@ -15512,24 +16265,56 @@ def apply_extensions_to_chromium(
                 if new_pins != cur_pins:
                     ext_p_obj["pinned_extensions"] = new_pins
                     did_change_plain = True
-            if pref_state_updates and not sec_has_ext_mac and not sec_has_settings_dict:
-                st_map = dict(ext_p_obj.get("settings") or {})
-                for cid_u, (en_u, inc_u) in pref_state_updates.items():
-                    if isinstance(st_map.get(cid_u), dict):
-                        rec_u = dict(st_map[cid_u])
-                        if en_u:
-                            rec_u["state"] = 1
-                            rec_u.pop("disable_reasons", None)
-                        else:
-                            rec_u["state"] = 0
-                            rec_u["disable_reasons"] = [1]
-                        if inc_u:
-                            rec_u["incognito"] = True
-                        elif conflict_policy == "overwrite" and "incognito" in rec_u:
-                            rec_u["incognito"] = False
-                        st_map[cid_u] = rec_u
+
+            if reenabled_cids and isinstance(ext_p_obj.get("external_uninstalls"), list):
+                cur_eu_t = [str(x).lower() for x in ext_p_obj["external_uninstalls"] if isinstance(x, str)]
+                new_eu_t = [x for x in cur_eu_t if x not in reenabled_cids]
+                if new_eu_t != cur_eu_t:
+                    ext_p_obj["external_uninstalls"] = new_eu_t
+                    did_change_plain = True
+
+            if shortcut_updates:
+                cur_cmds = dict(ext_p_obj.get("commands") or {}) if isinstance(ext_p_obj.get("commands"), dict) else {}
+                cmds_changed = False
+                for s_cid, chord_k, cmd_info in shortcut_updates:
+                    ex_cmd = cur_cmds.get(chord_k)
+                    if not isinstance(ex_cmd, dict):
+                        cur_cmds[chord_k] = cmd_info
+                        cmds_changed = True
+                    else:
+                        ex_owner = str(ex_cmd.get("extension") or "").strip().lower()
+                        if (ex_owner == s_cid and conflict_policy == "overwrite" and ex_cmd != cmd_info) or (
+                            ex_owner and ex_owner not in all_known_target_cids
+                        ):
+                            cur_cmds[chord_k] = cmd_info
+                            cmds_changed = True
+                if cmds_changed:
+                    ext_p_obj["commands"] = cur_cmds
+                    did_change_plain = True
+
+            if need_plain_settings:
+                st_map_p = dict(ext_p_obj.get("settings") or {})
+                for cid_u, item_u in pref_item_updates.items():
+                    if isinstance(st_map_p.get(cid_u), dict):
+                        rec_u = json.loads(json.dumps(st_map_p[cid_u]))
+                        _apply_chromium_ext_page_prefs_to_record(
+                            rec_u, item_u, conflict_policy=conflict_policy, profile_dir=target_profile.profile_dir
+                        )
+                        if rec_u != st_map_p[cid_u]:
+                            st_map_p[cid_u] = rec_u
+                            did_change_plain = True
+                for cid_d, rec_d in direct_installed_records.items():
+                    st_map_p[cid_d] = rec_d
+                    did_change_plain = True
+                if st_map_p:
+                    ext_p_obj["settings"] = st_map_p
+                if need_developer_mode:
+                    ui_p = dict(ext_p_obj.get("ui") or {})
+                    if ui_p.get("developer_mode") is not True:
+                        ui_p["developer_mode"] = True
+                        ext_p_obj["ui"] = ui_p
                         did_change_plain = True
-                ext_p_obj["settings"] = st_map
+
             if did_change_plain:
                 p_obj["extensions"] = ext_p_obj
                 plain_prefs_p.parent.mkdir(parents=True, exist_ok=True)
@@ -15539,36 +16324,131 @@ def apply_extensions_to_chromium(
                     tmp_pp.chmod(0o600)
                 os.replace(tmp_pp, plain_prefs_p)
 
-        if pref_state_updates and not sec_has_ext_mac and sec_has_settings_dict and sec_prefs_p.is_file():
+        if use_sec_prefs and can_write_ext_settings and (pref_item_updates or direct_installed_records or need_developer_mode):
+            ext_s_obj = sd_obj.setdefault("extensions", {})
+            st_map_s = ext_s_obj.setdefault("settings", {})
+            did_change_sec = False
+            for cid_u, item_u in pref_item_updates.items():
+                if isinstance(st_map_s.get(cid_u), dict):
+                    rec_u = json.loads(json.dumps(st_map_s[cid_u]))
+                    _apply_chromium_ext_page_prefs_to_record(
+                        rec_u, item_u, conflict_policy=conflict_policy, profile_dir=target_profile.profile_dir
+                    )
+                    if rec_u != st_map_s[cid_u]:
+                        sec_signer.sign_extension_setting(sd_obj, cid_u, rec_u)
+                        did_change_sec = True
+            for cid_d, rec_d in direct_installed_records.items():
+                sec_signer.sign_extension_setting(sd_obj, cid_d, rec_d)
+                did_change_sec = True
+            if need_developer_mode and ((sd_obj.get("extensions") or {}).get("ui") or {}).get("developer_mode") is not True:
+                sec_signer.sign_developer_mode(sd_obj, True)
+                did_change_sec = True
+            if did_change_sec:
+                sec_signer.finalize(sd_obj)
+                tmp_sp = sec_prefs_p.parent / f".SecurePreferences.tmp-{os.getpid()}"
+                tmp_sp.write_text(_json_dumps_utf8_safe(sd_obj), encoding="utf-8")
+                if os.name != "nt":
+                    tmp_sp.chmod(0o600)
+                os.replace(tmp_sp, sec_prefs_p)
+
+        ext_json_roots = list({ud / "External Extensions", target_root / "External Extensions"})
+        candidate_isolate_cids = list(external_json_cids)
+        for cand_c in list(pref_item_updates.keys()) + list(direct_installed_records.keys()):
+            if cand_c not in candidate_isolate_cids and any((er / f"{cand_c}.json").is_file() for er in ext_json_roots):
+                candidate_isolate_cids.append(cand_c)
+
+        if candidate_isolate_cids:
             try:
-                s_obj = json.loads(sec_prefs_p.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(s_obj, dict):
-                    ext_s_obj = dict(s_obj.get("extensions") or {})
-                    st_map = dict(ext_s_obj.get("settings") or {})
-                    did_change_sec = False
-                    for cid_u, (en_u, inc_u) in pref_state_updates.items():
-                        if isinstance(st_map.get(cid_u), dict):
-                            rec_u = dict(st_map[cid_u])
-                            if en_u:
-                                rec_u["state"] = 1
-                                rec_u.pop("disable_reasons", None)
+                still_uses_loc6: Set[str] = set(external_json_cids)
+                tgt_st_now = ((sd_obj.get("extensions") or {}).get("settings") or {}) if use_sec_prefs else {}
+                for cand_c in candidate_isolate_cids:
+                    if isinstance(tgt_st_now.get(cand_c), dict) and int(tgt_st_now[cand_c].get("location") or 0) == 6:
+                        still_uses_loc6.add(cand_c)
+
+                tgt_res_p = target_profile.profile_dir.resolve()
+                for sib_p in discover_arc_profiles(target_root, include_storage_counts=False):
+                    if sib_p.profile_dir.resolve() == tgt_res_p:
+                        continue
+                    sib_pf_p = sib_p.profile_dir / "Preferences"
+                    sib_sp_p = sib_p.profile_dir / "Secure Preferences"
+                    sib_active_ids: Set[str] = set()
+                    unacked_in_sib: List[str] = []
+                    sib_sd: Optional[Dict[str, Any]] = None
+
+                    if sib_sp_p.is_file():
+                        try:
+                            loaded_sib_sd = json.loads(sib_sp_p.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(loaded_sib_sd, dict):
+                                sib_sd = loaded_sib_sd
+                                sib_st = (sib_sd.get("extensions") or {}).get("settings") or {}
+                                if isinstance(sib_st, dict):
+                                    for k_s, v_s in sib_st.items():
+                                        if not isinstance(v_s, dict):
+                                            continue
+                                        kl_s = str(k_s).lower()
+                                        loc_s = int(v_s.get("location") or 0)
+                                        dr_s = v_s.get("disable_reasons") or []
+                                        is_unacked_ext = loc_s == 6 and isinstance(dr_s, list) and 8192 in dr_s and not v_s.get("ack_external")
+                                        if is_unacked_ext and kl_s in candidate_isolate_cids:
+                                            unacked_in_sib.append(kl_s)
+                                        else:
+                                            sib_active_ids.add(kl_s)
+                                            if loc_s == 6:
+                                                still_uses_loc6.add(kl_s)
+                        except Exception:
+                            sib_sd = None
+
+                    if not sib_sp_p.is_file():
+                        for te in discover_chromium_profile_extensions(sib_p.profile_dir, sib_p.display_name):
+                            sib_active_ids.add(str(te["source_id"]).lower())
+
+                    if unacked_in_sib and sib_sd is not None:
+                        sib_signer = _ChromiumSecurePrefsSigner.from_target(sib_sd, ud, target_spec, explicit_passphrase=explicit_passphrase)
+                        try:
+                            if sib_signer.can_write:
+                                for ucid in unacked_in_sib:
+                                    sib_signer.remove_extension_setting(sib_sd, ucid)
+                                    shutil.rmtree(sib_p.profile_dir / "Extensions" / ucid, ignore_errors=True)
+                                sib_signer.finalize(sib_sd)
+                                tmp_ssp = sib_sp_p.parent / f".SecurePreferences.sib-tmp-{os.getpid()}"
+                                tmp_ssp.write_text(_json_dumps_utf8_safe(sib_sd), encoding="utf-8")
+                                if os.name != "nt":
+                                    tmp_ssp.chmod(0o600)
+                                os.replace(tmp_ssp, sib_sp_p)
                             else:
-                                rec_u["state"] = 0
-                                rec_u["disable_reasons"] = [1]
-                            if inc_u:
-                                rec_u["incognito"] = True
-                            elif conflict_policy == "overwrite" and "incognito" in rec_u:
-                                rec_u["incognito"] = False
-                            st_map[cid_u] = rec_u
-                            did_change_sec = True
-                    if did_change_sec:
-                        ext_s_obj["settings"] = st_map
-                        s_obj["extensions"] = ext_s_obj
-                        tmp_sp = sec_prefs_p.parent / f".SecurePreferences.tmp-{os.getpid()}"
-                        tmp_sp.write_text(_json_dumps_utf8_safe(s_obj), encoding="utf-8")
-                        if os.name != "nt":
-                            tmp_sp.chmod(0o600)
-                        os.replace(tmp_sp, sec_prefs_p)
+                                still_uses_loc6.update(unacked_in_sib)
+                        finally:
+                            sib_signer.close()
+
+                    if sib_pf_p.is_file():
+                        to_block = [ec for ec in candidate_isolate_cids if ec not in sib_active_ids]
+                        if to_block:
+                            sib_obj = json.loads(sib_pf_p.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(sib_obj, dict):
+                                sib_ext = dict(sib_obj.get("extensions") or {})
+                                cur_eu = [str(x).lower() for x in (sib_ext.get("external_uninstalls") or []) if isinstance(x, str)]
+                                new_eu = list(cur_eu)
+                                for bc in to_block:
+                                    if bc not in new_eu:
+                                        new_eu.append(bc)
+                                if new_eu != cur_eu:
+                                    sib_ext["external_uninstalls"] = new_eu
+                                    sib_obj["extensions"] = sib_ext
+                                    tmp_sib = sib_pf_p.parent / f".Preferences.sib-tmp-{os.getpid()}"
+                                    tmp_sib.write_text(_json_dumps_utf8_safe(sib_obj), encoding="utf-8")
+                                    if os.name != "nt":
+                                        tmp_sib.chmod(0o600)
+                                    os.replace(tmp_sib, sib_pf_p)
+
+                for cand_c in candidate_isolate_cids:
+                    if cand_c not in still_uses_loc6:
+                        for er in ext_json_roots:
+                            (er / f"{cand_c}.json").unlink(missing_ok=True)
+                            if er.is_dir():
+                                try:
+                                    er.rmdir()
+                                except OSError:
+                                    pass
             except Exception:
                 pass
 
@@ -15630,6 +16510,14 @@ def export_extensions_for_bundle(
             "homepage_url": item["homepage_url"],
             "enabled": item["enabled"],
             "allow_incognito": bool(item.get("allow_incognito", False)),
+            "allow_user_scripts": bool(item.get("allow_user_scripts", False)),
+            "explicit_user_scripts_disabled": bool(item.get("explicit_user_scripts_disabled", False)),
+            "user_scripts_worlds": item.get("user_scripts_worlds") if isinstance(item.get("user_scripts_worlds"), dict) else None,
+            "allow_file_access": bool(item.get("allow_file_access", False)),
+            "explicit_file_access_disabled": bool(item.get("explicit_file_access_disabled", False)),
+            "withholding_permissions": item["withholding_permissions"] if isinstance(item.get("withholding_permissions"), bool) else None,
+            "runtime_granted_permissions": item.get("runtime_granted_permissions") if isinstance(item.get("runtime_granted_permissions"), dict) else None,
+            "shortcut_commands": item.get("shortcut_commands") if isinstance(item.get("shortcut_commands"), dict) else {},
             "pinned": bool(item.get("pinned", False)),
             "granted_origins": list(item.get("granted_origins") or []),
             "source_profiles": item.get("source_profiles") or [],
@@ -16725,6 +17613,7 @@ def run_universal_session_migration(
                     conflict_policy=conflict_policy,
                     now_us=now_us,
                     dry_run=dry_run,
+                    explicit_passphrase=eff_tgt_pw,
                 )
             write_ok = not dry_run
         except Exception:
@@ -19386,6 +20275,8 @@ function renderExtensionsTable() {
     else if (e.is_unpacked) extraBadges.push('<span class="micro-tag sso-tag"><span class="sso-tag-txt">开发版</span></span>');
     if (e.pinned) extraBadges.push('<span class="micro-tag is-muted sso-tag" title="已固定到工具栏"><span class="sso-tag-txt">已固定</span></span>');
     if (e.allow_incognito) extraBadges.push('<span class="micro-tag is-muted sso-tag" title="允许在隐私/无痕窗口中运行"><span class="sso-tag-txt">隐私窗口</span></span>');
+    if (e.allow_user_scripts) extraBadges.push('<span class="micro-tag is-muted sso-tag" title="已开启允许用户脚本 (Allow User Scripts)"><span class="sso-tag-txt">用户脚本</span></span>');
+    if (e.allow_file_access) extraBadges.push('<span class="micro-tag is-muted sso-tag" title="已允许访问文件网址 (Allow File URLs)"><span class="sso-tag-txt">文件网址</span></span>');
 
     const rowCls = "site-row" + (isSel && incExtGlobal ? " is-selected" : "") + (!e.can_migrate ? " is-disabled-row" : "");
     htmlParts.push(
@@ -19415,6 +20306,8 @@ function renderExtensionsTable() {
       const layerChips = [];
       layerChips.push('<span class="key-chip mono' + (e.enabled ? ' is-auth' : '') + '">状态: ' + (e.enabled ? '已启用' : '未开启(保留禁用)') + '</span>');
       if (e.allow_incognito) layerChips.push('<span class="key-chip mono is-auth">隐私窗口: 允许</span>');
+      if (e.allow_user_scripts) layerChips.push('<span class="key-chip mono is-auth">用户脚本: 允许</span>');
+      if (e.allow_file_access) layerChips.push('<span class="key-chip mono is-auth">文件网址: 允许</span>');
       if (e.pinned) layerChips.push('<span class="key-chip mono is-auth">工具栏: 已固定</span>');
       layerChips.push('<span class="key-chip mono' + (locCnt > 0 ? ' is-auth' : '') + '">storage.local: ' + locCnt + ' 键</span>');
       layerChips.push('<span class="key-chip mono' + (synCnt > 0 ? ' is-auth' : '') + '">storage.sync: ' + synCnt + ' 键</span>');
