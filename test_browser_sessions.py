@@ -90,6 +90,16 @@ def compress_mozlz4_literals(raw: bytes) -> bytes:
 
 class Arc2ZenCookiesTests(unittest.TestCase):
     def setUp(self) -> None:
+        import unittest.mock
+
+        def _forbid_real_macos_keychain(_vault_self, cmd):
+            raise AssertionError(f"Unit tests MUST NOT invoke real macOS /usr/bin/security Keychain: {cmd!r}")
+
+        self._kc_guard_patcher = unittest.mock.patch.object(
+            mod.EphemeralArcKeyVault, "_exec_macos_security_cmd", _forbid_real_macos_keychain
+        )
+        self._kc_guard_patcher.start()
+        self.addCleanup(self._kc_guard_patcher.stop)
         self.tmp = tempfile.TemporaryDirectory(prefix="arc2zen_ut_")
         self.root = Path(self.tmp.name)
         self.passphrase = "test-arc-safe-storage-passphrase"
@@ -664,8 +674,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.20")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.20")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.21")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.21")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +725,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.20", html)
+            self.assertIn("v0.2.21", html)
             self.assertIn('href="/favicon.svg"', html)
             self.assertIn('href="/favicon.ico"', html)
             self.assertIn('href="/apple-touch-icon.png"', html)
@@ -772,8 +782,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.20")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.20")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.21")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.21")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -2630,6 +2640,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         rep = mod.run_universal_session_migration(
             source_selector=str(src_root),
             target_selector=str(tgt_zen_root),
+            explicit_passphrase=self.passphrase,
             include_cookies=True,
             include_session=True,
             include_local_storage=True,
@@ -2757,6 +2768,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         mod.run_universal_session_migration(
             source_selector=str(src_arc),
             target_selector=str(tgt_zen),
+            explicit_passphrase=self.passphrase,
             conflict_policy="overwrite",
             dry_run=False,
         )
@@ -2814,6 +2826,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         mod.run_universal_session_migration(
             source_selector=str(src_arc),
             target_selector=str(tgt_zen),
+            explicit_passphrase=self.passphrase,
             conflict_policy="overwrite",
             dry_run=False,
         )
@@ -2830,6 +2843,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         mod.run_universal_session_migration(
             source_selector=str(src_arc),
             target_selector=str(tgt_zen),
+            explicit_passphrase=self.passphrase,
             conflict_policy="overwrite",
             dry_run=False,
         )
@@ -2847,6 +2861,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         mod.run_universal_session_migration(
             source_selector=str(tgt_zen),
             target_selector=str(tgt_chr),
+            target_explicit_passphrase=self.passphrase,
             conflict_policy="overwrite",
             dry_run=False,
         )
@@ -2870,6 +2885,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         mod.run_universal_session_migration(
             source_selector=str(tgt_zen),
             target_selector=str(tgt_chr),
+            target_explicit_passphrase=self.passphrase,
             conflict_policy="overwrite",
             dry_run=False,
         )
@@ -2888,6 +2904,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         mod.run_universal_session_migration(
             source_selector=str(src_arc),
             target_selector=str(same_chr_tgt),
+            explicit_passphrase=self.passphrase,
+            target_explicit_passphrase=self.passphrase,
             conflict_policy="overwrite",
             dry_run=False,
         )
@@ -3164,7 +3182,12 @@ function fetch(path, init) {{
   }});
 }}
 
-const localStorage = {{ getItem: function() {{ return null; }}, setItem: function() {{}}, removeItem: function() {{}} }};
+const __LS_MAP__ = {{ "bs_workbench_prefs_v1": '{{"ui_mode":"geek"}}' }};
+const localStorage = {{
+  getItem: function(k) {{ return Object.prototype.hasOwnProperty.call(__LS_MAP__, k) ? __LS_MAP__[k] : null; }},
+  setItem: function(k, v) {{ __LS_MAP__[k] = String(v); }},
+  removeItem: function(k) {{ delete __LS_MAP__[k]; }}
+}};
 const sessionStorage = {{ getItem: function() {{ return null; }}, setItem: function() {{}}, removeItem: function() {{}} }};
 const navigator = {{ userAgentData: {{ brands: [] }} }};
 const URL = {{ createObjectURL: function() {{ return "blob:test"; }}, revokeObjectURL: function() {{}} }};
@@ -3242,10 +3265,11 @@ function drainReq(expectedPath) {{
   }});
   await tick();
 
-  // Between /api/scan and /api/sites + /api/extensions, loading state MUST remain active (no flicker!)
+  // Between /api/scan and /api/sites + /api/extensions, loading state MUST remain active (no flicker!) while browser route controls stay unlocked!
   assert(!document.getElementById("catalogLoadingBar").hidden, "mid-boot catalogLoadingBar still visible");
   assert(document.getElementById("catalogLoadingText").textContent.indexOf("Arc → Zen Browser") !== -1, "mid-boot text names Arc -> Zen Browser");
   assert(document.getElementById("btnImport").disabled, "mid-boot btnImport still locked");
+  assert(!document.getElementById("sourceBrowser").disabled && !document.getElementById("targetBrowser").disabled && !document.getElementById("swapBrowsersBtn").disabled, "browser route selectors & swap stay unlocked while reading");
 
   drainReq("/api/sites").resolveJson({{
     sites: [{{ base_domain: "github.com", has_auth_signal: true, is_tracker_domain: false, persistent_count: 3, session_count: 0, non_waf_unpart_persistent_count: 3, ls_key_count: 1, zen_existing_count: 0, zen_ls_key_count: 0 }}]
@@ -3856,8 +3880,10 @@ function tick() {{ return new Promise(function(r) {{ Promise.resolve().then(func
 
   // Browser A (Zen Browser) localStorage
   const zenBrowserLocalStorage = makeStorage();
+  zenBrowserLocalStorage.setItem("bs_workbench_prefs_v1", '{{"ui_mode":"geek"}}');
   // Browser B (Helium Browser) separate localStorage
   const heliumBrowserLocalStorage = makeStorage();
+  heliumBrowserLocalStorage.setItem("bs_workbench_prefs_v1", '{{"ui_mode":"geek"}}');
 
   // --- Load 1 in Browser A: empty localStorage -> auto-detects arc -> zen ---
   const page1 = bootPageWithStorage(zenBrowserLocalStorage);
@@ -4572,6 +4598,7 @@ function tick() {{ return new Promise(function(r) {{ r(); }}); }}
 
 (async function() {{
   const store = makeStorage();
+  store.setItem("bs_workbench_prefs_v1", '{{"ui_mode":"geek"}}');
   // Start with a rotated server CSRF token so initial /api/scan hits 403 csrf_expired and auto-heals!
   const p1 = bootV0210Page(store, {{ serverCsrf: "hot-restarted-csrf-2" }});
   for (let i = 0; i < 25; i++) await tick();
@@ -5059,7 +5086,9 @@ const fn = new Function(
   "window", "document", "localStorage", "sessionStorage", "navigator", "fetch", "setTimeout", "clearTimeout", "URL", "Blob", "FileReader", "TextDecoder",
   __MAIN_JS__ + "\\nreturn {{ setSel: function(arr) {{ selectedDomains = new Set(arr); renderSitesTable(); }}, getSel: function() {{ return Array.from(selectedDomains).sort(); }} }};"
 );
-const hooks = fn({{ innerWidth: 1440, innerHeight: 900, location: {{ search: "", pathname: "/", hash: "" }}, history: {{ replaceState: function() {{}} }} }}, document, makeStorage(), makeStorage(), {{}}, fetch, function() {{ return 1; }}, function() {{}}, {{}}, function() {{}}, function() {{}}, function() {{}});
+const geekStore19 = makeStorage();
+geekStore19.setItem("bs_workbench_prefs_v1", '{{"ui_mode":"geek"}}');
+const hooks = fn({{ innerWidth: 1440, innerHeight: 900, location: {{ search: "", pathname: "/", hash: "" }}, history: {{ replaceState: function() {{}} }} }}, document, geekStore19, makeStorage(), {{}}, fetch, function() {{ return 1; }}, function() {{}}, {{}}, function() {{}}, function() {{}}, function() {{}});
 (async function() {{
   for (let i = 0; i < 15; i++) await Promise.resolve();
   // Select ONLY google.com (youtube.com unselected) while autoLinkSso is checked, then click #btnInvertVis!
@@ -5426,7 +5455,9 @@ const fn = new Function(
   "window", "document", "localStorage", "sessionStorage", "navigator", "fetch", "setTimeout", "clearTimeout", "URL", "Blob", "FileReader", "TextDecoder",
   __MAIN_JS__ + "\\nreturn {{ setSel: function(a) {{ selectedDomains = new Set(a); updateSummaryBar(); }}, setExts: function(a) {{ selectedExtIds = new Set(a); }}, toggleSso: function(b, c) {{ toggleDomainWithSso(b, c); }}, getSel: function() {{ return Array.from(selectedDomains).sort(); }} }};"
 );
-const hooks = fn({{ innerWidth: 1440, innerHeight: 900, location: {{ search: "", pathname: "/", hash: "" }}, history: {{ replaceState: function() {{}} }} }}, document, makeStorage(), makeStorage(), {{}}, fetch, function() {{ return 1; }}, function() {{}}, {{ createObjectURL: function() {{ return "blob:1"; }}, revokeObjectURL: function() {{}} }}, function() {{}}, function() {{}}, function() {{}});
+const geekStore20 = makeStorage();
+geekStore20.setItem("bs_workbench_prefs_v1", '{{"ui_mode":"geek"}}');
+const hooks = fn({{ innerWidth: 1440, innerHeight: 900, location: {{ search: "", pathname: "/", hash: "" }}, history: {{ replaceState: function() {{}} }} }}, document, geekStore20, makeStorage(), {{}}, fetch, function() {{ return 1; }}, function() {{}}, {{ createObjectURL: function() {{ return "blob:1"; }}, revokeObjectURL: function() {{}} }}, function() {{}}, function() {{}}, function() {{}});
 (async function() {{
   for (let i = 0; i < 80; i++) await Promise.resolve();
   hooks.setSel([]);
@@ -6606,11 +6637,15 @@ const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname
             can_write=True, uses_macs=True, uses_enc_hashes=True, device_id=dev_id, cbc_key=aes_key, enc_prefix=b"v10"
         )
         try:
-            # Pre-existing legacy External Extensions/<vm_beta>.json caused location=6 in Profile 2 & unacked [8192] in Profile 1
+            # Pre-existing legacy External Extensions/<vm_beta>.json caused location=6 in Profile 2 & unacked [8192] in Profile 1;
+            # PLUS legacy External Extensions/<kagi_id>.json (no longer in source Tabbit!) acked at location=6 in BOTH Profile 1 & Profile 2
+            kagi_id = "alblebhaoakdgapamjdifdfnaicpnklm"
             ext_json_dir = tgt_chr / "External Extensions"
             ext_json_dir.mkdir(parents=True, exist_ok=True)
             stale_vm_json = ext_json_dir / f"{vm_beta}.json"
             stale_vm_json.write_text('{"external_update_url":"https://clients2.google.com/service/update2/crx"}', encoding="utf-8")
+            stale_kagi_json = ext_json_dir / f"{kagi_id}.json"
+            stale_kagi_json.write_text('{"external_update_url":"https://clients2.google.com/service/update2/crx"}', encoding="utf-8")
 
             for pf_d in (tgt_p1, tgt_p2):
                 v_d = pf_d / "Extensions" / vm_beta / "2.50.8_0"
@@ -6620,6 +6655,14 @@ const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname
                     encoding="utf-8",
                 )
                 (v_d / "_metadata" / "verified_contents.json").write_text('[{"signed_content":{}}]', encoding="utf-8")
+
+                k_d = pf_d / "Extensions" / kagi_id / "0.1.12_0"
+                (k_d / "_metadata").mkdir(parents=True, exist_ok=True)
+                (k_d / "manifest.json").write_text(
+                    json.dumps({"manifest_version": 3, "name": "Kagi Translate", "version": "0.1.12", "permissions": ["storage"]}),
+                    encoding="utf-8",
+                )
+                (k_d / "_metadata" / "verified_contents.json").write_text('[{"signed_content":{}}]', encoding="utf-8")
 
             (tgt_p1 / "Preferences").write_text(json.dumps({"extensions": {"pinned_extensions": []}}), encoding="utf-8")
             (tgt_p2 / "Preferences").write_text(
@@ -6640,6 +6683,11 @@ const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname
                 vm_beta,
                 {"location": 6, "path": f"{vm_beta}/2.50.8_0", "disable_reasons": [8192], "from_webstore": True},
             )
+            signer_seed.sign_extension_setting(
+                sp1_init,
+                kagi_id,
+                {"location": 6, "path": f"{kagi_id}/0.1.12_0", "ack_external": True, "external_first_run": True, "from_webstore": True},
+            )
             signer_seed.finalize(sp1_init)
             (tgt_p1 / "Secure Preferences").write_text(json.dumps(sp1_init), encoding="utf-8")
 
@@ -6649,6 +6697,11 @@ const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname
                 "protection": {"macs": {"account_values": {"extensions": {"ui": {}}}}},
             }
             signer_seed.sign_developer_mode(sp2_init, False)
+            signer_seed.sign_extension_setting(
+                sp2_init,
+                kagi_id,
+                {"location": 6, "path": f"{kagi_id}/0.1.12_0", "ack_external": True, "external_first_run": True, "from_webstore": True},
+            )
             signer_seed.sign_extension_setting(
                 sp2_init,
                 vm_beta,
@@ -6735,9 +6788,21 @@ const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname
         finally:
             v_chk1.close()
         self.assertNotIn(vm_beta, (sp1_after.get("extensions") or {}).get("settings") or {})
+        # Acked kagi_id promoted to location=1 across BOTH Profile 2 and sibling Profile 1, and stale kagi_id.json deleted!
+        self.assertEqual(st2[kagi_id]["location"], 1)
+        self.assertIs(st2[kagi_id]["from_webstore"], True)
+        self.assertNotIn("ack_external", st2[kagi_id])
+        self.assertNotIn("external_first_run", st2[kagi_id])
+        st1 = (sp1_after.get("extensions") or {}).get("settings") or {}
+        self.assertEqual(st1[kagi_id]["location"], 1)
+        self.assertIs(st1[kagi_id]["from_webstore"], True)
+        self.assertNotIn("ack_external", st1[kagi_id])
+        self.assertNotIn("external_first_run", st1[kagi_id])
         pf1_after = json.loads((tgt_p1 / "Preferences").read_text(encoding="utf-8"))
         self.assertIn(vm_beta, pf1_after["extensions"]["external_uninstalls"])
+        self.assertNotIn(kagi_id, pf1_after["extensions"].get("external_uninstalls") or [])
         self.assertFalse(stale_vm_json.exists())
+        self.assertFalse(stale_kagi_json.exists())
 
         # 4. Atomic rollback restores Profile 2, sibling Profile 1, and External Extensions byte-for-byte
         mod.rollback_chromium_backup(tgt_p2, backup_dir=Path(rep26.backup_dir), quit_target=False, relaunch_target=False)
@@ -6746,6 +6811,7 @@ const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname
         self.assertEqual((tgt_p2 / "Preferences").read_bytes(), snap_p2_pref)
         self.assertEqual((tgt_p2 / "Secure Preferences").read_bytes(), snap_p2_sec)
         self.assertTrue(stale_vm_json.is_file())
+        self.assertTrue(stale_kagi_json.is_file())
         self.assertFalse((tgt_p2 / "Extensions" / lumno_id).exists())
         self.assertFalse((tgt_chr / "Migrated Unpacked Extensions" / unp_id).exists())
 
@@ -7297,47 +7363,154 @@ async function tick() {{ for (let i = 0; i < 8; i++) await Promise.resolve(); }}
   assert(h.api.getStep() === 1, "initial step is 1");
 
   const scanReq = h.reqs.shift();
+  assert(scanReq.url === "/api/scan" && scanReq.body.lightweight === true, "Step 1 boot uses lightweight /api/scan");
   const bList = [{{ id: "arc", name: "Arc", engine: "chromium" }}, {{ id: "zen", name: "Zen Browser", engine: "gecko" }}];
-  scanReq.resolve({{
+  const makeDeferredScan = function(srcId, srcName, tgtId, tgtName) {{
+    return {{
+      viewer_browser_id: "zen", source_browsers: bList, target_browsers: bList,
+      selected_source_id: srcId, selected_source_name: srcName, selected_target_id: tgtId, selected_target_name: tgtName,
+      selected_zen_path: "/z/def", zen_running: false, counts_deferred: true,
+      zen_profiles: [{{ name: "Default", path: "/z/def", schema_version: 16, running: false }}],
+      rows: [{{ dir_name: "Default", display_name: "Personal", spaces: [], total_rows: 0, encrypted_rows: 0, ls_origins_count: 0, ls_keys_count: 0, open_tabs_count: 0, pinned_tabs_count: 0, counts_deferred: true, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }}]
+    }};
+  }};
+  scanReq.resolve(makeDeferredScan("arc", "Arc", "zen", "Zen Browser"));
+  await tick();
+  assert(h.reqs.length === 0, "Step 1 MUST NOT eagerly fetch /api/sites or /api/extensions");
+  assert(h.byId["wizSourceProfileHint"].textContent.indexOf("按需读取") !== -1, "Step 1 single-profile hint reflects deferred on-demand reading instead of 0 records");
+
+  assert(h.byId["wizSourceBrowserList"].innerHTML.indexOf("Arc") !== -1, "Step 1 lists Arc");
+  assert(h.byId["wizTargetBrowserList"].innerHTML.indexOf("Zen Browser") !== -1, "Step 1 lists Zen Browser");
+  assert(!h.byId["wizNextBtn"].disabled, "Step 1 Next button enabled after lightweight scan");
+
+  // Non-blocking preemptible browser switching on Step 1: controls NEVER lock during scan, and rapid second click supersedes in-flight scan
+  h.byId["wizSwapBtn"].click();
+  const staleSwapScan = h.reqs.shift();
+  assert(staleSwapScan.url === "/api/scan" && staleSwapScan.body.lightweight === true && staleSwapScan.body.source_browser === "zen", "first swap triggered lightweight scan for zen->arc");
+  assert(!h.byId["wizSwapBtn"].disabled, "wizSwapBtn remains unlocked while Step 1 scan is in flight");
+  assert(h.byId["wizSourceBrowserList"].innerHTML.indexOf(" disabled") === -1 && h.byId["wizTargetBrowserList"].innerHTML.indexOf(" disabled") === -1, "Step 1 browser cards remain clickable while scan is in flight");
+  assert(h.byId["wizLoadingBar"].hidden === true, "Step 1 quiet scan suppresses wizLoadingBar banner on browser switch");
+  // Immediately click swap again BEFORE staleSwapScan finishes!
+  h.byId["wizSwapBtn"].click();
+  const activeSwapScan = h.reqs.shift();
+  assert(activeSwapScan.body.source_browser === "arc" && activeSwapScan.body.target_browser === "zen", "rapid second click immediately preempted back to arc->zen");
+  staleSwapScan.resolve(makeDeferredScan("zen", "Zen Browser", "arc", "Arc"));
+  await tick();
+  activeSwapScan.resolve(makeDeferredScan("arc", "Arc", "zen", "Zen Browser"));
+  await tick();
+  assert(h.reqs.length === 0, "Step 1 browser switches triggered zero /api/sites or /api/extensions");
+  assert(h.byId["wizFooterHint"].textContent.indexOf("Arc → Zen Browser") !== -1, "preempted route settled cleanly on Arc -> Zen Browser");
+
+  // Step 1 -> Step 2 triggers On-Demand Reading, and clicking Back mid-read immediately cancels & returns control to Step 1
+  h.byId["wizNextBtn"].click();
+  assert(h.api.getStep() === 2, "advanced to Step 2");
+  assert(h.byId["wizLoadingBar"].hidden === false, "Step 2 shows on-demand catalog loading indicator");
+  assert(h.reqs.length === 3, "Step 2 launched parallel deferred-counts upgrade + /api/sites + /api/extensions");
+  h.byId["wizPrevBtn"].click();
+  assert(h.api.getStep() === 1 && h.byId["wizLoadingBar"].hidden === true, "clicking Back mid-read cancelled Step 2 loading and unlocked Step 1 immediately");
+  while (h.reqs.length) h.reqs.shift().resolve({{ sites: [{{ base_domain: "cancelled.example", has_auth_signal: true, is_tracker_domain: false, non_waf_unpart_persistent_count: 1 }}], extensions: [], rows: [] }});
+  await tick();
+
+  // Step 1 -> Step 2 again: complete On-Demand Reading
+  h.byId["wizNextBtn"].click();
+  assert(h.api.getStep() === 2, "re-entered Step 2");
+  assert(h.byId["wizPane2"].hidden === false && h.byId["wizPane1"].hidden === true, "Step 2 pane visible");
+  const drainByUrl = function(u) {{
+    for (let i = 0; i < h.reqs.length; i++) {{
+      if (h.reqs[i].url === u) return h.reqs.splice(i, 1)[0];
+    }}
+    throw new Error("Missing on-demand req " + u);
+  }};
+  const fullScanReq = drainByUrl("/api/scan");
+  assert(fullScanReq.body.lightweight === false, "Step 2 upgrades deferred counts with lightweight=false");
+  fullScanReq.resolve({{
     viewer_browser_id: "zen", source_browsers: bList, target_browsers: bList,
     selected_source_id: "arc", selected_source_name: "Arc", selected_target_id: "zen", selected_target_name: "Zen Browser",
-    selected_zen_path: "/z/def", zen_running: false,
+    selected_zen_path: "/z/def", zen_running: false, counts_deferred: false,
     zen_profiles: [{{ name: "Default", path: "/z/def", schema_version: 16, running: false }}],
     rows: [{{ dir_name: "Default", display_name: "Personal", spaces: [], total_rows: 10, encrypted_rows: 10, ls_origins_count: 2, ls_keys_count: 4, open_tabs_count: 5, pinned_tabs_count: 2, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }}]
   }});
-  await tick();
-  h.reqs.shift().resolve({{
+  drainByUrl("/api/sites").resolve({{
     sites: [
       {{ base_domain: "github.com", has_auth_signal: true, is_tracker_domain: false, non_waf_unpart_persistent_count: 3, ls_key_count: 2, zen_existing_count: 0, zen_ls_key_count: 0, hosts: ["github.com", "gist.github.com"] }},
       {{ base_domain: "docs.example", has_auth_signal: false, is_tracker_domain: false, non_waf_unpart_persistent_count: 1, ls_key_count: 0, zen_existing_count: 2, zen_ls_key_count: 0, hosts: ["docs.example"] }}
     ]
   }});
-  h.reqs.shift().resolve({{
+  drainByUrl("/api/extensions").resolve({{
     extensions: [
       {{ ext_key: "vm", name: "Violentmonkey", version: "2.28.0", source_engine: "chromium", source_id: "jinjaccalgkegednnccohejagnlnfdag", target_engine: "gecko", target_id: "{{aecec67f-0d10-4fa7-b7c7-609a2db280cf}}", can_migrate: true, enabled: true, has_config: true, storage_local_count: 4, storage_sync_count: 0, idb_item_count: 2, target_installed: false, source_profiles: ["Default"] }}
     ]
   }});
   await tick();
-
-  assert(h.byId["wizSourceBrowserList"].innerHTML.indexOf("Arc") !== -1, "Step 1 lists Arc");
-  assert(h.byId["wizTargetBrowserList"].innerHTML.indexOf("Zen Browser") !== -1, "Step 1 lists Zen Browser");
-  assert(!h.byId["wizNextBtn"].disabled, "Step 1 Next button enabled after scan");
-
-  // Step 1 -> Step 2
-  h.byId["wizNextBtn"].click();
-  assert(h.api.getStep() === 2, "advanced to Step 2");
-  assert(h.byId["wizPane2"].hidden === false && h.byId["wizPane1"].hidden === true, "Step 2 pane visible");
   assert(h.byId["wizCatSitesBadge"].textContent.indexOf("已选 2 / 2") !== -1, "Step 2 shows 2/2 sites selected");
   assert(h.byId["wizCatExtsBadge"].textContent.indexOf("已选 1 / 1") !== -1, "Step 2 shows 1/1 ext selected");
+  assert(h.byId["wizCatTabsBadge"].textContent.indexOf("共 5 个网页") !== -1, "Step 2 upgraded open tab count on demand");
   assert(h.byId["wizCatTabsCheck"].checked === false, "tabs opt-in unchecked by default");
 
-  // Preset auth-only -> 1 site; clear all + disable exts -> Step 2 -> 3 blocked with guard
+  // Alphabetical domain sort (A -> Z & Z -> A) in Wizard Step 2 picker + 1:1 sync & persistence with Geek #siteSort
+  const listHtmlRec = h.byId["wizPickerList"].innerHTML;
+  assert(listHtmlRec.indexOf("github.com") < listHtmlRec.indexOf("docs.example"), "default recommended sort places signed-in github.com before docs.example");
+  h.byId["wizPickerSort"].value = "alpha";
+  h.byId["wizPickerSort"].dispatchEvent({{ type: "change", target: h.byId["wizPickerSort"] }});
+  const listHtmlAlpha = h.byId["wizPickerList"].innerHTML;
+  assert(listHtmlAlpha.indexOf("docs.example") < listHtmlAlpha.indexOf("github.com"), "alpha sort (A -> Z) places docs.example before github.com");
+  assert(h.byId["siteSort"].value === "alpha", "Wizard picker sort synced Geek #siteSort=alpha");
+  h.byId["wizPickerSort"].value = "alpha_desc";
+  h.byId["wizPickerSort"].dispatchEvent({{ type: "change", target: h.byId["wizPickerSort"] }});
+  const listHtmlAlphaDesc = h.byId["wizPickerList"].innerHTML;
+  assert(listHtmlAlphaDesc.indexOf("github.com") < listHtmlAlphaDesc.indexOf("docs.example") && h.byId["siteSort"].value === "alpha_desc", "alpha_desc sort (Z -> A) reverses domain order");
+  h.byId["wizPickerSort"].value = "alpha";
+  h.byId["wizPickerSort"].dispatchEvent({{ type: "change", target: h.byId["wizPickerSort"] }});
+
+  // Step 2 -> Step 1 -> Step 2 without changing browsers/profiles hits cache (0 network requests!)
+  h.byId["wizPrevBtn"].click();
+  assert(h.api.getStep() === 1, "returned to Step 1");
+  h.byId["wizNextBtn"].click();
+  await tick();
+  assert(h.api.getStep() === 2 && h.reqs.length === 0, "re-entering Step 2 with unchanged route+profiles reused cached catalog with 0 fetches");
+
+  // Contextual Select All / Invert / Clear disabled states + Invert + custom subset stash/restore + Shift+Click range + dormant Ext Invert
+  assert(h.byId["wizPickerSelectAllBtn"].disabled === true && h.byId["wizPickerInvertBtn"].disabled === false && h.byId["wizPickerClearBtn"].disabled === false, "when 2/2 sites selected, Select All is disabled while Invert and Clear are enabled");
   h.byId["wizPresetAuthBtn"].click();
   assert(h.byId["wizCatSitesBadge"].textContent.indexOf("已选 1 / 2") !== -1, "auth preset selected 1 auth site");
+  assert(h.byId["wizPickerSelectAllBtn"].disabled === false && h.byId["wizPickerClearBtn"].disabled === false, "partial 1/2 site selection enables both Select All and Clear");
+  h.byId["wizPickerInvertBtn"].click();
+  assert(h.byId["wizCatSitesBadge"].textContent.indexOf("已选 1 / 2") !== -1 && h.byId["wizPickerList"].innerHTML.indexOf('data-wiz-domain="docs.example" checked') !== -1 && h.byId["wizPickerList"].innerHTML.indexOf('data-wiz-domain="github.com" checked') === -1, "Wizard picker Invert flipped github.com off and docs.example on");
+  h.byId["wizPickerInvertBtn"].click();
+  assert(h.byId["wizPickerList"].innerHTML.indexOf('data-wiz-domain="github.com" checked') !== -1 && h.byId["wizPickerList"].innerHTML.indexOf('data-wiz-domain="docs.example" checked') === -1, "second Invert restored github.com-only subset");
+
+  // Uncheck #wizCatSitesCheck -> stashes custom 1/2 subset; re-check -> restores 1/2 subset instead of clobbering to 2/2
+  h.byId["wizCatSitesCheck"].checked = false;
+  h.byId["wizCatSitesCheck"].dispatchEvent({{ type: "change", target: h.byId["wizCatSitesCheck"] }});
+  assert(h.byId["wizPickerClearBtn"].disabled === true && h.byId["wizPickerSelectAllBtn"].disabled === false, "when 0/2 sites selected, Clear is disabled");
+  h.byId["wizCatSitesCheck"].checked = true;
+  h.byId["wizCatSitesCheck"].dispatchEvent({{ type: "change", target: h.byId["wizCatSitesCheck"] }});
+  assert(h.byId["wizCatSitesBadge"].textContent.indexOf("已选 1 / 2") !== -1 && h.byId["wizPickerList"].innerHTML.indexOf('data-wiz-domain="github.com" checked') !== -1, "re-checking wizCatSitesCheck restored stashed 1/2 custom subset");
+
+  // Shift+Click range selection on #wizPickerList (alpha order: idx 0 = docs.example, idx 1 = github.com)
+  h.byId["wizPickerClearBtn"].click();
+  const mkWizSiteCb = function(idxStr, dom, ck) {{
+    return {{ checked: ck, getAttribute: function(k) {{ return k === "data-wiz-idx" ? idxStr : (k === "data-wiz-domain" ? dom : null); }} }};
+  }};
+  h.byId["wizPickerList"].dispatchEvent({{ type: "change", target: mkWizSiteCb("0", "docs.example", true) }});
+  h.byId["wizPickerList"].dispatchEvent({{ type: "change", target: mkWizSiteCb("0", "docs.example", false) }});
+  assert(h.byId["wizCatSitesBadge"].textContent.indexOf("已选 0 / 2") !== -1, "anchor set at idx 0 with 0/2 selected");
+  h.byId["wizPickerList"].dispatchEvent({{ type: "click", shiftKey: true }});
+  h.byId["wizPickerList"].dispatchEvent({{ type: "change", target: mkWizSiteCb("1", "github.com", true) }});
+  assert(h.byId["wizCatSitesBadge"].textContent.indexOf("已选 2 / 2") !== -1, "Shift+Click on idx 1 range-selected both idx 0 and idx 1");
+
+  // Dormant Extensions (0/1 when wizCatExtsCheck unchecked) -> Invert must select 1/1 and auto-enable wizCatExtsCheck
   h.byId["wizCatSitesCheck"].checked = false;
   h.byId["wizCatSitesCheck"].dispatchEvent({{ type: "change", target: h.byId["wizCatSitesCheck"] }});
   h.byId["wizCatExtsCheck"].checked = false;
   h.byId["wizCatExtsCheck"].dispatchEvent({{ type: "change", target: h.byId["wizCatExtsCheck"] }});
+  h.byId["wizPickerTabExts"].click();
+  assert(h.byId["wizPickerTabExts"].textContent.indexOf("(0/1)") !== -1 && h.byId["wizPickerClearBtn"].disabled === true, "dormant extensions picker shows 0/1 with Clear disabled");
+  h.byId["wizPickerInvertBtn"].click();
+  assert(h.byId["wizPickerTabExts"].textContent.indexOf("(1/1)") !== -1 && h.byId["wizCatExtsCheck"].checked === true, "Invert on dormant Extensions (0/1) cleanly inverted to 1/1 and auto-enabled extensions");
+  h.byId["wizPickerInvertBtn"].click();
+  assert(h.byId["wizPickerTabExts"].textContent.indexOf("(0/1)") !== -1, "Invert on Extensions (1/1) flipped back to 0/1");
+  h.byId["wizPickerTabSites"].click();
   assert(h.byId["wizNextBtn"].disabled === true, "Step 2 Next locked when 0 items chosen");
   h.byId["wizStepBtn3"].click();
   assert(h.api.getStep() === 2, "guard kept user on Step 2 when nothing chosen");
@@ -7352,7 +7525,7 @@ async function tick() {{ for (let i = 0; i < 8; i++) await Promise.resolve(); }}
   h.byId["uiModeGeekBtn"].click();
   assert(h.api.getMode() === "geek" && h.byId["geekShell"].hidden === false && h.byId["wizardShell"].hidden === true, "switched to Geek mode");
   const hGeekReload = bootHarness(store, "");
-  assert(hGeekReload.api.getMode() === "geek", "localStorage persisted Geek mode across reload");
+  assert(hGeekReload.api.getMode() === "geek" && hGeekReload.byId["siteSort"].value === "alpha", "localStorage persisted Geek mode and siteSort=alpha across reload");
   h.byId["uiModeWizardBtn"].click();
   assert(h.api.getMode() === "wizard", "switched back to Wizard mode");
 
@@ -7387,6 +7560,12 @@ async function tick() {{ for (let i = 0; i < 8; i++) await Promise.resolve(); }}
   await tick();
   assert(h.byId["wizExtGuideBox"].hidden === false, "Step 4 surfaced pending extension guide callout");
   assert(h.byId["wizOpenTargetBtn"].hidden === false, "Step 4 surfaced launch target button");
+  assert(h.byId["wizNextBtn"].hidden === true, "Step 4 hides duplicate footer Back to Step 1 button when outcome is active");
+  assert(h.byId["noticeHost"].classList.contains("is-wiz-done-quiet"), "Step 4 suppresses redundant top ok notice bar");
+  assert(h.byId["wizDoneRouteMeta"].textContent.indexOf("Arc → Zen Browser") !== -1, "Step 4 hero displays source-to-target route breadcrumb");
+  assert(h.byId["wizDoneStatusText"].textContent.indexOf("已完成并校验") !== -1, "Step 4 status pill displays verified state");
+  assert(h.byId["wizFooterHint"].textContent.indexOf("已完成校验") !== -1, "Step 4 footer hint reflects post-migration verified summary");
+  assert(h.byId["wizDoneVerifyNotes"].innerHTML.indexOf("wiz-verify-card") !== -1, "Step 4 verification notes rendered");
 
   h.byId["wizUndoBtn"].click();
   assert(h.byId["wizUndoBtnLabel"].textContent.indexOf("再次点击确认撤销还原") !== -1, "Wizard undo armed on first click");
@@ -7395,9 +7574,26 @@ async function tick() {{ for (let i = 0; i < 8; i++) await Promise.resolve(); }}
   assert(rbReq.url === "/api/rollback", "second undo click invoked /api/rollback");
   rbReq.resolve({{ restored_from: "/tmp/bk1", target_relaunched: false }});
   await tick();
-  h.reqs.shift().resolve({{ viewer_browser_id: "zen", source_browsers: bList, target_browsers: bList, selected_source_id: "arc", selected_source_name: "Arc", selected_target_id: "zen", selected_target_name: "Zen Browser", selected_zen_path: "/z/def", zen_running: false, zen_profiles: [], rows: [] }});
+  h.reqs.shift().resolve({{
+    viewer_browser_id: "zen", source_browsers: bList, target_browsers: bList,
+    selected_source_id: "arc", selected_source_name: "Arc", selected_target_id: "zen", selected_target_name: "Zen Browser",
+    selected_zen_path: "/z/def", zen_running: false, zen_profiles: [],
+    rows: [
+      {{ dir_name: "Default", display_name: "Personal", spaces: [], total_rows: 5, encrypted_rows: 5, ls_origins_count: 1, ls_keys_count: 1, open_tabs_count: 0, pinned_tabs_count: 0, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }},
+      {{ dir_name: "Profile 1", display_name: "Work", spaces: [], total_rows: 3, encrypted_rows: 3, ls_origins_count: 1, ls_keys_count: 1, open_tabs_count: 0, pinned_tabs_count: 0, user_context_id: 1, container_name: "Work", match_reason: "m", needs_creation: false }}
+    ]
+  }});
+  await tick();
+  while (h.reqs.length) h.reqs.shift().resolve({{ sites: [], extensions: [] }});
   await tick();
   assert(h.byId["wizDoneTitle"].textContent.indexOf("恢复原状") !== -1, "Step 4 confirmed rollback restore");
+  h.byId["wizRestartBtn"].click();
+  assert(h.api.getStep() === 1 && h.byId["wizProfQuickActions"].hidden === false && h.byId["geekProfQuickActions"].hidden === false, "multi-profile batch quick actions visible in both Guided Step 1 and Geek mode");
+  assert(h.byId["wizProfSelectAllBtn"].disabled === true && h.byId["wizProfClearBtn"].disabled === false, "2/2 profiles checked disables Select All");
+  h.byId["wizProfInvertBtn"].click();
+  assert(h.byId["wizNextBtn"].disabled === true && h.byId["wizProfClearBtn"].disabled === true && h.byId["wizProfSelectAllBtn"].disabled === false, "profile Invert flipped 2/2 -> 0/2 and locked Step 1 Next");
+  h.byId["wizProfInvertBtn"].click();
+  assert(h.byId["wizNextBtn"].disabled === false && h.byId["wizProfSelectAllBtn"].disabled === true, "second profile Invert restored 2/2 profiles");
   print("JSC_V0220_DUAL_MODE_WIZARD_OK");
 }})().catch(function(e) {{ print("ERR: " + (e && e.stack ? e.stack : e)); throw e; }});
 """
@@ -7468,8 +7664,12 @@ async function tick() {{ for (let i = 0; i < 8; i++) await Promise.resolve(); }}
         self.assertNotIn("Chromium 系列", rendered)
         self.assertIn("Chromium 内核", rendered)
         self.assertIn("Gecko 内核", rendered)
-        self.assertIn("Chromium Engine", rendered)
-        self.assertIn("Gecko Engine", rendered)
+        self.assertIn('L("Chromium 内核", "Chromium")', rendered)
+        self.assertIn('L("Gecko 内核", "Gecko")', rendered)
+        self.assertNotIn("Chromium Engine", rendered)
+        self.assertNotIn("Gecko Engine", rendered)
+        self.assertNotIn('<circle cx="13" cy="8" r="1.5"/>', rendered)
+        self.assertIn('<path d="M2 4.6l1.5 1.5 2.8-2.9M9 4.6h5M2 11.4l1.5 1.5 2.8-2.9M9 11.4h5"/>', rendered)
         self.assertIn(".wiz-select-row select:not(:disabled)", rendered)
         self.assertIn(".wiz-chip-wrap .prof-chip.is-checked", rendered)
         self.assertIn(".wiz-pill.is-accent { background: var(--tag-auth-bg); border-color: var(--tag-auth-border); color: var(--ink);", rendered)
@@ -7555,7 +7755,8 @@ function bootLangHarness(localStore, navObj, searchQs) {{
     }}, addEventListener: function() {{}}
   }};
   function fetch(url, opts) {{
-    return new Promise(function(res) {{ reqs.push({{ url: url, resolve: function(obj) {{ res({{ ok: true, status: 200, text: function() {{ return Promise.resolve(JSON.stringify(obj)); }} }}); }} }}); }});
+    const body = (opts && opts.body) ? JSON.parse(opts.body) : {{}};
+    return new Promise(function(res) {{ reqs.push({{ url: url, body: body, resolve: function(obj) {{ res({{ ok: true, status: 200, text: function() {{ return Promise.resolve(JSON.stringify(obj)); }} }}); }} }}); }});
   }}
   const win = {{
     innerWidth: 1440, innerHeight: 900, location: {{ search: searchQs || "", pathname: "/", hash: "" }},
@@ -7584,16 +7785,16 @@ async function tick() {{ for (let i = 0; i < 8; i++) await Promise.resolve(); }}
   assert(hEn.byId["langToggleBtn"].getAttribute("title") === "Language: English" && hEn.byId["langDropdownMenu"].hidden === true, "English tooltip & closed dropdown");
   assert(!hEn.byId["refreshBtn"].classList.contains("is-loading") && hEn.byId["refreshBtnLabel"].textContent === "Refresh" && !hEn.byId["wizLoadingBar"].hidden, "English boot passive read shows Refresh button idle while wizLoadingBar reads");
   assert(hEn.docEl.getAttribute("lang") === "en" && hEn.docEl.getAttribute("data-lang") === "en", "html lang=en set");
-  hEn.reqs.shift().resolve(scanPayload);
+  const bootEnScan = hEn.reqs.shift();
+  assert(bootEnScan.url === "/api/scan" && bootEnScan.body.lightweight === true, "English Wizard Step 1 boot requests lightweight /api/scan");
+  bootEnScan.resolve(scanPayload);
   await tick();
-  hEn.reqs.shift().resolve({{ sites: [] }});
-  hEn.reqs.shift().resolve({{ extensions: [] }});
-  await tick();
+  assert(hEn.reqs.length === 0, "English Wizard Step 1 boot makes zero eager /api/sites or /api/extensions calls");
   assert(hEn.byId["geekSourceIcon"].getAttribute("src") === "/api/browser_icon/arc?v=2" && hEn.byId["geekTargetIcon"].getAttribute("src") === "/api/browser_icon/zen?v=2", "Geek route icons synced");
-  assert(hEn.byId["wizSourceBrowserList"].innerHTML.indexOf('/api/browser_icon/arc?v=2') !== -1 && hEn.byId["wizSourceBrowserList"].innerHTML.indexOf("Chromium Engine") !== -1, "Wizard cards render official app icons & Chromium Engine");
-  assert(hEn.byId["wizTargetBrowserList"].innerHTML.indexOf('/api/browser_icon/zen?v=2') !== -1 && hEn.byId["wizTargetBrowserList"].innerHTML.indexOf("Gecko Engine") !== -1, "Wizard target renders Gecko Engine");
+  assert(hEn.byId["wizSourceBrowserList"].innerHTML.indexOf('/api/browser_icon/arc?v=2') !== -1 && hEn.byId["wizSourceBrowserList"].innerHTML.indexOf('<span class="wiz-bsub">Chromium') !== -1 && hEn.byId["wizSourceBrowserList"].innerHTML.indexOf("Chromium Engine") === -1, "Wizard cards render official app icons & Chromium without Engine");
+  assert(hEn.byId["wizTargetBrowserList"].innerHTML.indexOf('/api/browser_icon/zen?v=2') !== -1 && hEn.byId["wizTargetBrowserList"].innerHTML.indexOf('<span class="wiz-bsub">Gecko') !== -1 && hEn.byId["wizTargetBrowserList"].innerHTML.indexOf("Gecko Engine") === -1, "Wizard target renders Gecko without Engine");
   const gLabelsEn = hEn.byId["sourceBrowser"].children.map(function(g) {{ return g.label; }});
-  assert(gLabelsEn[0] === "Chromium Engine" && gLabelsEn[1] === "Gecko Engine", "Geek optgroup labels in English");
+  assert(gLabelsEn[0] === "Chromium" && gLabelsEn[1] === "Gecko", "Geek optgroup labels in English omit Engine");
 
   // 3. Dropdown menu open & manual switch en -> zh -> en + localStorage persistence + ?lang= override
   hEn.byId["langToggleBtn"].click();
@@ -7713,13 +7914,17 @@ async function tick() {{ for (let i = 0; i < 8; i++) await Promise.resolve(); }}
         self.assertEqual(tabbit_spec.keychain_services[0], ("Tabbit Safe Storage", "Tabbit"))
         self.assertIn(("Tabbit Browser Safe Storage", "Tabbit Browser"), tabbit_spec.keychain_services)
 
-        # 3. UI Route Banner From / To symmetric .wiz-pill text color & clean · Profile breadcrumb
+        # 3. UI Route Banner From / To symmetric .wiz-pill text color, clean · Profile breadcrumb & Neutral-Surface Completion UI
         tpl = mod.GUI_TEMPLATE
         self.assertIn('<span class="wiz-pill">搬出</span>', tpl)
         self.assertIn('<span class="wiz-pill">搬入</span>', tpl)
         self.assertNotIn('<span class="wiz-pill is-accent">搬入</span>', tpl)
         self.assertIn('.field-label { color: var(--ink-muted); font-size: 11.5px; font-weight: 500;', tpl)
         self.assertIn('· Profile: ', tpl)
+        self.assertIn('.notice-bar.is-ok { background: var(--surface); border-color: var(--border-strong); border-left: 3px solid var(--dot-ok); color: var(--ink); }', tpl)
+        self.assertIn('.wiz-step-tab.is-done:not(.is-active) { border-color: var(--border); background: var(--surface); color: var(--ink); }', tpl)
+        self.assertIn('border: 1px solid var(--border); background: var(--bg); color: var(--ink);', tpl)
+        self.assertNotIn('border: 1px solid var(--ok-border); background: var(--ok-bg); color: var(--ok-ink);', tpl)
 
         # 4. Multi-Keychain orphaned/stale entry fallback on BOTH Source decryption and empty-Profile Target encryption
         with tempfile.TemporaryDirectory() as td_raw:
@@ -7819,6 +8024,121 @@ async function tick() {{ for (let i = 0; i < 8; i++) await Promise.resolve(); }}
             self.assertEqual(decrypted_back["h3_token"], "jwt_bearer_payload_2kb")
             self.assertEqual(decrypted_back["h3_EngineCode"], "cf92isrpcu8a9a993ee5hdzn1")
             self.assertEqual(decrypted_back["ASP.NET_SessionId"], "aspnet_live_sid_24chars0")
+
+    def test_32_lazy_keychain_stepping_custom_spec_isolation_and_uninstalled_app_filter(self) -> None:
+        """Verify custom directories never probe uninstalled browsers' Keychains, lazy stepping avoids extra prompts, and uninstalled macOS apps are filtered."""
+        import os
+        import subprocess
+        import unittest.mock
+
+        # 1. Unknown/custom directory spec MUST NOT include orphaned uninstalled browser Keychains (Helium, Vivaldi, etc.)
+        custom_dir = self.root / "UnknownCustomChromiumDir"
+        custom_dir.mkdir(parents=True)
+        inferred = mod.infer_chromium_browser_spec(custom_dir)
+        self.assertEqual(inferred.browser_id, "custom")
+        svc_names = {svc for svc, _ in inferred.keychain_services}
+        self.assertNotIn("Helium Storage Key", svc_names)
+        self.assertNotIn("Vivaldi Safe Storage", svc_names)
+        self.assertEqual(inferred.keychain_services, (("Chromium Safe Storage", "Chromium"), ("Chrome Safe Storage", "Chrome")))
+
+        # 2. Lazy Keychain candidate stepping on darwin: stops at candidate #1 if valid; steps to #2 if #1 fails, NEVER touches #3!
+        seed_vault = mod.EphemeralArcKeyVault(custom_dir, explicit_passphrase="real-second-secret")
+        ev_sample = mod.encrypt_chromium_cookie_value(seed_vault, "www.h3yun.com", "token_ok", db_version=24)
+        seed_vault.forget()
+
+        queried_cmds = []
+
+        def _fake_security(_vself, cmd):
+            queried_cmds.append(tuple(cmd))
+            if "PrimarySvc" in cmd and "-a" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "stale-first-secret\n", "")
+            if "SecondarySvc" in cmd and "-a" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "real-second-secret\n", "")
+            if "Chrome Safe Storage" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "unrelated-chrome-secret\n", "")
+            return subprocess.CompletedProcess(cmd, 44, "", "could not be found")
+
+        with unittest.mock.patch.object(mod.sys, "platform", "darwin"), \
+             unittest.mock.patch.object(mod.EphemeralArcKeyVault, "_exec_macos_security_cmd", _fake_security):
+            v_lazy = mod.EphemeralArcKeyVault(
+                custom_dir,
+                keychain_service="PrimarySvc",
+                keychain_account="PrimaryAcc",
+                keychain_candidates=(
+                    ("PrimarySvc", "PrimaryAcc"),
+                    ("SecondarySvc", "SecondaryAcc"),
+                    ("Chrome Safe Storage", "Chrome"),
+                ),
+            )
+            v_lazy.unlock()
+            # Only candidate #1 was queried on unlock()!
+            self.assertEqual(len(queried_cmds), 1)
+            self.assertIn("PrimarySvc", queried_cmds[0])
+
+            # Decrypting ev_sample fails with PrimarySvc -> lazily fetches SecondarySvc -> succeeds WITHOUT touching Chrome Safe Storage!
+            pt_val = v_lazy.decrypt_cookie("www.h3yun.com", "", ev_sample, 24)
+            self.assertEqual(pt_val, "token_ok")
+            all_queried_flat = " ".join(" ".join(c) for c in queried_cmds)
+            self.assertIn("SecondarySvc", all_queried_flat)
+            self.assertNotIn("Chrome Safe Storage", all_queried_flat)
+            v_lazy.forget()
+
+        # 3. Uninstalled macOS browsers (leftover Application Support folder, no .app bundle) are excluded when _is_real_os_user_home() is True
+        fake_home = self.root / "real_home_sim"
+        for rel_d in ("Library/Application Support/net.imput.helium/Default", "Library/Application Support/Vivaldi/Default", "Library/Application Support/Tabbit/Default"):
+            d_p = fake_home / rel_d
+            d_p.mkdir(parents=True)
+            (d_p / "Cookies").write_bytes(b"SQLite format 3\x00")
+
+        def _fake_launch_target(engine, bid):
+            if engine == "chromium" and bid == "tabbit":
+                return Path("/Applications/Tabbit.app")
+            return None
+
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(fake_home)}), \
+             unittest.mock.patch.object(mod.sys, "platform", "darwin"), \
+             unittest.mock.patch.object(mod, "_is_real_os_user_home", return_value=True), \
+             unittest.mock.patch.object(mod, "resolve_browser_launch_target", side_effect=_fake_launch_target):
+            mod.clear_runtime_caches(running_only=False)
+            found_ids = [s.browser_id for s, _ in mod.discover_installed_chromium_browsers()]
+            self.assertEqual(found_ids, ["tabbit"])
+            self.assertNotIn("helium", found_ids)
+            self.assertNotIn("vivaldi", found_ids)
+
+        # 4. Backend /api/scan lightweight=True skips heavy storage/tab parsing and sets counts_deferred=True
+        import threading
+        import urllib.request
+        httpd, csrf_tok = mod.create_gui_http_server(str(self.arc_root), str(self.zen_root), 0)
+        port = httpd.server_address[1]
+        t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            def _post_api(ep_path: str, payload: dict) -> dict:
+                req_o = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{ep_path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Arc2Zen-Token": csrf_tok},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_o, timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            with unittest.mock.patch.object(
+                mod,
+                "read_chromium_profile_open_tabs",
+                side_effect=AssertionError("lightweight /api/scan MUST NOT parse SNSS open tabs!"),
+            ):
+                lw_res = _post_api("/api/scan", {"lightweight": True})
+            self.assertTrue(lw_res.get("counts_deferred"))
+            self.assertGreaterEqual(len(lw_res.get("rows") or []), 1)
+            self.assertTrue(all(r.get("counts_deferred") is True and r.get("total_rows") == 0 for r in lw_res["rows"]))
+
+            full_res = _post_api("/api/scan", {"lightweight": False})
+            self.assertFalse(full_res.get("counts_deferred"))
+            self.assertTrue(any(r.get("total_rows", 0) > 0 for r in full_res["rows"]))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

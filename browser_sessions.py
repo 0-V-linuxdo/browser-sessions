@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 
-TOOL_VERSION = "0.2.20"
+TOOL_VERSION = "0.2.21"
 
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
@@ -4289,6 +4289,10 @@ class EphemeralArcKeyVault:
         self.explicit_passphrase = explicit_passphrase
         self._mac_cbc_key: Optional[bytearray] = None
         self._mac_cbc_keys: List[bytearray] = []
+        self._mac_pending_cmds: List[List[str]] = []
+        self._mac_cmd_cursor: int = 0
+        self._mac_seen_raw: Set[str] = set()
+        self._mac_seen_dk: Set[bytes] = set()
         self._linux_v11_cbc_key: Optional[bytearray] = None
         self._win_gcm_key: Optional[bytearray] = None
         self._unlocked = False
@@ -4315,27 +4319,13 @@ class EphemeralArcKeyVault:
             return
 
         if sys.platform == "darwin":
-            secrets_list = self._fetch_macos_keychain_secrets()
-            derived_keys: List[bytearray] = []
-            seen_dk: Set[bytes] = set()
-            try:
-                for passphrase in secrets_list:
-                    dk = hashlib.pbkdf2_hmac(
-                        "sha1",
-                        bytes(passphrase),
-                        CHROME_PBKDF2_SALT,
-                        CHROME_PBKDF2_ITERATIONS_MACOS,
-                        dklen=CHROME_AES128_KEY_LEN,
-                    )
-                    if dk not in seen_dk:
-                        seen_dk.add(dk)
-                        derived_keys.append(bytearray(dk))
-            finally:
-                for passphrase in secrets_list:
-                    for i in range(len(passphrase)):
-                        passphrase[i] = 0
-            self._mac_cbc_keys = derived_keys
-            self._mac_cbc_key = derived_keys[0] if derived_keys else None
+            self._mac_pending_cmds = self._build_macos_keychain_commands()
+            self._mac_cmd_cursor = 0
+            self._mac_seen_raw = set()
+            self._mac_seen_dk = set()
+            self._mac_cbc_keys = []
+            self._mac_cbc_key = None
+            self._step_next_macos_keychain_key(raise_if_empty=True)
             self._unlocked = True
             return
 
@@ -4397,7 +4387,10 @@ class EphemeralArcKeyVault:
                         continue
         return None
 
-    def _fetch_macos_keychain_secrets(self) -> List[bytearray]:
+    def _exec_macos_security_cmd(self, cmd: List[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+
+    def _build_macos_keychain_commands(self) -> List[List[str]]:
         commands: List[List[str]] = []
         seen_cmds: Set[Tuple[str, ...]] = set()
         for svc, acc in self.keychain_candidates:
@@ -4409,52 +4402,75 @@ class EphemeralArcKeyVault:
                 if t_cmd not in seen_cmds:
                     seen_cmds.add(t_cmd)
                     commands.append(c_item)
-        found_secrets: List[bytearray] = []
-        seen_raw: Set[str] = set()
+        return commands
+
+    def _has_more_macos_keychain_candidates(self) -> bool:
+        return (
+            sys.platform == "darwin"
+            and self.explicit_passphrase is None
+            and self._mac_cmd_cursor < len(self._mac_pending_cmds)
+        )
+
+    def _step_next_macos_keychain_key(self, *, raise_if_empty: bool = False) -> Optional[bytearray]:
         last_err = ""
         denied_err: Optional[str] = None
-        for cmd in commands:
+        while self._mac_cmd_cursor < len(self._mac_pending_cmds):
+            cmd = self._mac_pending_cmds[self._mac_cmd_cursor]
+            self._mac_cmd_cursor += 1
             try:
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                res = self._exec_macos_security_cmd(cmd)
             except subprocess.TimeoutExpired as exc:
-                if found_secrets:
-                    break
+                if self._mac_cbc_keys or not raise_if_empty:
+                    return None
                 raise MigrationError(
                     f"等待 macOS 钥匙串授权超时：请在弹出的系统对话框中点击“允许”访问“{self.keychain_service}”。",
                     "keychain_timeout",
                 ) from exc
             except FileNotFoundError as exc:
+                if not raise_if_empty:
+                    return None
                 raise MigrationError("未找到 macOS `security` 命令，无法读取钥匙串。", "keychain_unavailable") from exc
 
-            secret_raw = res.stdout.rstrip("\r\n")
+            secret_raw = (res.stdout or "").rstrip("\r\n")
             if res.returncode == 0 and secret_raw:
-                if secret_raw not in seen_raw:
-                    seen_raw.add(secret_raw)
-                    found_secrets.append(bytearray(secret_raw.encode("utf-8")))
-                continue
+                if secret_raw in self._mac_seen_raw:
+                    continue
+                self._mac_seen_raw.add(secret_raw)
+                raw_buf = bytearray(secret_raw.encode("utf-8"))
+                try:
+                    dk = hashlib.pbkdf2_hmac(
+                        "sha1",
+                        bytes(raw_buf),
+                        CHROME_PBKDF2_SALT,
+                        CHROME_PBKDF2_ITERATIONS_MACOS,
+                        dklen=CHROME_AES128_KEY_LEN,
+                    )
+                finally:
+                    for i in range(len(raw_buf)):
+                        raw_buf[i] = 0
+                if dk in self._mac_seen_dk:
+                    continue
+                self._mac_seen_dk.add(dk)
+                key_buf = bytearray(dk)
+                self._mac_cbc_keys.append(key_buf)
+                if self._mac_cbc_key is None:
+                    self._mac_cbc_key = key_buf
+                return key_buf
             last_err = (res.stderr or "").strip()
             lowered = last_err.lower()
             if "user canceled" in lowered or "denied" in lowered or "interaction not allowed" in lowered:
                 denied_err = last_err
-        if found_secrets:
-            return found_secrets
-        if denied_err is not None:
+        if raise_if_empty and not self._mac_cbc_keys:
+            if denied_err is not None:
+                raise MigrationError(
+                    f"macOS 钥匙串访问被拒绝：请重新运行并在系统弹窗中点击“允许 (Allow)”访问“{self.keychain_service}”。",
+                    "keychain_denied",
+                )
             raise MigrationError(
-                f"macOS 钥匙串访问被拒绝：请重新运行并在系统弹窗中点击“允许 (Allow)”访问“{self.keychain_service}”。",
-                "keychain_denied",
+                f"在 macOS 钥匙串中未找到“{self.keychain_service}”条目 ({last_err or 'not found'})。",
+                "keychain_not_found",
             )
-        raise MigrationError(
-            f"在 macOS 钥匙串中未找到“{self.keychain_service}”条目 ({last_err or 'not found'})。",
-            "keychain_not_found",
-        )
-
-    def _fetch_macos_keychain_secret(self) -> bytearray:
-        secrets_list = self._fetch_macos_keychain_secrets()
-        primary = secrets_list[0]
-        for extra in secrets_list[1:]:
-            for i in range(len(extra)):
-                extra[i] = 0
-        return primary
+        return None
 
     def _fetch_windows_dpapi_key(self) -> bytes:
         local_state_path = self.arc_user_data_dir / "Local State"
@@ -4522,29 +4538,45 @@ class EphemeralArcKeyVault:
                 cand_keys = self._mac_cbc_keys if self._mac_cbc_keys else ([self._mac_cbc_key] if self._mac_cbc_key is not None else [])
                 last_fail_msg = "Ciphertext authentication or PKCS#7 padding failed"
                 last_fail_code = "decrypt_failed"
-                for idx_k, kb in enumerate(list(cand_keys)):
-                    pt_k = self._cbc_decrypt(bytes(kb), CHROME_CBC_IV, ev[3:])
+                def _try_cbc_key(kb_test: bytearray) -> Optional[str]:
+                    nonlocal last_fail_msg, last_fail_code
+                    pt_k = self._cbc_decrypt(bytes(kb_test), CHROME_CBC_IV, ev[3:])
                     if pt_k is None:
-                        continue
+                        return None
                     if db_version >= 24:
                         if len(pt_k) < 32 or not hmac.compare_digest(pt_k[:32], host_digest):
                             last_fail_msg = "Chromium v24+ SHA-256 domain-binding hash mismatch"
                             last_fail_code = "domain_hash_mismatch"
-                            continue
+                            return None
                         pay_k = pt_k[32:]
                     else:
                         pay_k = pt_k[32:] if (len(pt_k) >= 32 and hmac.compare_digest(pt_k[:32], host_digest)) else pt_k
                     try:
-                        decoded_str = pay_k.decode("utf-8")
+                        return pay_k.decode("utf-8")
                     except UnicodeDecodeError:
                         last_fail_msg = "Decrypted cookie value is not valid UTF-8"
                         last_fail_code = "decrypt_failed"
-                        continue
-                    if idx_k > 0 and self._mac_cbc_keys:
-                        self._mac_cbc_keys.pop(idx_k)
-                        self._mac_cbc_keys.insert(0, kb)
-                        self._mac_cbc_key = kb
-                    return decoded_str
+                        return None
+
+                for idx_k, kb in enumerate(list(cand_keys)):
+                    decoded_str = _try_cbc_key(kb)
+                    if decoded_str is not None:
+                        if idx_k > 0 and self._mac_cbc_keys:
+                            self._mac_cbc_keys.pop(idx_k)
+                            self._mac_cbc_keys.insert(0, kb)
+                            self._mac_cbc_key = kb
+                        return decoded_str
+                while self._has_more_macos_keychain_candidates():
+                    next_kb = self._step_next_macos_keychain_key(raise_if_empty=False)
+                    if next_kb is None:
+                        break
+                    decoded_str = _try_cbc_key(next_kb)
+                    if decoded_str is not None:
+                        if next_kb in self._mac_cbc_keys:
+                            self._mac_cbc_keys.remove(next_kb)
+                        self._mac_cbc_keys.insert(0, next_kb)
+                        self._mac_cbc_key = next_kb
+                        return decoded_str
                 raise MigrationError(last_fail_msg, last_fail_code)
         elif os.name == "nt" and ev.startswith(DPAPI_RAW_HEADER):
             plaintext = _windows_dpapi_unprotect(ev)
@@ -4567,7 +4599,7 @@ class EphemeralArcKeyVault:
         except UnicodeDecodeError as exc:
             raise MigrationError("Decrypted cookie value is not valid UTF-8", "decrypt_failed") from exc
 
-    def _probe_cookies_conn_for_key(self, conn: sqlite3.Connection, db_version: int) -> bool:
+    def _probe_cookies_conn_for_key(self, conn: sqlite3.Connection, db_version: int) -> Optional[bool]:
         old_tf = conn.text_factory
         try:
             conn.text_factory = bytes
@@ -4575,9 +4607,11 @@ class EphemeralArcKeyVault:
                 "SELECT host_key, value, encrypted_value FROM cookies WHERE length(encrypted_value) >= 19 LIMIT 8"
             ).fetchall()
         except sqlite3.Error:
-            return False
+            return None
         finally:
             conn.text_factory = old_tf
+        if not rows:
+            return None
         for raw_hk, raw_pv, raw_ev in rows:
             hk_s = raw_hk.decode("utf-8", errors="replace") if isinstance(raw_hk, (bytes, bytearray)) else str(raw_hk or "")
             pv_s = raw_pv.decode("utf-8", errors="replace") if isinstance(raw_pv, (bytes, bytearray)) else str(raw_pv or "")
@@ -4591,9 +4625,9 @@ class EphemeralArcKeyVault:
 
     def calibrate_against_cookies_conn(self, conn: sqlite3.Connection, db_version: int) -> None:
         self.unlock()
-        if len(self._mac_cbc_keys) <= 1:
+        if len(self._mac_cbc_keys) <= 1 and not self._has_more_macos_keychain_candidates():
             return
-        if self._probe_cookies_conn_for_key(conn, db_version):
+        if self._probe_cookies_conn_for_key(conn, db_version) is True:
             return
         # Fallback for brand-new/empty target profile: probe sibling profiles' Cookies or Login Data under same User Data root
         ud = self.arc_user_data_dir
@@ -4613,7 +4647,7 @@ class EphemeralArcKeyVault:
                             r_v = s_conn.execute("SELECT value FROM meta WHERE key='version'").fetchone()
                             if r_v and str(r_v[0]).isdigit():
                                 s_ver = int(r_v[0])
-                            if self._probe_cookies_conn_for_key(s_conn, s_ver):
+                            if self._probe_cookies_conn_for_key(s_conn, s_ver) is True:
                                 return
                         finally:
                             s_conn.close()
@@ -4650,6 +4684,21 @@ class EphemeralArcKeyVault:
                                     self._mac_cbc_keys.insert(0, kb)
                                     self._mac_cbc_key = kb
                                 return
+                        while self._has_more_macos_keychain_candidates():
+                            next_kb = self._step_next_macos_keychain_key(raise_if_empty=False)
+                            if next_kb is None:
+                                break
+                            pt_b = self._cbc_decrypt(bytes(next_kb), CHROME_CBC_IV, bl[3:])
+                            if pt_b is not None:
+                                try:
+                                    pt_b.decode("utf-8")
+                                except UnicodeDecodeError:
+                                    continue
+                                if next_kb in self._mac_cbc_keys:
+                                    self._mac_cbc_keys.remove(next_kb)
+                                self._mac_cbc_keys.insert(0, next_kb)
+                                self._mac_cbc_key = next_kb
+                                return
                 except Exception:
                     continue
 
@@ -4660,6 +4709,10 @@ class EphemeralArcKeyVault:
                     buf[i] = 0
         self._mac_cbc_keys = []
         self._mac_cbc_key = None
+        self._mac_pending_cmds = []
+        self._mac_cmd_cursor = 0
+        self._mac_seen_raw = set()
+        self._mac_seen_dk = set()
         self._linux_v11_cbc_key = None
         self._win_gcm_key = None
         self._unlocked = False
@@ -4719,7 +4772,11 @@ def _is_valid_chromium_root(p: Path) -> bool:
 
 def discover_installed_chromium_browsers() -> List[Tuple[ChromiumBrowserSpec, Path]]:
     found: List[Tuple[ChromiumBrowserSpec, Path]] = []
+    require_installed_app = (sys.platform == "darwin" and _is_real_os_user_home())
     for spec in CHROMIUM_BROWSER_SPECS:
+        app_target = resolve_browser_launch_target("chromium", spec.browser_id)
+        if require_installed_app and app_target is None:
+            continue
         cand_roots = _chromium_candidate_roots_for_spec(spec)
         matched_root: Optional[Path] = None
         for cand in cand_roots:
@@ -4728,7 +4785,7 @@ def discover_installed_chromium_browsers() -> List[Tuple[ChromiumBrowserSpec, Pa
                 break
         if matched_root is not None:
             found.append((spec, matched_root))
-        elif cand_roots and resolve_browser_launch_target("chromium", spec.browser_id) is not None:
+        elif cand_roots and app_target is not None:
             found.append((spec, cand_roots[0]))
     return found
 
@@ -4765,15 +4822,10 @@ def infer_chromium_browser_spec(root_path: Path) -> ChromiumBrowserSpec:
     ):
         if token in low:
             return CHROMIUM_SPECS_BY_ID[bid]
-    all_kc: List[Tuple[str, str]] = []
-    for s in CHROMIUM_BROWSER_SPECS:
-        for pair in s.keychain_services:
-            if pair not in all_kc:
-                all_kc.append(pair)
     return ChromiumBrowserSpec(
         browser_id="custom",
         display_name=resolved.name or "Chromium",
-        keychain_services=tuple(all_kc),
+        keychain_services=(("Chromium Safe Storage", "Chromium"), ("Chrome Safe Storage", "Chrome")),
         darwin_rels=(),
         win_rels=(),
         linux_rels=(),
@@ -5101,8 +5153,11 @@ def discover_installed_gecko_browsers() -> List[Tuple[GeckoBrowserSpec, Path, Li
         for fid in ("firefox-beta", "firefox-dev", "firefox-nightly", "firefox-esr")
     )
     has_twilight_app = app_by_id.get("zen-twilight") is not None
+    require_installed_app = (sys.platform == "darwin" and _is_real_os_user_home())
     for spec in GECKO_BROWSER_SPECS:
         app_path = app_by_id.get(spec.browser_id)
+        if require_installed_app and app_path is None:
+            continue
         if spec.shared_root_channel and app_path is None:
             continue
         if spec.browser_id == "firefox" and app_path is None and has_other_ff_app:
@@ -11187,6 +11242,7 @@ _EXT_DOM_LS_CACHE: Dict[str, Tuple[Any, Dict[str, Dict[str, str]]]] = {}
 _LOCAL_PEER_EXT_INDEX_CACHE: Tuple[float, Dict[str, Any]] = (0.0, {})
 _AMO_LOOKUP_CACHE: Dict[str, Optional[Dict[str, Any]]] = {}
 _AMO_CHROME_MAPPINGS_CACHE: Tuple[float, Optional[Dict[str, str]]] = (0.0, None)
+_DISCOVERED_ENDPOINTS_CACHE: Dict[Tuple[str, str, bool], Tuple[float, List[Dict[str, str]]]] = {}
 
 
 def clear_runtime_caches(*, running_only: bool = False) -> None:
@@ -11199,6 +11255,7 @@ def clear_runtime_caches(*, running_only: bool = False) -> None:
             _LOCAL_PEER_EXT_INDEX_CACHE = (0.0, {})
             _AMO_CHROME_MAPPINGS_CACHE = (0.0, None)
             _AMO_LOOKUP_CACHE.clear()
+            _DISCOVERED_ENDPOINTS_CACHE.clear()
             _EXT_STORAGE_SUMMARY_CACHE.clear()
             _EXT_DOM_LS_CACHE.clear()
             _ENDPOINT_RICHNESS_CACHE.clear()
@@ -11593,6 +11650,12 @@ def _detect_http_request_browser_id(
 
 
 def discover_all_browser_endpoints(*, for_source: bool = False) -> List[Dict[str, str]]:
+    cache_key = (str(Path.home()), sys.platform, bool(for_source))
+    now_mono = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _DISCOVERED_ENDPOINTS_CACHE.get(cache_key)
+    if hit is not None and (now_mono - hit[0]) < 15.0:
+        return [dict(item) for item in hit[1]]
     running_ids = _snapshot_running_browser_ids()
     sys_def_id = _detect_system_default_browser_id()
     scored: List[Tuple[Tuple[int, int, int, int, float, float], Dict[str, str]]] = []
@@ -11603,7 +11666,10 @@ def discover_all_browser_endpoints(*, for_source: bool = False) -> List[Dict[str
         score = _score_browser_endpoint("gecko", g_spec.browser_id, g_root, running_ids, sys_def_id, for_source=for_source)
         scored.append((score, {"id": g_spec.browser_id, "name": g_spec.display_name, "engine": "gecko", "root": str(g_root)}))
     scored.sort(key=lambda item: item[0], reverse=True)
-    return [item[1] for item in scored]
+    result = [item[1] for item in scored]
+    with _CACHE_LOCK:
+        _DISCOVERED_ENDPOINTS_CACHE[cache_key] = (time.monotonic(), result)
+    return [dict(item) for item in result]
 
 
 def _normalize_browser_id_alias(raw: str) -> str:
@@ -13119,8 +13185,9 @@ class _ChromiumSecurePrefsSigner:
         vault_specs: List[Tuple[Optional[str], Tuple[Tuple[str, str], ...]]] = []
         if explicit_passphrase is not None:
             vault_specs.append((explicit_passphrase, target_spec.keychain_services or (("Chrome Safe Storage", "Chrome"),)))
-        for kc_pair in (target_spec.keychain_services or (("Chrome Safe Storage", "Chrome"),)):
-            vault_specs.append((None, (kc_pair,)))
+        else:
+            for kc_pair in (target_spec.keychain_services or (("Chrome Safe Storage", "Chrome"),)):
+                vault_specs.append((None, (kc_pair,)))
 
         for pw_opt, kc_tuple in vault_specs:
             v = EphemeralArcKeyVault(
@@ -15195,7 +15262,18 @@ def plan_chromium_extension_backup_targets(
             desc_paths.append(ud / "Migrated Unpacked Extensions" / cid)
         elif not (target_profile.profile_dir / "Extensions" / cid).exists():
             desc_paths.append(target_profile.profile_dir / "Extensions" / cid)
-    if ext_ids:
+    legacy_promotable_cids = _discover_promotable_legacy_external_ext_cids(target_root)
+    for leg_cid in legacy_promotable_cids:
+        desc_paths.append(ud / "External Extensions" / f"{leg_cid}.json")
+        if ud != target_root:
+            desc_paths.append(target_root / "External Extensions" / f"{leg_cid}.json")
+    all_planned_ext_ids = list(dict.fromkeys(list(ext_ids) + list(legacy_promotable_cids)))
+    if all_planned_ext_ids:
+        if not ext_ids:
+            for tgt_fn in ("Preferences", "Secure Preferences"):
+                tgt_fp = target_profile.profile_dir / tgt_fn
+                if tgt_fp.is_file():
+                    desc_paths.append(tgt_fp)
         desc_paths.append(ud / "Migrated Extensions" / "install_pending_extensions.html")
         try:
             tgt_res = target_profile.profile_dir.resolve()
@@ -15210,7 +15288,7 @@ def plan_chromium_extension_backup_targets(
                         try:
                             s_d = json.loads(sib_sp.read_text(encoding="utf-8", errors="replace"))
                             s_st = ((s_d.get("extensions") or {}).get("settings") or {}) if isinstance(s_d, dict) else {}
-                            for ec_id in ext_ids:
+                            for ec_id in all_planned_ext_ids:
                                 v_e = s_st.get(ec_id)
                                 if isinstance(v_e, dict) and 8192 in (v_e.get("disable_reasons") or []):
                                     sib_ed = sib_p.profile_dir / "Extensions" / ec_id
@@ -15220,7 +15298,7 @@ def plan_chromium_extension_backup_targets(
                             pass
         except Exception:
             pass
-    return idb_dirs, ext_ids, desc_paths
+    return idb_dirs, all_planned_ext_ids, desc_paths
 
 
 def _gecko_webext_idb_v27_tables_ddl(idb_user_ver: int) -> str:
@@ -16454,6 +16532,99 @@ def html_escape_attr(s: str) -> str:
     return _html_mod.escape(str(s or ""), quote=True)
 
 
+def _can_promote_chromium_loc6_record(rec_dict: Dict[str, Any], profile_dir: Optional[Path]) -> bool:
+    if profile_dir is None or not isinstance(rec_dict, dict):
+        return False
+    if int(rec_dict.get("location") or 0) != 6:
+        return False
+    rel_p = str(rec_dict.get("path") or "").strip()
+    if not rel_p or Path(rel_p).is_absolute():
+        return False
+    return (profile_dir / "Extensions" / rel_p / "manifest.json").is_file()
+
+
+def _promote_chromium_loc6_record_in_place(rec_dict: Dict[str, Any]) -> None:
+    rec_dict["location"] = 1
+    rec_dict["from_webstore"] = True
+    rec_dict["creation_flags"] = int(rec_dict.get("creation_flags") or 9) | 1
+    for ext_k in ("ack_external", "external_first_run", "external_uninstall"):
+        rec_dict.pop(ext_k, None)
+
+
+def _is_webstore_external_ext_descriptor(json_path: Path) -> bool:
+    if not json_path.is_file() or json_path.suffix.lower() != ".json":
+        return False
+    cid = json_path.stem.strip().lower()
+    if not _is_valid_chromium_ext_id(cid):
+        return False
+    try:
+        obj = json.loads(json_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return False
+    if not isinstance(obj, dict) or set(obj.keys()) != {"external_update_url"}:
+        return False
+    upd = str(obj.get("external_update_url") or "").strip().lower()
+    return ("update2/crx" in upd) or ("extensionwebstorebase" in upd)
+
+
+def _discover_promotable_legacy_external_ext_cids(target_root: Path) -> List[str]:
+    ud = target_root / "User Data" if (target_root / "User Data").is_dir() else target_root
+    ext_roots = list({ud / "External Extensions", target_root / "External Extensions"})
+    desc_cids: Set[str] = set()
+    for er in ext_roots:
+        if not er.is_dir():
+            continue
+        try:
+            for jf in er.iterdir():
+                if _is_webstore_external_ext_descriptor(jf):
+                    desc_cids.add(jf.stem.strip().lower())
+        except OSError:
+            continue
+    if not desc_cids:
+        return []
+    profs = discover_arc_profiles(target_root, include_storage_counts=False)
+    if not profs:
+        return []
+    eligible: List[str] = []
+    for cid in sorted(desc_cids):
+        has_downloaded_copy = False
+        has_pending_download = False
+        for prof in profs:
+            rec_found: Optional[Dict[str, Any]] = None
+            for fn in ("Secure Preferences", "Preferences"):
+                fp = prof.profile_dir / fn
+                if not fp.is_file():
+                    continue
+                try:
+                    d_obj = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    continue
+                st_m = ((d_obj.get("extensions") or {}).get("settings") or {}) if isinstance(d_obj, dict) else {}
+                if isinstance(st_m, dict) and isinstance(st_m.get(cid), dict) and st_m[cid]:
+                    if st_m[cid].get("location") is not None or st_m[cid].get("path"):
+                        rec_found = st_m[cid]
+                        break
+            if rec_found is None:
+                continue
+            loc_v = int(rec_found.get("location") or 0)
+            dr_v = rec_found.get("disable_reasons") or []
+            is_unacked = loc_v == 6 and isinstance(dr_v, list) and 8192 in dr_v and not rec_found.get("ack_external")
+            if is_unacked:
+                continue
+            if loc_v == 6:
+                if _can_promote_chromium_loc6_record(rec_found, prof.profile_dir):
+                    has_downloaded_copy = True
+                else:
+                    has_pending_download = True
+            elif loc_v == 1:
+                rel_p = str(rec_found.get("path") or "").strip()
+                if rel_p and not Path(rel_p).is_absolute() and (prof.profile_dir / "Extensions" / rel_p / "manifest.json").is_file():
+                    has_downloaded_copy = True
+        if has_downloaded_copy and not has_pending_download:
+            eligible.append(cid)
+    return eligible
+
+
 def _apply_chromium_ext_page_prefs_to_record(
     rec_u: Dict[str, Any],
     item: Dict[str, Any],
@@ -16466,24 +16637,16 @@ def _apply_chromium_ext_page_prefs_to_record(
         rec_u["state"] = 1
         rec_u.pop("disable_reasons", None)
         loc_now = int(rec_u.get("location") or 0)
-        rel_p = str(rec_u.get("path") or "").strip()
-        if (
-            loc_now == 6
-            and profile_dir is not None
-            and rel_p
-            and not Path(rel_p).is_absolute()
-            and (profile_dir / "Extensions" / rel_p / "manifest.json").is_file()
-        ):
-            rec_u["location"] = 1
-            rec_u["from_webstore"] = True
-            rec_u["creation_flags"] = int(rec_u.get("creation_flags") or 9) | 1
-            rec_u.pop("ack_external", None)
+        if _can_promote_chromium_loc6_record(rec_u, profile_dir):
+            _promote_chromium_loc6_record_in_place(rec_u)
         elif loc_now in (2, 3, 6, 7):
             rec_u["ack_external"] = True
     else:
         rec_u["state"] = 0
         cur_dr = [int(x) for x in (rec_u.get("disable_reasons") or []) if isinstance(x, int) and int(x) > 0 and int(x) != 8192]
         rec_u["disable_reasons"] = cur_dr if cur_dr else [1]
+        if _can_promote_chromium_loc6_record(rec_u, profile_dir):
+            _promote_chromium_loc6_record_in_place(rec_u)
 
     mf_d = rec_u.get("manifest") if isinstance(rec_u.get("manifest"), dict) else {}
     if not mf_d:
@@ -16601,6 +16764,227 @@ def _build_direct_chromium_ext_pref_record(
         rec.setdefault("active_permissions", json.loads(json.dumps(perm_d)))
     _apply_chromium_ext_page_prefs_to_record(rec, item, conflict_policy=conflict_policy)
     return rec
+
+
+def promote_chromium_external_extensions_across_profiles(
+    target_root: Path,
+    target_spec: ChromiumBrowserSpec,
+    *,
+    candidate_cids: Sequence[str],
+    keep_external_cids: Sequence[str] = (),
+    primary_profile_dir: Optional[Path] = None,
+    explicit_passphrase: Optional[str] = None,
+) -> Dict[str, Any]:
+    ud = target_root / "User Data" if (target_root / "User Data").is_dir() else target_root
+    ext_json_roots = list({ud / "External Extensions", target_root / "External Extensions"})
+    cand_list: List[str] = []
+    for raw_c in candidate_cids:
+        cl = str(raw_c or "").strip().lower()
+        if _is_valid_chromium_ext_id(cl) and cl not in cand_list:
+            cand_list.append(cl)
+    if not cand_list:
+        return {"promoted_by_profile": {}, "removed_unacked_by_profile": {}, "unlinked_jsons": [], "kept_loc6": []}
+
+    cand_set = set(cand_list)
+    keep_set = {str(x).strip().lower() for x in keep_external_cids if x}
+    still_uses_loc6: Set[str] = set(keep_set)
+    prim_res = primary_profile_dir.resolve() if primary_profile_dir is not None else None
+    promoted_by_profile: Dict[str, List[str]] = {}
+    removed_unacked_by_profile: Dict[str, List[str]] = {}
+    unlinked_jsons: List[str] = []
+
+    for prof in discover_arc_profiles(target_root, include_storage_counts=False):
+        is_primary = bool(prim_res is not None and prof.profile_dir.resolve() == prim_res)
+        pf_p = prof.profile_dir / "Preferences"
+        sp_p = prof.profile_dir / "Secure Preferences"
+        prof_active_ids: Set[str] = set()
+        unacked_in_prof: List[str] = []
+        promote_in_prof: List[str] = []
+        prof_promoted_done: List[str] = []
+        prof_sd: Optional[Dict[str, Any]] = None
+        has_sec_settings = False
+
+        if sp_p.is_file():
+            try:
+                loaded_sd = json.loads(sp_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded_sd, dict):
+                    prof_sd = loaded_sd
+                    st_map = (prof_sd.get("extensions") or {}).get("settings")
+                    prot_d = prof_sd.get("protection")
+                    has_sec_settings = isinstance(st_map, dict) or (
+                        isinstance(prot_d, dict) and bool(prot_d.get("macs") or prot_d.get("super_mac"))
+                    )
+                    if isinstance(st_map, dict):
+                        for k_s, v_s in st_map.items():
+                            if not isinstance(v_s, dict):
+                                continue
+                            kl_s = str(k_s).lower()
+                            loc_s = int(v_s.get("location") or 0)
+                            dr_s = v_s.get("disable_reasons") or []
+                            is_unacked = (
+                                (not is_primary)
+                                and loc_s == 6
+                                and isinstance(dr_s, list)
+                                and 8192 in dr_s
+                                and not v_s.get("ack_external")
+                            )
+                            if is_unacked and kl_s in cand_set:
+                                unacked_in_prof.append(kl_s)
+                            else:
+                                if loc_s > 0 or v_s.get("path") or v_s.get("manifest"):
+                                    prof_active_ids.add(kl_s)
+                                if loc_s == 6:
+                                    if (
+                                        kl_s in cand_set
+                                        and kl_s not in keep_set
+                                        and _can_promote_chromium_loc6_record(v_s, prof.profile_dir)
+                                    ):
+                                        promote_in_prof.append(kl_s)
+                                    else:
+                                        still_uses_loc6.add(kl_s)
+                else:
+                    still_uses_loc6.update(cand_set)
+            except Exception:
+                prof_sd = None
+                still_uses_loc6.update(cand_set)
+
+        if not has_sec_settings:
+            plain_changed = False
+            plain_obj: Optional[Dict[str, Any]] = None
+            if pf_p.is_file():
+                try:
+                    loaded_pf = json.loads(pf_p.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(loaded_pf, dict):
+                        plain_obj = loaded_pf
+                except Exception:
+                    plain_obj = None
+            pst_map = ((plain_obj or {}).get("extensions") or {}).get("settings") if isinstance(plain_obj, dict) else None
+            if isinstance(pst_map, dict) and pst_map:
+                new_pst = dict(pst_map)
+                for k_p, v_p in list(pst_map.items()):
+                    if not isinstance(v_p, dict):
+                        continue
+                    kl_p = str(k_p).lower()
+                    loc_p = int(v_p.get("location") or 0)
+                    dr_p = v_p.get("disable_reasons") or []
+                    is_unacked_p = (
+                        (not is_primary)
+                        and loc_p == 6
+                        and isinstance(dr_p, list)
+                        and 8192 in dr_p
+                        and not v_p.get("ack_external")
+                    )
+                    if is_unacked_p and kl_p in cand_set:
+                        new_pst.pop(k_p, None)
+                        shutil.rmtree(prof.profile_dir / "Extensions" / kl_p, ignore_errors=True)
+                        unacked_in_prof.append(kl_p)
+                        plain_changed = True
+                    else:
+                        if loc_p > 0 or v_p.get("path") or v_p.get("manifest"):
+                            prof_active_ids.add(kl_p)
+                        if loc_p == 6:
+                            if (
+                                kl_p in cand_set
+                                and kl_p not in keep_set
+                                and _can_promote_chromium_loc6_record(v_p, prof.profile_dir)
+                            ):
+                                rec_pp = json.loads(json.dumps(v_p))
+                                _promote_chromium_loc6_record_in_place(rec_pp)
+                                new_pst[k_p] = rec_pp
+                                prof_promoted_done.append(kl_p)
+                                plain_changed = True
+                            else:
+                                still_uses_loc6.add(kl_p)
+                if plain_changed and plain_obj is not None:
+                    ext_po = dict(plain_obj.get("extensions") or {})
+                    ext_po["settings"] = new_pst
+                    plain_obj["extensions"] = ext_po
+                    tmp_pf_u = pf_p.parent / f".Preferences.prom-tmp-{os.getpid()}"
+                    tmp_pf_u.write_text(_json_dumps_utf8_safe(plain_obj), encoding="utf-8")
+                    if os.name != "nt":
+                        tmp_pf_u.chmod(0o600)
+                    os.replace(tmp_pf_u, pf_p)
+            else:
+                for te in discover_chromium_profile_extensions(prof.profile_dir, prof.display_name):
+                    prof_active_ids.add(str(te["source_id"]).lower())
+
+        if (unacked_in_prof or promote_in_prof) and prof_sd is not None:
+            p_signer = _ChromiumSecurePrefsSigner.from_target(
+                prof_sd, ud, target_spec, explicit_passphrase=explicit_passphrase
+            )
+            try:
+                if p_signer.can_write:
+                    st_cur = (prof_sd.get("extensions") or {}).get("settings") or {}
+                    for ucid in unacked_in_prof:
+                        p_signer.remove_extension_setting(prof_sd, ucid)
+                        shutil.rmtree(prof.profile_dir / "Extensions" / ucid, ignore_errors=True)
+                    for pcid in promote_in_prof:
+                        if isinstance(st_cur.get(pcid), dict):
+                            rec_p = json.loads(json.dumps(st_cur[pcid]))
+                            _promote_chromium_loc6_record_in_place(rec_p)
+                            p_signer.sign_extension_setting(prof_sd, pcid, rec_p)
+                            prof_promoted_done.append(pcid)
+                    p_signer.finalize(prof_sd)
+                    tmp_ssp = sp_p.parent / f".SecurePreferences.sib-tmp-{os.getpid()}"
+                    tmp_ssp.write_text(_json_dumps_utf8_safe(prof_sd), encoding="utf-8")
+                    if os.name != "nt":
+                        tmp_ssp.chmod(0o600)
+                    os.replace(tmp_ssp, sp_p)
+                else:
+                    still_uses_loc6.update(unacked_in_prof)
+                    still_uses_loc6.update(promote_in_prof)
+                    unacked_in_prof = []
+            finally:
+                p_signer.close()
+
+        if unacked_in_prof:
+            removed_unacked_by_profile[prof.dir_name] = list(unacked_in_prof)
+        if prof_promoted_done:
+            promoted_by_profile[prof.dir_name] = list(prof_promoted_done)
+
+        if pf_p.is_file():
+            if (not is_primary) and (prim_res is not None):
+                to_block = [ec for ec in cand_list if ec not in prof_active_ids]
+            else:
+                to_block = [ec for ec in unacked_in_prof if ec not in prof_active_ids]
+            if to_block or prof_promoted_done:
+                sib_obj = json.loads(pf_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(sib_obj, dict):
+                    sib_ext = dict(sib_obj.get("extensions") or {})
+                    cur_eu = [str(x).lower() for x in (sib_ext.get("external_uninstalls") or []) if isinstance(x, str)]
+                    prom_set = set(prof_promoted_done)
+                    new_eu = [x for x in cur_eu if x not in prom_set]
+                    for bc in to_block:
+                        if bc not in new_eu and bc not in prom_set:
+                            new_eu.append(bc)
+                    if new_eu != cur_eu:
+                        sib_ext["external_uninstalls"] = new_eu
+                        sib_obj["extensions"] = sib_ext
+                        tmp_sib = pf_p.parent / f".Preferences.sib-tmp-{os.getpid()}"
+                        tmp_sib.write_text(_json_dumps_utf8_safe(sib_obj), encoding="utf-8")
+                        if os.name != "nt":
+                            tmp_sib.chmod(0o600)
+                        os.replace(tmp_sib, pf_p)
+
+    for cand_c in cand_list:
+        if cand_c not in still_uses_loc6:
+            for er in ext_json_roots:
+                jf = er / f"{cand_c}.json"
+                if jf.is_file():
+                    jf.unlink(missing_ok=True)
+                    unlinked_jsons.append(str(jf))
+                if er.is_dir():
+                    try:
+                        er.rmdir()
+                    except OSError:
+                        pass
+
+    return {
+        "promoted_by_profile": promoted_by_profile,
+        "removed_unacked_by_profile": removed_unacked_by_profile,
+        "unlinked_jsons": sorted(set(unlinked_jsons)),
+        "kept_loc6": sorted(still_uses_loc6),
+    }
 
 
 def apply_extensions_to_chromium(
@@ -17122,99 +17506,20 @@ def _apply_extensions_to_chromium_inner(
         for cand_c in list(pref_item_updates.keys()) + list(direct_installed_records.keys()):
             if cand_c not in candidate_isolate_cids and any((er / f"{cand_c}.json").is_file() for er in ext_json_roots):
                 candidate_isolate_cids.append(cand_c)
+        for leg_c in _discover_promotable_legacy_external_ext_cids(target_root):
+            if leg_c not in candidate_isolate_cids:
+                candidate_isolate_cids.append(leg_c)
 
         if candidate_isolate_cids:
             try:
-                still_uses_loc6: Set[str] = set(external_json_cids)
-                tgt_st_now = ((sd_obj.get("extensions") or {}).get("settings") or {}) if use_sec_prefs else {}
-                for cand_c in candidate_isolate_cids:
-                    if isinstance(tgt_st_now.get(cand_c), dict) and int(tgt_st_now[cand_c].get("location") or 0) == 6:
-                        still_uses_loc6.add(cand_c)
-
-                tgt_res_p = target_profile.profile_dir.resolve()
-                for sib_p in discover_arc_profiles(target_root, include_storage_counts=False):
-                    if sib_p.profile_dir.resolve() == tgt_res_p:
-                        continue
-                    sib_pf_p = sib_p.profile_dir / "Preferences"
-                    sib_sp_p = sib_p.profile_dir / "Secure Preferences"
-                    sib_active_ids: Set[str] = set()
-                    unacked_in_sib: List[str] = []
-                    sib_sd: Optional[Dict[str, Any]] = None
-
-                    if sib_sp_p.is_file():
-                        try:
-                            loaded_sib_sd = json.loads(sib_sp_p.read_text(encoding="utf-8", errors="replace"))
-                            if isinstance(loaded_sib_sd, dict):
-                                sib_sd = loaded_sib_sd
-                                sib_st = (sib_sd.get("extensions") or {}).get("settings") or {}
-                                if isinstance(sib_st, dict):
-                                    for k_s, v_s in sib_st.items():
-                                        if not isinstance(v_s, dict):
-                                            continue
-                                        kl_s = str(k_s).lower()
-                                        loc_s = int(v_s.get("location") or 0)
-                                        dr_s = v_s.get("disable_reasons") or []
-                                        is_unacked_ext = loc_s == 6 and isinstance(dr_s, list) and 8192 in dr_s and not v_s.get("ack_external")
-                                        if is_unacked_ext and kl_s in candidate_isolate_cids:
-                                            unacked_in_sib.append(kl_s)
-                                        else:
-                                            sib_active_ids.add(kl_s)
-                                            if loc_s == 6:
-                                                still_uses_loc6.add(kl_s)
-                        except Exception:
-                            sib_sd = None
-
-                    if not sib_sp_p.is_file():
-                        for te in discover_chromium_profile_extensions(sib_p.profile_dir, sib_p.display_name):
-                            sib_active_ids.add(str(te["source_id"]).lower())
-
-                    if unacked_in_sib and sib_sd is not None:
-                        sib_signer = _ChromiumSecurePrefsSigner.from_target(sib_sd, ud, target_spec, explicit_passphrase=explicit_passphrase)
-                        try:
-                            if sib_signer.can_write:
-                                for ucid in unacked_in_sib:
-                                    sib_signer.remove_extension_setting(sib_sd, ucid)
-                                    shutil.rmtree(sib_p.profile_dir / "Extensions" / ucid, ignore_errors=True)
-                                sib_signer.finalize(sib_sd)
-                                tmp_ssp = sib_sp_p.parent / f".SecurePreferences.sib-tmp-{os.getpid()}"
-                                tmp_ssp.write_text(_json_dumps_utf8_safe(sib_sd), encoding="utf-8")
-                                if os.name != "nt":
-                                    tmp_ssp.chmod(0o600)
-                                os.replace(tmp_ssp, sib_sp_p)
-                            else:
-                                still_uses_loc6.update(unacked_in_sib)
-                        finally:
-                            sib_signer.close()
-
-                    if sib_pf_p.is_file():
-                        to_block = [ec for ec in candidate_isolate_cids if ec not in sib_active_ids]
-                        if to_block:
-                            sib_obj = json.loads(sib_pf_p.read_text(encoding="utf-8", errors="replace"))
-                            if isinstance(sib_obj, dict):
-                                sib_ext = dict(sib_obj.get("extensions") or {})
-                                cur_eu = [str(x).lower() for x in (sib_ext.get("external_uninstalls") or []) if isinstance(x, str)]
-                                new_eu = list(cur_eu)
-                                for bc in to_block:
-                                    if bc not in new_eu:
-                                        new_eu.append(bc)
-                                if new_eu != cur_eu:
-                                    sib_ext["external_uninstalls"] = new_eu
-                                    sib_obj["extensions"] = sib_ext
-                                    tmp_sib = sib_pf_p.parent / f".Preferences.sib-tmp-{os.getpid()}"
-                                    tmp_sib.write_text(_json_dumps_utf8_safe(sib_obj), encoding="utf-8")
-                                    if os.name != "nt":
-                                        tmp_sib.chmod(0o600)
-                                    os.replace(tmp_sib, sib_pf_p)
-
-                for cand_c in candidate_isolate_cids:
-                    if cand_c not in still_uses_loc6:
-                        for er in ext_json_roots:
-                            (er / f"{cand_c}.json").unlink(missing_ok=True)
-                            if er.is_dir():
-                                try:
-                                    er.rmdir()
-                                except OSError:
-                                    pass
+                promote_chromium_external_extensions_across_profiles(
+                    target_root,
+                    target_spec,
+                    candidate_cids=candidate_isolate_cids,
+                    keep_external_cids=external_json_cids,
+                    primary_profile_dir=target_profile.profile_dir,
+                    explicit_passphrase=explicit_passphrase,
+                )
             except Exception:
                 pass
 
@@ -21413,7 +21718,7 @@ GUI_TEMPLATE = r"""<!doctype html>
   --ink: #161615;
   --ink-secondary: #575653;
   --ink-muted: #6B6963;
-  --dot-ok: #1F7A4C;
+  --dot-ok: #157347;
   --dot-warn: #AD6800;
   --dot-danger: #C4322B;
   --tag-auth-bg: #EAE7DF;
@@ -21424,9 +21729,9 @@ GUI_TEMPLATE = r"""<!doctype html>
   --warn-bg: #FAF1E0;
   --warn-border: #E0C795;
   --warn-ink: #875100;
-  --ok-bg: #E8F3EC;
-  --ok-border: #B4D5C1;
-  --ok-ink: #185D3A;
+  --ok-bg: #ECFDF3;
+  --ok-border: #ABEFC6;
+  --ok-ink: #085D3A;
   color-scheme: light;
 }
 :root[data-theme="dark"], [data-theme="dark"] {
@@ -21440,7 +21745,7 @@ GUI_TEMPLATE = r"""<!doctype html>
   --ink: #EDEDEA;
   --ink-secondary: #A3A29C;
   --ink-muted: #8A8983;
-  --dot-ok: #3FB950;
+  --dot-ok: #38C976;
   --dot-warn: #D29922;
   --dot-danger: #F85149;
   --tag-auth-bg: #272724;
@@ -21451,9 +21756,9 @@ GUI_TEMPLATE = r"""<!doctype html>
   --warn-bg: #292113;
   --warn-border: #59441D;
   --warn-ink: #E3B341;
-  --ok-bg: #14261B;
-  --ok-border: #264D34;
-  --ok-ink: #63C777;
+  --ok-bg: #132119;
+  --ok-border: #1F3A2B;
+  --ok-ink: #7CE3AE;
   color-scheme: dark;
 }
 *, *::before, *::after { box-sizing: border-box; }
@@ -21584,13 +21889,13 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 
 .notice-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 7px 12px; border-radius: 6px; border: 1px solid var(--border);
-  background: var(--surface); font-size: 12px; flex-shrink: 0;
+  padding: 7px 12px; border-radius: 6px; border: 1px solid var(--border-strong);
+  background: var(--surface); color: var(--ink); font-size: 12px; flex-shrink: 0;
 }
 .notice-bar[hidden] { display: none; }
-.notice-bar.is-error { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger-ink); }
-.notice-bar.is-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-ink); }
-.notice-bar.is-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-ink); }
+.notice-bar.is-error { background: var(--danger-bg); border-color: var(--danger-border); border-left: 3px solid var(--dot-danger); color: var(--danger-ink); }
+.notice-bar.is-ok { background: var(--surface); border-color: var(--border-strong); border-left: 3px solid var(--dot-ok); color: var(--ink); }
+.notice-bar.is-warn { background: var(--surface); border-color: var(--border-strong); border-left: 3px solid var(--dot-warn); color: var(--ink); }
 .notice-content { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
 #noticeText { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
 #noticeCloseBtn { flex-shrink: 0; }
@@ -21617,7 +21922,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 }
 .strip-title { color: var(--ink-muted); font-size: 11.5px; font-weight: 500; white-space: nowrap; flex-shrink: 0; }
 .profiles-list { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; flex: 1; max-height: 68px; overflow-y: auto; transition: opacity 0.12s ease; }
-.profiles-list.is-loading { opacity: 0.52; pointer-events: none; }
+.profiles-list.is-loading { opacity: 0.68; }
 
 .prof-chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px;
@@ -21717,7 +22022,9 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
   padding: 2px 6px; height: 22px; font-family: inherit; font-size: 11.5px;
   color: var(--ink-secondary); background: transparent; border: 1px solid transparent; border-radius: 3px; cursor: pointer;
 }
-.quick-btn:hover { color: var(--ink); background: var(--surface-subtle); border-color: var(--border); }
+.quick-btn:hover:not(:disabled) { color: var(--ink); background: var(--surface-subtle); border-color: var(--border); }
+.quick-btn:disabled { opacity: 0.38; cursor: not-allowed; }
+.quick-actions[hidden], .quick-btn[hidden], .quick-sep[hidden] { display: none; }
 .quick-sep { color: var(--border-strong); font-size: 11px; user-select: none; }
 
 .table-scroll { width: 100%; flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
@@ -21727,6 +22034,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 .notice-host { width: 100%; max-width: 1360px; margin: 0 auto; padding: 8px 18px 0; flex-shrink: 0; }
 .notice-host:empty, .notice-host.is-empty { display: none; }
 :root[data-ui-mode="wizard"] .notice-host { max-width: 1160px; }
+:root[data-ui-mode="wizard"] .notice-host.is-wiz-done-quiet { display: none; }
 @media (min-width: 769px) and (min-height: 640px) {
   html, body { height: 100vh; height: 100dvh; overflow: hidden; }
   .app-shell { height: 100vh; height: 100dvh; overflow: hidden; }
@@ -21858,6 +22166,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 /* Dual-Mode Switcher & Step-by-Step Beginner Wizard (v0.2.20) */
 .mode-switcher { border-color: var(--border-strong); padding: 2px; height: 28px; }
 .mode-switcher .seg-btn { height: 22px; padding: 0 9px; font-size: 11.5px; gap: 5px; }
+.mode-switcher .svg-xs { width: 12.5px; height: 12.5px; }
 .mode-switcher .seg-btn.is-active { font-weight: 600; border-color: var(--border-strong); }
 
 .wiz-wrap {
@@ -21875,17 +22184,17 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 }
 .wiz-step-tab:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--border-strong); color: var(--ink); }
 .wiz-step-tab.is-active { background: var(--surface); border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); color: var(--ink); }
-.wiz-step-tab.is-done:not(.is-active) { border-color: var(--ok-border); background: var(--surface); color: var(--ink); }
+.wiz-step-tab.is-done:not(.is-active) { border-color: var(--border); background: var(--surface); color: var(--ink); }
 .wiz-step-num {
   width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0;
   display: inline-flex; align-items: center; justify-content: center;
   font-size: 12px; font-weight: 600; background: var(--surface-subtle); color: var(--ink-secondary); border: 1px solid var(--border);
 }
 .wiz-step-tab.is-active .wiz-step-num { background: var(--ink); color: var(--bg); border-color: var(--ink); }
-.wiz-step-tab.is-done:not(.is-active) .wiz-step-num { background: var(--ok-bg); color: var(--ok-ink); border-color: var(--ok-border); }
-.wiz-step-num .icon-check { display: none; width: 12px; height: 12px; }
-.wiz-step-tab.is-done:not(.is-active) .wiz-step-num .step-digit { display: none; }
-.wiz-step-tab.is-done:not(.is-active) .wiz-step-num .icon-check { display: block; }
+.wiz-step-tab.is-done:not(.is-active) .wiz-step-num { background: var(--surface-subtle); color: var(--dot-ok); border-color: var(--border-strong); }
+.wiz-step-num .icon-check { display: none; width: 12px; height: 12px; stroke-width: 2; }
+.wiz-step-tab.is-done .wiz-step-num .step-digit { display: none; }
+.wiz-step-tab.is-done .wiz-step-num .icon-check { display: block; }
 .wiz-step-meta { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 .wiz-step-title { font-size: 12.5px; font-weight: 600; color: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wiz-step-sub { font-size: 11px; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
@@ -21905,9 +22214,10 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 .wiz-head-desc { margin: 3px 0 0; font-size: 12.5px; color: var(--ink-secondary); }
 .wiz-safe-pill {
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
-  background: var(--ok-bg); border: 1px solid var(--ok-border); border-radius: 6px;
-  font-size: 11.5px; color: var(--ok-ink); font-weight: 500; flex-shrink: 0;
+  background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 6px;
+  font-size: 11.5px; color: var(--ink-secondary); font-weight: 500; flex-shrink: 0;
 }
+.wiz-safe-pill .svg-icon { color: var(--dot-ok); }
 .wiz-pane-body { flex: 1; min-height: 0; padding: 14px 18px; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; }
 
 .wiz-route-grid {
@@ -21964,14 +22274,15 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
   padding: 8px 10px; border-top: 1px solid var(--border); background: var(--surface);
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; flex-shrink: 0;
 }
-.wiz-bundle-bar.is-active { background: var(--ok-bg); border-top-color: var(--ok-border); color: var(--ok-ink); }
+.wiz-bundle-bar.is-active { background: var(--surface-subtle); border-top-color: var(--border-strong); color: var(--ink); }
 .wiz-bundle-text { font-size: 11.5px; color: var(--ink-secondary); min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.wiz-bundle-bar.is-active .wiz-bundle-text { color: var(--ok-ink); font-weight: 500; }
+.wiz-bundle-bar.is-active .wiz-bundle-text { color: var(--ink); font-weight: 500; }
 
 .wiz-subprofile-box {
   padding: 8px 10px; border-top: 1px solid var(--border); background: var(--surface-subtle); flex-shrink: 0;
   display: flex; flex-direction: column; gap: 6px;
 }
+.wiz-subprofile-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .wiz-subprofile-hint { font-size: 11.5px; color: var(--ink-secondary); }
 .wiz-chip-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; max-height: 70px; overflow-y: auto; padding: 1px; }
 .wiz-chip-wrap .prof-chip {
@@ -22035,8 +22346,10 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 }
 .wiz-picker-search-wrap {
   padding: 7px 10px; border-bottom: 1px solid var(--border); background: var(--surface); flex-shrink: 0;
+  display: flex; align-items: center; gap: 7px;
 }
-.wiz-picker-search-wrap .search-box { max-width: none; min-width: 0; }
+.wiz-picker-search-wrap .search-box { flex: 1; max-width: none; min-width: 0; }
+.wiz-picker-sort { flex-shrink: 0; min-width: 142px; max-width: 186px; font-size: 11.5px; }
 #wizPickerSearch { width: 100%; padding-left: 27px; padding-right: 28px; height: 28px; }
 #wizPickerSearchClearBtn { right: 6px; }
 .wiz-picker-list { flex: 1; min-height: 120px; overflow-y: auto; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }
@@ -22103,28 +22416,83 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 .wiz-btn-row { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
 .wiz-btn-lg { height: 34px; padding: 0 15px; font-size: 12.5px; border-radius: 6px; }
 
-.wiz-done-wrap { display: flex; flex-direction: column; gap: 12px; }
+.wiz-done-wrap { display: flex; flex-direction: column; gap: 11px; }
 .wiz-done-banner {
-  padding: 13px 16px; border-radius: 7px; border: 1px solid var(--ok-border); background: var(--ok-bg); color: var(--ok-ink);
-  display: flex; align-items: center; gap: 12px;
+  padding: 15px 18px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--ink);
+  display: flex; flex-direction: column; gap: 13px;
 }
-.wiz-done-banner.is-warn { border-color: var(--warn-border); background: var(--warn-bg); color: var(--warn-ink); }
-.wiz-done-title { margin: 0; font-size: 15.5px; font-weight: 600; }
-.wiz-done-sub { margin: 4px 0 0; font-size: 12.5px; opacity: 0.92; }
-.wiz-done-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 8px; }
+.wiz-done-banner.is-warn { border-color: var(--border-strong); }
+.wiz-done-hero-main { display: flex; align-items: flex-start; gap: 15px; }
+.wiz-done-route-visual { display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0; padding-top: 2px; }
+.wiz-done-icon-tile {
+  position: relative; width: 42px; height: 42px; border-radius: 10px;
+  background: var(--surface); border: 1px solid var(--border);
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+}
+.wiz-done-icon-tile.is-target { border-color: var(--border-strong); }
+.wiz-done-icon-tile .wiz-app-icon { width: 26px; height: 26px; }
+.wiz-done-route-arrow { color: var(--ink-muted); display: inline-flex; align-items: center; justify-content: center; }
+.wiz-done-badge-dot {
+  position: absolute; right: -4px; bottom: -4px; width: 17px; height: 17px; border-radius: 50%;
+  background: var(--surface); border: 1px solid var(--border-strong); color: var(--dot-ok);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.wiz-done-badge-dot.is-warn { color: var(--dot-warn); }
+.wiz-done-badge-dot .svg-icon { width: 10.5px; height: 10.5px; stroke-width: 2.1; }
+.wiz-done-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.wiz-done-eyebrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wiz-done-status-pill {
+  display: inline-flex; align-items: center; gap: 6px; height: 21px; padding: 0 8px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--border-strong);
+  font-size: 11px; font-weight: 600; color: var(--ink); white-space: nowrap;
+}
+.wiz-done-route-meta { font-size: 12px; color: var(--ink-secondary); font-weight: 500; min-width: 0; }
+.wiz-done-title { margin: 1px 0 0; font-size: 16px; font-weight: 600; letter-spacing: -0.015em; color: var(--ink); line-height: 1.32; }
+.wiz-done-sub { margin: 0; font-size: 12.5px; color: var(--ink-secondary); line-height: 1.48; }
+.wiz-done-actions {
+  padding-top: 11px; border-top: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap;
+}
+.wiz-done-actions-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wiz-done-assurance { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ink-muted); }
+.wiz-done-assurance .svg-icon { color: var(--dot-ok); }
+.wiz-done-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; }
 .wiz-done-stat {
-  padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg);
+  padding: 11px 13px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg);
+  display: flex; flex-direction: column; gap: 4px; min-width: 0;
 }
-.wiz-done-stat-lbl { font-size: 11.5px; color: var(--ink-muted); }
-.wiz-done-stat-val { font-size: 14px; font-weight: 600; color: var(--ink); margin-top: 3px; }
+.wiz-done-stat-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.wiz-done-stat-lbl { font-size: 11.5px; font-weight: 500; color: var(--ink-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wiz-done-stat-tag {
+  display: inline-flex; align-items: center; gap: 5px; height: 19px; padding: 0 6px; border-radius: 4px;
+  background: var(--surface); border: 1px solid var(--border); font-size: 10.5px; font-weight: 500;
+  color: var(--ink-muted); flex-shrink: 0; white-space: nowrap;
+}
+.wiz-done-stat-tag.is-active { color: var(--ink); border-color: var(--border-strong); }
+.wiz-done-stat-val { font-size: 14.5px; font-weight: 600; letter-spacing: -0.01em; color: var(--ink); line-height: 1.3; margin-top: 1px; }
+.wiz-done-stat-sub { font-size: 11.5px; color: var(--ink-muted); line-height: 1.4; }
+.wiz-verify-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+.wiz-verify-card {
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-subtle);
+  display: flex; align-items: flex-start; gap: 9px; min-width: 0;
+}
+.wiz-verify-icon {
+  width: 24px; height: 24px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border);
+  color: var(--ink-secondary); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; margin-top: 1px;
+}
+.wiz-verify-body { min-width: 0; flex: 1; }
+.wiz-verify-title { font-size: 12px; font-weight: 600; color: var(--ink); line-height: 1.35; }
+.wiz-verify-desc { font-size: 11.5px; color: var(--ink-secondary); line-height: 1.42; margin-top: 2px; }
 .wiz-guide-callout {
-  padding: 10px 14px; border-radius: 6px; border: 1px solid var(--warn-border); background: var(--warn-bg); color: var(--warn-ink);
+  padding: 10px 14px; border-radius: 7px; border: 1px solid var(--border-strong); border-left: 3px solid var(--dot-warn);
+  background: var(--surface-subtle); color: var(--ink);
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 12.5px;
 }
-.wiz-callout-btn { background: var(--surface); color: var(--ink); border-color: var(--warn-border); font-weight: 600; }
-.wiz-callout-btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--warn-ink); }
-.wiz-tech-details { border: 1px solid var(--border); border-radius: 6px; background: var(--surface); overflow: hidden; }
+.wiz-callout-btn { background: var(--surface); color: var(--ink); border-color: var(--border-strong); font-weight: 600; }
+.wiz-callout-btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--ink); }
+.wiz-tech-details { border: 1px solid var(--border); border-radius: 7px; background: var(--surface); overflow: hidden; }
 .wiz-tech-details summary { padding: 8px 12px; font-size: 12px; font-weight: 500; color: var(--ink-secondary); cursor: pointer; background: var(--surface-subtle); user-select: none; }
+.wiz-tech-details summary:hover { color: var(--ink); }
 
 .wiz-footer {
   flex-shrink: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
@@ -22135,9 +22503,17 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 .wiz-nav-btn { height: 32px; padding: 0 14px; font-size: 12.5px; border-radius: 6px; }
 .wiz-primary-cta { font-weight: 600; padding: 0 16px; }
 
+@media (max-width: 960px) {
+  .wiz-done-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .wiz-verify-grid { grid-template-columns: 1fr; }
+}
 @media (max-width: 920px) {
   .wiz-stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .wiz-route-grid, .wiz-step2-grid, .wiz-step3-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 600px) {
+  .wiz-done-hero-main { flex-direction: column; gap: 10px; }
+  .wiz-done-metrics { grid-template-columns: 1fr; }
 }
 </style>
 </head>
@@ -22155,12 +22531,12 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
       <div class="topbar-controls">
         <div class="segmented mode-switcher" id="uiModeTabs" role="tablist" aria-label="界面模式切换">
           <button type="button" class="seg-btn is-active" id="uiModeWizardBtn" data-ui-mode="wizard" role="tab" aria-selected="true" title="四步引导式搬家向导，零技术术语，适合绝大多数用户">
-            <svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4h11M2.5 8h7.5M2.5 12h11"/><circle cx="13" cy="8" r="1.5"/></svg>
+            <svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.6l1.5 1.5 2.8-2.9M9 4.6h5M2 11.4l1.5 1.5 2.8-2.9M9 11.4h5"/></svg>
             <span>向导版</span>
           </button>
           <button type="button" class="seg-btn" id="uiModeGeekBtn" data-ui-mode="geek" role="tab" aria-selected="false" title="单屏高密度极客工作台，支持底层协议开关与细粒度筛选">
             <svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.5l3 2.5-3 2.5M8 11h5"/></svg>
-            <span>极客版 (Geek)</span>
+            <span>极客版</span>
           </button>
         </div>
         <button type="button" class="btn" id="refreshBtn">
@@ -22175,8 +22551,8 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
               <circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c1.8 1.9 2.7 3.9 2.7 6S9.8 12.1 8 14c-1.8-1.9-2.7-3.9-2.7-6S6.2 3.9 8 2Z"/>
             </svg>
             <span id="langToggleLabel">简体中文</span>
-            <svg class="svg-icon lang-chevron" viewBox="0 0 12 12" aria-hidden="true">
-              <path d="M3 4.5L6 7.5L9 4.5"/>
+            <svg class="svg-icon lang-chevron" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M4 6l4 4 4-4"/>
             </svg>
           </button>
           <div class="lang-menu" id="langDropdownMenu" role="menu" aria-label="界面语言" hidden>
@@ -22198,8 +22574,8 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
         </div>
         <button type="button" class="btn btn-icon" id="themeToggleBtn" title="切换明暗外观" aria-label="切换明暗外观">
           <svg class="svg-icon icon-sun" viewBox="0 0 16 16" aria-hidden="true">
-            <circle cx="8" cy="8" r="2.8"/>
-            <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M12.42 3.58l-1.06 1.06M4.64 11.36l-1.06 1.06"/>
+            <circle cx="8" cy="8" r="2.5"/>
+            <path d="M8 1.5v1.4M8 13.1v1.4M1.5 8h1.4M13.1 8h1.4M3.4 3.4l1 1M11.6 11.6l1 1M12.6 3.4l-1 1M4.4 11.6l-1 1"/>
           </svg>
           <svg class="svg-icon icon-moon" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M13.2 10.1A5.5 5.5 0 0 1 5.9 2.8a5.5 5.5 0 1 0 7.3 7.3Z"/>
@@ -22274,14 +22650,23 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
                   <button type="button" class="btn btn-subtle" id="wizClearBundleBtn" hidden>改回本机浏览器</button>
                 </div>
                 <div class="wiz-subprofile-box" id="wizSourceProfileBox">
-                  <div class="wiz-subprofile-hint" id="wizSourceProfileHint">正在读取旧浏览器账号资料…</div>
+                  <div class="wiz-subprofile-head">
+                    <div class="wiz-subprofile-hint" id="wizSourceProfileHint">正在读取旧浏览器账号资料…</div>
+                    <div class="quick-actions" id="wizProfQuickActions" hidden>
+                      <button type="button" class="quick-btn" id="wizProfSelectAllBtn">全选</button>
+                      <span class="quick-sep">·</span>
+                      <button type="button" class="quick-btn" id="wizProfInvertBtn">反选</button>
+                      <span class="quick-sep">·</span>
+                      <button type="button" class="quick-btn" id="wizProfClearBtn">清空</button>
+                    </div>
+                  </div>
                   <div class="wiz-chip-wrap" id="wizSourceProfileList" hidden></div>
                 </div>
               </div>
 
               <div class="wiz-swap-col">
                 <button type="button" class="btn wiz-swap-btn" id="wizSwapBtn" title="一键调换搬出与搬入浏览器">
-                  <svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5.5h11M10.5 2.5l3 3-3 3M13.5 10.5h-11M5.5 7.5l-3 3 3 3"/></svg>
+                  <svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h11M11 2.5L13.5 5 11 7.5M13.5 11h-11M5 8.5L2.5 11 5 13.5"/></svg>
                   <span>互换</span>
                 </button>
               </div>
@@ -22368,17 +22753,20 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
                   <div class="quick-actions">
                     <button type="button" class="quick-btn" id="wizPickerSelectAllBtn">全选当前</button>
                     <span class="quick-sep">·</span>
+                    <button type="button" class="quick-btn" id="wizPickerInvertBtn">反选</button>
+                    <span class="quick-sep">·</span>
                     <button type="button" class="quick-btn" id="wizPickerClearBtn">清空</button>
                   </div>
                 </div>
                 <div class="wiz-picker-search-wrap">
                   <div class="search-box">
                     <svg class="svg-icon search-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.4 10.4L14 14"/></svg>
-                    <input type="text" id="wizPickerSearch" placeholder="输入网站名称快速查找（如 github、bilibili）…" autocomplete="off">
+                    <input type="text" id="wizPickerSearch" placeholder="搜索网站域名（如 github、bilibili）…" autocomplete="off">
                     <button type="button" class="search-clear" id="wizPickerSearchClearBtn" title="清空搜索" hidden>
-                      <svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+                      <svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
                     </button>
                   </div>
+                  <select id="wizPickerSort" class="wiz-picker-sort" aria-label="列表排序方式"></select>
                 </div>
                 <div class="wiz-picker-list" id="wizPickerList"></div>
               </div>
@@ -22503,10 +22891,50 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
 
             <div class="wiz-done-wrap" id="wizStateDone" hidden>
               <div class="wiz-done-banner" id="wizDoneBanner">
-                <img class="wiz-app-icon" id="wizDoneTargetIcon" src="/api/browser_icon/custom?v=2" alt="" aria-hidden="true">
-                <div style="min-width:0;flex:1;">
-                  <h3 class="wiz-done-title" id="wizDoneTitle">搬家完成！</h3>
-                  <p class="wiz-done-sub" id="wizDoneSubtitle"></p>
+                <div class="wiz-done-hero-main">
+                  <div class="wiz-done-route-visual" aria-hidden="true">
+                    <span class="wiz-done-icon-tile">
+                      <img class="wiz-app-icon" id="wizDoneSourceIcon" src="/api/browser_icon/custom?v=2" alt="">
+                    </span>
+                    <span class="wiz-done-route-arrow">
+                      <svg class="svg-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"/></svg>
+                    </span>
+                    <span class="wiz-done-icon-tile is-target">
+                      <img class="wiz-app-icon" id="wizDoneTargetIcon" src="/api/browser_icon/custom?v=2" alt="">
+                      <span class="wiz-done-badge-dot" id="wizDoneBadgeDot">
+                        <svg class="svg-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>
+                      </span>
+                    </span>
+                  </div>
+                  <div class="wiz-done-copy">
+                    <div class="wiz-done-eyebrow">
+                      <span class="wiz-done-status-pill" id="wizDoneStatusPill">
+                        <span class="status-dot is-ok" id="wizDoneStatusDot"></span>
+                        <span id="wizDoneStatusText">已完成并校验</span>
+                      </span>
+                      <span class="wiz-done-route-meta" id="wizDoneRouteMeta"></span>
+                    </div>
+                    <h3 class="wiz-done-title" id="wizDoneTitle">搬家完成！</h3>
+                    <p class="wiz-done-sub" id="wizDoneSubtitle"></p>
+                  </div>
+                </div>
+                <div class="wiz-done-actions">
+                  <div class="wiz-done-actions-left">
+                    <button type="button" class="btn btn-primary wiz-btn-lg" id="wizDryToRealBtn" hidden>检查无误，立即正式开始搬家</button>
+                    <button type="button" class="btn btn-primary wiz-btn-lg" id="wizOpenTargetBtn" hidden>
+                      <span class="spinner" id="wizSpinOpenTgt" hidden></span>
+                      <span id="wizOpenTargetLabel">打开新浏览器体验</span>
+                    </button>
+                    <button type="button" class="btn wiz-btn-lg" id="wizUndoBtn">
+                      <span class="spinner" id="wizSpinUndo" hidden></span>
+                      <span id="wizUndoBtnLabel">撤销本次搬家（恢复原状）</span>
+                    </button>
+                    <button type="button" class="btn wiz-btn-lg" id="wizRestartBtn">返回第 1 步（新的搬家）</button>
+                  </div>
+                  <div class="wiz-done-assurance">
+                    <svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8l5.2 2v4.1c0 3.3-2.2 5.5-5.2 6.4-3-0.9-5.2-3.1-5.2-6.4V3.8L8 1.8Z"/><path d="M5.6 8.1l1.7 1.7 3.3-3.5"/></svg>
+                    <span id="wizDoneAssuranceText">旧浏览器只读零改动 · 本地安全还原点已就绪</span>
+                  </div>
                 </div>
               </div>
 
@@ -22517,18 +22945,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
                 <button type="button" class="btn wiz-callout-btn" id="wizOpenExtGuideBtn">打开待装插件一键引导页</button>
               </div>
 
-              <div class="wiz-btn-row" style="justify-content:flex-start;">
-                <button type="button" class="btn btn-primary wiz-btn-lg" id="wizDryToRealBtn" hidden>检查无误，立即正式开始搬家</button>
-                <button type="button" class="btn btn-primary wiz-btn-lg" id="wizOpenTargetBtn" hidden>
-                  <span class="spinner" id="wizSpinOpenTgt" hidden></span>
-                  <span id="wizOpenTargetLabel">打开新浏览器体验</span>
-                </button>
-                <button type="button" class="btn wiz-btn-lg" id="wizUndoBtn">
-                  <span class="spinner" id="wizSpinUndo" hidden></span>
-                  <span id="wizUndoBtnLabel">撤销本次搬家（恢复原状）</span>
-                </button>
-                <button type="button" class="btn wiz-btn-lg" id="wizRestartBtn">返回第 1 步（新的搬家）</button>
-              </div>
+              <div class="wiz-verify-grid" id="wizDoneVerifyNotes"></div>
 
               <details class="wiz-tech-details" id="wizTechDetails" hidden>
                 <summary>查看底层技术核对明细（可选）</summary>
@@ -22572,7 +22989,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
           </label>
           <button type="button" class="btn swap-route-btn" id="swapBrowsersBtn" title="一键互换来源与目标浏览器">
             <svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M2.5 5.5h11M10.5 2.5l3 3-3 3M13.5 10.5h-11M5.5 7.5l-3 3 3 3"/>
+              <path d="M2.5 5h11M11 2.5L13.5 5 11 7.5M13.5 11h-11M5 8.5L2.5 11 5 13.5"/>
             </svg>
             <span>互换</span>
           </button>
@@ -22597,6 +23014,13 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
         <div class="source-profiles-cluster">
           <span class="strip-title">来源配置</span>
           <div class="profiles-list" id="profilesStrip"><span class="field-label">正在扫描配置…</span></div>
+          <div class="quick-actions" id="geekProfQuickActions" hidden>
+            <button type="button" class="quick-btn" id="geekProfSelectAllBtn">全选</button>
+            <span class="quick-sep">·</span>
+            <button type="button" class="quick-btn" id="geekProfInvertBtn">反选</button>
+            <span class="quick-sep">·</span>
+            <button type="button" class="quick-btn" id="geekProfClearBtn">清空</button>
+          </div>
         </div>
         <div class="route-tools">
           <input type="file" id="bundleFileInput" accept=".json,.psb" hidden>
@@ -22714,7 +23138,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
             </svg>
             <input type="text" id="siteSearch" placeholder="搜索域名、子域、Cookie 或 Local Storage 键名…" autocomplete="off">
             <button type="button" class="search-clear" id="searchClearBtn" title="清空" hidden>
-              <svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+              <svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
             </button>
             <span class="kbd-badge mono">/</span>
           </div>
@@ -22732,13 +23156,16 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
               <button type="button" class="quick-btn" id="btnInvertVis">反选</button>
               <span class="quick-sep">·</span>
               <button type="button" class="quick-btn" data-preset="none">清空</button>
+              <span class="quick-sep" id="btnCollapseAllSitesSep" hidden>·</span>
+              <button type="button" class="quick-btn" id="btnCollapseAllSites" title="收起全部已展开的明细行" hidden>收起展开</button>
             </div>
             <select id="siteSort" aria-label="排序方式">
               <option value="recommended" selected>排序: 登录凭证优先</option>
+              <option value="alpha">排序: 域名 A → Z</option>
+              <option value="alpha_desc">排序: 域名 Z → A</option>
               <option value="recent">排序: 最近活跃</option>
               <option value="count">排序: Cookie 数量</option>
               <option value="ls">排序: Local Storage 键数</option>
-              <option value="alpha">排序: 域名 A → Z</option>
             </select>
           </div>
         </div>
@@ -22778,7 +23205,7 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
             </svg>
             <input type="text" id="extSearch" placeholder="搜索拓展名称、ID、AMO 标识或配置键名…" autocomplete="off">
             <button type="button" class="search-clear" id="extSearchClearBtn" title="清空" hidden>
-              <svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+              <svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
             </button>
             <span class="kbd-badge mono">/</span>
           </div>
@@ -22800,12 +23227,15 @@ select:focus, input[type="text"]:focus { border-color: var(--ink); }
               <button type="button" class="quick-btn" id="btnExtInvertVis">反选</button>
               <span class="quick-sep">·</span>
               <button type="button" class="quick-btn" data-ext-preset="none">清空</button>
+              <span class="quick-sep" id="btnCollapseAllExtsSep" hidden>·</span>
+              <button type="button" class="quick-btn" id="btnCollapseAllExts" title="收起全部已展开的明细行" hidden>收起展开</button>
             </div>
             <select id="extSort" aria-label="拓展排序方式">
               <option value="recommended" selected>排序: 含配置与启用优先</option>
+              <option value="alpha">排序: 名称 A → Z</option>
+              <option value="alpha_desc">排序: 名称 Z → A</option>
               <option value="config">排序: 配置项数量</option>
               <option value="idb">排序: 脚本 / 样式数量</option>
-              <option value="alpha">排序: 名称 A → Z</option>
             </select>
           </div>
         </div>
@@ -22966,6 +23396,18 @@ function saveWorkbenchControlsToPrefs() {
   });
 }
 
+const VALID_SITE_SORTS = ["recommended", "alpha", "alpha_desc", "recent", "count", "ls"];
+const VALID_EXT_SORTS = ["recommended", "alpha", "alpha_desc", "config", "idb"];
+
+function saveWorkbenchSortToPrefs() {
+  writeWorkbenchPrefs(function(p) {
+    const ssEl = document.getElementById("siteSort");
+    const esEl = document.getElementById("extSort");
+    if (ssEl && VALID_SITE_SORTS.indexOf(ssEl.value) !== -1) p.site_sort = ssEl.value;
+    if (esEl && VALID_EXT_SORTS.indexOf(esEl.value) !== -1) p.ext_sort = esEl.value;
+  });
+}
+
 function saveWorkbenchViewToPrefs(viewName) {
   writeWorkbenchPrefs(function(p) {
     p.active_view = (viewName === "extensions") ? "extensions" : "sites";
@@ -23066,6 +23508,13 @@ let catalogOpSeq = 0;
 let scanReqSeq = 0;
 let sitesReqSeq = 0;
 let extsReqSeq = 0;
+let activeCatalogAbort = null;
+let catalogDirty = true;
+let loadedCatalogKey = "";
+let scanCountsDeferred = false;
+let step1QuietScan = false;
+let currentOpDeferCatalog = false;
+let pendingFullUpgrade = false;
 let catalogLoading = false;
 let manualRefreshLoading = false;
 let catalogLoadingLocksProfiles = false;
@@ -23092,12 +23541,18 @@ let activeTab = "all";
 let visibleList = [];
 let lastClickedIdx = -1;
 let initializedSelection = false;
+let stashedWizardSiteDomains = null;
 let selectedExtIds = new Set();
 let expandedExtIds = new Set();
 let activeExtTab = "all";
 let visibleExtList = [];
 let lastClickedExtIdx = -1;
 let initializedExtSelection = false;
+let wizVisibleSiteRows = [];
+let wizVisibleExtRows = [];
+let lastClickedWizSiteIdx = -1;
+let lastClickedWizExtIdx = -1;
+let wizPendingShift = false;
 let currentScanRows = [];
 let currentSourceBrowsers = [];
 let currentTargetBrowsers = [];
@@ -23107,6 +23562,7 @@ let activeUiMode = "wizard";
 let wizardStep = 1;
 let wizPickerMode = "sites";
 let lastWizardOutcome = null;
+let lastNoticeKind = "";
 let lastRenderedReportArgs = null;
 let lastScanSnapshot = null;
 let busy = false;
@@ -23122,21 +23578,47 @@ function esc(s) {
   });
 }
 
+function syncNoticeHostVisibility() {
+  const host = document.getElementById("noticeHost");
+  if (!host) return;
+  const quietStep4Ok = Boolean(wizardStep === 4 && !busy && lastWizardOutcome && lastNoticeKind === "ok");
+  host.classList.toggle("is-wiz-done-quiet", quietStep4Ok);
+}
+
+function currentOutcomeRouteSnapshot(tNameOverride) {
+  const zVal = (document.getElementById("zenProfile") || {}).value || currentSelectedZenPath || "";
+  const hitZp = currentZenProfiles.find(function(zp) { return zp.path === zVal; }) || currentZenProfiles[0];
+  return {
+    sourceId: loadedBundleData ? "__bundle__" : (currentSourceId || desiredSourceId || "custom"),
+    sourceName: loadedBundleData ? (loadedBundleName || "") : (currentSourceName || ""),
+    isBundleSource: Boolean(loadedBundleData),
+    targetId: currentTargetId || desiredTargetId || "custom",
+    targetName: tNameOverride || currentTargetName || "",
+    targetProfileName: hitZp ? (hitZp.name || "") : ""
+  };
+}
+
 function showNotice(kind, text) {
   const host = document.getElementById("noticeHost");
   const bar = document.getElementById("noticeBar");
   const dot = document.getElementById("noticeDot");
   const msg = document.getElementById("noticeText");
   if (!text) {
+    lastNoticeKind = "";
     bar.hidden = true;
-    if (host) host.classList.add("is-empty");
+    if (host) {
+      host.classList.add("is-empty");
+      host.classList.remove("is-wiz-done-quiet");
+    }
     return;
   }
+  lastNoticeKind = kind || "";
   if (host) host.classList.remove("is-empty");
   bar.hidden = false;
   bar.className = "notice-bar" + (kind ? " is-" + kind : "");
   dot.className = "status-dot" + (kind === "ok" ? " is-ok" : kind === "warn" ? " is-warn" : kind === "error" ? " is-danger" : "");
   msg.textContent = text;
+  syncNoticeHostVisibility();
 }
 
 function formatRelTime(ms) {
@@ -23166,7 +23648,28 @@ async function refreshCsrfTokenFromSameOrigin() {
   return false;
 }
 
-async function api(path, payload, _retriedCsrf) {
+function abortActiveCatalogFetch() {
+  if (activeCatalogAbort) {
+    try { activeCatalogAbort.abort(); } catch (e) {}
+    activeCatalogAbort = null;
+  }
+}
+
+function startCatalogAbortSignal() {
+  abortActiveCatalogFetch();
+  if (typeof AbortController === "function") {
+    activeCatalogAbort = new AbortController();
+    return activeCatalogAbort.signal;
+  }
+  return undefined;
+}
+
+function markCatalogDirty() {
+  catalogDirty = true;
+  loadedCatalogKey = "";
+}
+
+async function api(path, payload, _retriedCsrf, signalOpt) {
   if (PRELOADED) {
     if (path === "/api/scan") return PRELOADED.scan;
     if (path === "/api/sites") return PRELOADED.sites;
@@ -23180,11 +23683,13 @@ async function api(path, payload, _retriedCsrf) {
   }
   const hdrs = { "Content-Type": "application/json", "X-Arc2Zen-Token": TOKEN };
   if (CLIENT_BROWSER_HINT) hdrs["X-Browser-Hint"] = CLIENT_BROWSER_HINT;
-  const res = await fetch(path, {
+  const fetchOpts = {
     method: "POST",
     headers: hdrs,
     body: JSON.stringify(payload || {})
-  });
+  };
+  if (signalOpt) fetchOpts.signal = signalOpt;
+  const res = await fetch(path, fetchOpts);
   const rawText = await res.text();
   let data = {};
   if (rawText) {
@@ -23197,7 +23702,7 @@ async function api(path, payload, _retriedCsrf) {
   if (res.status === 403 && (!_retriedCsrf) && ((data && data.code === "csrf_expired") || (data && data.error === "Invalid CSRF token"))) {
     const refreshed = await refreshCsrfTokenFromSameOrigin();
     if (refreshed) {
-      return await api(path, payload, true);
+      return await api(path, payload, true, signalOpt);
     }
     const csrfErr = new Error("本地工作台服务已热更新，请刷新当前页面 (Cmd+R / F5) 以同步新会话令牌。");
     csrfErr.code = "csrf_expired";
@@ -23215,6 +23720,18 @@ async function api(path, payload, _retriedCsrf) {
 
 function getCheckedProfiles() {
   return Array.from(document.querySelectorAll(".profCheck:checked")).map(function(el) { return el.value; });
+}
+
+function currentCatalogSignature() {
+  const srcKey = loadedBundleData ? ("bundle:" + (loadedBundleName || "mem")) : (currentSourceId || "");
+  const tgtKey = currentTargetId || "";
+  const zpVal = ((document.getElementById("zenProfile") || {}).value) || currentSelectedZenPath || "";
+  const profKey = getCheckedProfiles().slice().sort().join("\x1f");
+  return [srcKey, tgtKey, zpVal, profKey].join("\x1e");
+}
+
+function isCatalogUpToDate() {
+  return Boolean(!catalogDirty && !scanCountsDeferred && loadedCatalogKey && loadedCatalogKey === currentCatalogSignature());
 }
 
 function isSiteMissingOnTarget(s) {
@@ -23354,6 +23871,14 @@ function applyInitialSavedWorkbenchPrefs() {
   if (p.conflict_policy && ["overwrite", "newer", "skip"].indexOf(p.conflict_policy) !== -1) {
     setSelectValueIfPresent("conflictPolicy", p.conflict_policy);
   }
+  if (p.site_sort && VALID_SITE_SORTS.indexOf(p.site_sort) !== -1) {
+    const ssEl = document.getElementById("siteSort");
+    if (ssEl) { setSelectValueIfPresent("siteSort", p.site_sort); ssEl.value = p.site_sort; }
+  }
+  if (p.ext_sort && VALID_EXT_SORTS.indexOf(p.ext_sort) !== -1) {
+    const esEl = document.getElementById("extSort");
+    if (esEl) { setSelectValueIfPresent("extSort", p.ext_sort); esEl.value = p.ext_sort; }
+  }
   if (p.toggles && typeof p.toggles === "object") {
     STRATEGY_TOGGLE_IDS.forEach(function(id) {
       if (typeof p.toggles[id] === "boolean") {
@@ -23429,6 +23954,7 @@ function resetSitesCatalogToError(msg) {
   if (master) { master.checked = false; master.indeterminate = false; }
   const tbody = document.getElementById("sitesBody");
   if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + esc(msg) + '</td></tr>';
+  syncSitesCollapseBtn();
   updateSummaryBar();
 }
 
@@ -23445,6 +23971,7 @@ function resetExtensionsCatalogToError(msg) {
   if (master) { master.checked = false; master.indeterminate = false; }
   const tbody = document.getElementById("extsBody");
   if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + esc(msg) + '</td></tr>';
+  syncExtsCollapseBtn();
   updateSummaryBar();
 }
 
@@ -23457,6 +23984,7 @@ function beginCatalogLoading(opSeq, opts) {
   refreshJustDone = false;
   catalogLoading = true;
   manualRefreshLoading = Boolean(o.manualRefresh);
+  step1QuietScan = Boolean(o.quietStep1);
   catalogLoadingLocksProfiles = Boolean(o.lockProfiles);
   catalogLoadingTextVal = o.reason || L("正在同步站点与拓展目录…", "Syncing sites & extensions catalog…");
   catalogLoadingBadgeText = o.badgeText || L("正在同步…", "Syncing…");
@@ -23491,23 +24019,106 @@ function endCatalogLoading(opSeq) {
   if (opSeq !== catalogOpSeq) return;
   catalogLoading = false;
   manualRefreshLoading = false;
+  step1QuietScan = false;
+  currentOpDeferCatalog = false;
+  pendingFullUpgrade = false;
+  activeCatalogAbort = null;
   catalogLoadingLocksProfiles = false;
   catalogLoadingTextVal = "";
   catalogLoadingBadgeText = "";
   syncControlsState();
 }
 
+async function upgradeDeferredScanCounts(opSeq, signalOpt) {
+  if (!scanCountsDeferred || loadedBundleData) return true;
+  try {
+    const fullScan = await api("/api/scan", {
+      source_browser: currentSourceId || desiredSourceId || null,
+      target_browser: currentTargetId || desiredTargetId || null,
+      zen_profile: ((document.getElementById("zenProfile") || {}).value) || currentSelectedZenPath || null,
+      bundle_data: null,
+      force_refresh: false,
+      lightweight: false
+    }, false, signalOpt);
+    if (opSeq !== catalogOpSeq) return false;
+    lastScanSnapshot = fullScan;
+    currentScanRows = fullScan.rows || currentScanRows;
+    scanCountsDeferred = Boolean(fullScan.counts_deferred);
+    renderScanProfileRows(currentScanRows, true);
+    updateSummaryBar();
+    return true;
+  } catch (err) {
+    if (opSeq !== catalogOpSeq) return false;
+    showNotice("error", err.message);
+    return false;
+  }
+}
+
 async function reloadProfileCatalogs() {
   const opSeq = ++catalogOpSeq;
   sitesReqSeq = opSeq;
   extsReqSeq = opSeq;
+  const sig = startCatalogAbortSignal();
+  markCatalogDirty();
   beginCatalogLoading(opSeq, {
     reason: L("正在按所选来源配置重新统计站点会话与拓展…", "Recalculating sites & extensions for selected profiles…"),
     badgeText: L("正在重算配置…", "Recalculating…"),
     lockProfiles: false
   });
   try {
-    await Promise.all([loadSitesCatalog(opSeq, true), loadExtensionsCatalog(opSeq, true)]);
+    const resArr = await Promise.all([
+      scanCountsDeferred ? upgradeDeferredScanCounts(opSeq, sig) : Promise.resolve(true),
+      loadSitesCatalog(opSeq, true, sig),
+      loadExtensionsCatalog(opSeq, true, sig)
+    ]);
+    if (opSeq === catalogOpSeq && resArr[0] !== false && resArr[1] !== false && resArr[2] !== false) {
+      scanCountsDeferred = false;
+      catalogDirty = false;
+      loadedCatalogKey = currentCatalogSignature();
+    }
+  } finally {
+    endCatalogLoading(opSeq);
+  }
+}
+
+async function ensureCatalogLoadedOnDemand() {
+  if (isCatalogUpToDate()) return true;
+  if (catalogLoading) {
+    if (currentOpDeferCatalog) {
+      pendingFullUpgrade = true;
+      step1QuietScan = false;
+      syncControlsState();
+    }
+    return true;
+  }
+  const opSeq = ++catalogOpSeq;
+  sitesReqSeq = opSeq;
+  extsReqSeq = opSeq;
+  const sig = startCatalogAbortSignal();
+  const srcLabelForLoad = loadedBundleData ? L("会话包「" + loadedBundleName + "」", "Bundle \"" + loadedBundleName + "\"") : currentSourceName;
+  beginCatalogLoading(opSeq, {
+    reason: L(
+      "正在读取 " + srcLabelForLoad + " → " + currentTargetName + " 的站点会话与拓展状态…",
+      "Reading " + srcLabelForLoad + " → " + currentTargetName + " sessions & extensions…"
+    ),
+    badgeText: L("正在读取…", "Reading…"),
+    lockProfiles: false,
+    quietStep1: false
+  });
+  try {
+    const resArr = await Promise.all([
+      scanCountsDeferred ? upgradeDeferredScanCounts(opSeq, sig) : Promise.resolve(true),
+      loadSitesCatalog(opSeq, true, sig),
+      loadExtensionsCatalog(opSeq, true, sig)
+    ]);
+    if (opSeq !== catalogOpSeq) return false;
+    if (resArr[0] !== false && resArr[1] !== false && resArr[2] !== false) {
+      scanCountsDeferred = false;
+      catalogDirty = false;
+      loadedCatalogKey = currentCatalogSignature();
+      return true;
+    }
+    return false;
   } finally {
     endCatalogLoading(opSeq);
   }
@@ -23537,7 +24148,7 @@ function fillEndpointSelect(selEl, items, selectedVal, extraTop, viewerId) {
   const gk = (items || []).filter(function(x) { return x.engine === "gecko"; });
   if (cr.length && gk.length) {
     const g1 = document.createElement("optgroup");
-    g1.label = L("Chromium 内核", "Chromium Engine");
+    g1.label = L("Chromium 内核", "Chromium");
     cr.forEach(function(x) {
       const o = document.createElement("option");
       o.value = x.id; o.textContent = formatEndpointOptionLabel(x, viewerId);
@@ -23546,7 +24157,7 @@ function fillEndpointSelect(selEl, items, selectedVal, extraTop, viewerId) {
     });
     selEl.appendChild(g1);
     const g2 = document.createElement("optgroup");
-    g2.label = L("Gecko 内核", "Gecko Engine");
+    g2.label = L("Gecko 内核", "Gecko");
     gk.forEach(function(x) {
       const o = document.createElement("option");
       o.value = x.id; o.textContent = formatEndpointOptionLabel(x, viewerId);
@@ -23573,18 +24184,170 @@ function fillEndpointSelect(selEl, items, selectedVal, extraTop, viewerId) {
   syncSelectTitle(selEl);
 }
 
+function syncProfileQuickActions() {
+  const cbs = Array.from(document.querySelectorAll(".profCheck"));
+  const total = cbs.length;
+  const checkedCnt = cbs.filter(function(cb) { return cb.checked; }).length;
+  const isMut = Boolean(busy);
+  const gWrap = document.getElementById("geekProfQuickActions");
+  const gAll = document.getElementById("geekProfSelectAllBtn");
+  const gInv = document.getElementById("geekProfInvertBtn");
+  const gClr = document.getElementById("geekProfClearBtn");
+  if (gWrap) gWrap.hidden = !(total > 1);
+  if (gAll) gAll.disabled = isMut || total === 0 || checkedCnt === total;
+  if (gInv) gInv.disabled = isMut || total === 0;
+  if (gClr) gClr.disabled = isMut || checkedCnt === 0;
+
+  const activeSrcId = loadedBundleData ? "__bundle__" : (desiredSourceId || currentSourceId || "");
+  const switchingSrcPending = Boolean(catalogLoading && !loadedBundleData && activeSrcId && activeSrcId !== currentSourceId);
+  const showWiz = Boolean(!switchingSrcPending && currentScanRows.length > 1 && total > 1);
+  const wWrap = document.getElementById("wizProfQuickActions");
+  const wAll = document.getElementById("wizProfSelectAllBtn");
+  const wInv = document.getElementById("wizProfInvertBtn");
+  const wClr = document.getElementById("wizProfClearBtn");
+  if (wWrap) wWrap.hidden = !showWiz;
+  if (wAll) wAll.disabled = isMut || total === 0 || checkedCnt === total;
+  if (wInv) wInv.disabled = isMut || total === 0;
+  if (wClr) wClr.disabled = isMut || checkedCnt === 0;
+}
+
+function applySourceProfilesBatchAction(mode) {
+  if (busy) return;
+  const cbs = Array.from(document.querySelectorAll(".profCheck"));
+  if (!cbs.length) return;
+  let changed = false;
+  cbs.forEach(function(cb) {
+    const nextVal = (mode === "all") ? true : ((mode === "none") ? false : !cb.checked);
+    if (cb.checked !== nextVal) {
+      cb.checked = nextVal;
+      changed = true;
+      if (cb.parentElement && cb.parentElement.classList) {
+        cb.parentElement.classList.toggle("is-checked", nextVal);
+      }
+    }
+  });
+  if (!changed) {
+    syncProfileQuickActions();
+    return;
+  }
+  if (!loadedBundleData && isPersistableBrowserId(currentSourceId)) {
+    saveUncheckedSourceProfilesFromDom(currentSourceId);
+  }
+  stashedWizardSiteDomains = null;
+  if (activeUiMode === "wizard" && wizardStep === 1) {
+    initializedSelection = false;
+    initializedExtSelection = false;
+    markCatalogDirty();
+    updateSummaryBar();
+  } else {
+    reloadProfileCatalogs();
+  }
+}
+
+function renderScanProfileRows(scanRows, preserveDomChecked) {
+  const strip = document.getElementById("profilesStrip");
+  const mbody = document.getElementById("mappingTableBody");
+  const prevDomChecks = Array.from(document.querySelectorAll(".profCheck"));
+  const prevCheckedSet = new Set(prevDomChecks.filter(function(el) { return el.checked; }).map(function(el) { return el.value; }));
+  const hasPrevDom = Boolean(preserveDomChecked && prevDomChecks.length > 0);
+  strip.innerHTML = "";
+  mbody.innerHTML = "";
+  if (!(scanRows && scanRows.length)) {
+    strip.innerHTML = '<span class="field-label">' + esc(L("暂无可迁移配置", "No migratable profiles")) + '</span>';
+    syncProfileQuickActions();
+    return;
+  }
+  const savedUncheckedSet = new Set(
+    (!loadedBundleData && isPersistableBrowserId(currentSourceId))
+      ? getSavedUncheckedSourceProfiles(currentSourceId)
+      : []
+  );
+  const remainingCheckedCount = scanRows.filter(function(r) { return !savedUncheckedSet.has(r.dir_name); }).length;
+  const honorSavedUnchecked = savedUncheckedSet.size > 0 && remainingCheckedCount > 0;
+
+  scanRows.forEach(function(r) {
+    const cidLabel = r.user_context_id === 0 ? "Default #0" : (r.container_name + " #" + r.user_context_id);
+    const lsCnt = r.ls_keys_count || 0;
+    const isDef = Boolean(r.counts_deferred);
+    const initChecked = hasPrevDom
+      ? prevCheckedSet.has(r.dir_name)
+      : !(honorSavedUnchecked && savedUncheckedSet.has(r.dir_name));
+    const metricsHtml = isDef
+      ? ""
+      : ('<span class="prof-metrics mono">' + (r.total_rows || 0) + ' C / ' + lsCnt + ' LS' + (r.open_tabs_count ? (' / ' + r.open_tabs_count + ' T') : '') + '</span>');
+    const lbl = document.createElement("label");
+    lbl.className = "prof-chip" + (initChecked ? " is-checked" : "");
+    lbl.innerHTML =
+      '<input type="checkbox" class="profCheck" value="' + esc(r.dir_name) + '"' + (initChecked ? " checked" : "") + '>' +
+      '<span class="prof-name">' + esc(r.display_name) + '</span>' +
+      '<span class="prof-container mono">' + esc(cidLabel) + '</span>' +
+      metricsHtml;
+    const cb = lbl.querySelector("input");
+    cb.addEventListener("change", function() {
+      lbl.classList.toggle("is-checked", cb.checked);
+      if (!loadedBundleData && isPersistableBrowserId(currentSourceId)) {
+        saveUncheckedSourceProfilesFromDom(currentSourceId);
+      }
+      stashedWizardSiteDomains = null;
+      if (activeUiMode === "wizard" && wizardStep === 1) {
+        initializedSelection = false;
+        initializedExtSelection = false;
+        markCatalogDirty();
+        updateSummaryBar();
+      } else {
+        reloadProfileCatalogs();
+      }
+    });
+    strip.appendChild(lbl);
+
+    const tr = document.createElement("tr");
+    const ckCell = isDef
+      ? esc(L("按需读取", "On demand"))
+      : ((Number(r.total_rows) || 0) + L(" (加密 ", " (enc ") + (Number(r.encrypted_rows) || 0) + ")");
+    const lsCell = isDef
+      ? esc(L("按需读取", "On demand"))
+      : ((Number(r.ls_origins_count) || 0) + L(" 源 / ", " orig / ") + (Number(lsCnt) || 0) + L(" 键", " keys"));
+    tr.innerHTML =
+      '<td class="mono">' + esc(r.display_name) + " (" + esc(r.dir_name) + ")</td>" +
+      "<td>" + esc((r.spaces || []).join(", ") || "—") + "</td>" +
+      '<td class="mono">' + ckCell + "</td>" +
+      '<td class="mono">' + lsCell + "</td>" +
+      '<td class="mono">' + esc(cidLabel) + (r.needs_creation ? L(" (新建)", " (new)") : "") + "</td>" +
+      "<td>" + esc(localizeBackendText(r.match_reason)) + "</td>";
+    mbody.appendChild(tr);
+  });
+  syncProfileQuickActions();
+}
+
 async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts) {
   const options = opts || {};
   const opSeq = ++catalogOpSeq;
   scanReqSeq = opSeq;
   sitesReqSeq = opSeq;
   extsReqSeq = opSeq;
+  const sig = startCatalogAbortSignal();
+  const deferCatalog = Boolean(
+    options.scanOnly !== undefined
+      ? options.scanOnly
+      : (activeUiMode === "wizard" && wizardStep === 1 && !options.forceFullCatalog)
+  );
+  const useLightweightScan = Boolean(deferCatalog && options.lightweightScan !== false && !loadedBundleData);
+  const quietStep1 = Boolean(
+    deferCatalog &&
+    activeUiMode === "wizard" &&
+    wizardStep === 1 &&
+    (currentSourceBrowsers.length > 0 || loadedBundleData) &&
+    !options.manualRefresh
+  );
+  currentOpDeferCatalog = deferCatalog;
+  pendingFullUpgrade = false;
   if (!options.keepNotice) showNotice("", "");
   beginCatalogLoading(opSeq, {
     reason: options.reason || L("正在读取浏览器配置与会话目录…", "Reading browser profiles and session catalogs…"),
     badgeText: options.badgeText || L("正在读取…", "Reading…"),
     manualRefresh: Boolean(options.manualRefresh),
-    lockProfiles: true,
+    quietStep1: quietStep1,
+    lockProfiles: false,
     dismissReport: Boolean(options.dismissReport),
     resetRollback: Boolean(options.resetRollback),
     clearExpanded: Boolean(options.clearExpanded),
@@ -23601,9 +24364,10 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts)
       target_browser: reqTarget,
       zen_profile: effZenProf,
       bundle_data: loadedBundleData,
-      force_refresh: Boolean(options.forceRefresh)
-    });
-    if (opSeq !== catalogOpSeq) return false;
+      force_refresh: Boolean(options.forceRefresh),
+      lightweight: useLightweightScan
+    }, false, sig);
+    if (opSeq !== catalogOpSeq) return "superseded";
 
     currentViewerId = scan.viewer_browser_id || "";
     currentSourceId = scan.selected_source_id || "";
@@ -23686,57 +24450,40 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts)
     }
     targetStatusTitle = targetStatusMessage;
 
-    const strip = document.getElementById("profilesStrip");
-    const mbody = document.getElementById("mappingTableBody");
-    strip.innerHTML = "";
-    mbody.innerHTML = "";
-    if (!(scan.rows && scan.rows.length)) {
-      strip.innerHTML = '<span class="field-label">' + esc(L("暂无可迁移配置", "No migratable profiles")) + '</span>';
-    }
-
     const scanRows = scan.rows || [];
     currentScanRows = scanRows;
-    const savedUncheckedSet = new Set(
-      (!loadedBundleData && isPersistableBrowserId(currentSourceId))
-        ? getSavedUncheckedSourceProfiles(currentSourceId)
-        : []
-    );
-    const remainingCheckedCount = scanRows.filter(function(r) { return !savedUncheckedSet.has(r.dir_name); }).length;
-    const honorSavedUnchecked = savedUncheckedSet.size > 0 && remainingCheckedCount > 0;
-
-    scanRows.forEach(function(r) {
-      const cidLabel = r.user_context_id === 0 ? "Default #0" : (r.container_name + " #" + r.user_context_id);
-      const lsCnt = r.ls_keys_count || 0;
-      const initChecked = !(honorSavedUnchecked && savedUncheckedSet.has(r.dir_name));
-      const lbl = document.createElement("label");
-      lbl.className = "prof-chip" + (initChecked ? " is-checked" : "");
-      lbl.innerHTML =
-        '<input type="checkbox" class="profCheck" value="' + esc(r.dir_name) + '"' + (initChecked ? " checked" : "") + '>' +
-        '<span class="prof-name">' + esc(r.display_name) + '</span>' +
-        '<span class="prof-container mono">' + esc(cidLabel) + '</span>' +
-        '<span class="prof-metrics mono">' + r.total_rows + ' C / ' + lsCnt + ' LS' + (r.open_tabs_count ? (' / ' + r.open_tabs_count + ' T') : '') + '</span>';
-      const cb = lbl.querySelector("input");
-      cb.addEventListener("change", function() {
-        lbl.classList.toggle("is-checked", cb.checked);
-        if (!loadedBundleData && isPersistableBrowserId(currentSourceId)) {
-          saveUncheckedSourceProfilesFromDom(currentSourceId);
-        }
-        reloadProfileCatalogs();
-      });
-      strip.appendChild(lbl);
-
-      const tr = document.createElement("tr");
-      tr.innerHTML =
-        '<td class="mono">' + esc(r.display_name) + " (" + esc(r.dir_name) + ")</td>" +
-        "<td>" + esc((r.spaces || []).join(", ") || "—") + "</td>" +
-        '<td class="mono">' + (Number(r.total_rows) || 0) + L(" (加密 ", " (enc ") + (Number(r.encrypted_rows) || 0) + ")</td>" +
-        '<td class="mono">' + (Number(r.ls_origins_count) || 0) + L(" 源 / ", " orig / ") + (Number(lsCnt) || 0) + L(" 键", " keys") + "</td>" +
-        '<td class="mono">' + esc(cidLabel) + (r.needs_creation ? L(" (新建)", " (new)") : "") + "</td>" +
-        "<td>" + esc(localizeBackendText(r.match_reason)) + "</td>";
-      mbody.appendChild(tr);
-    });
+    scanCountsDeferred = Boolean(scan.counts_deferred);
+    markCatalogDirty();
+    renderScanProfileRows(scanRows, false);
 
     catalogLoadingLocksProfiles = false;
+    const shouldStillDefer = Boolean(
+      deferCatalog &&
+      !pendingFullUpgrade &&
+      activeUiMode === "wizard" &&
+      wizardStep === 1
+    );
+    if (shouldStillDefer) {
+      allSites = [];
+      allExtensions = [];
+      selectedDomains.clear();
+      selectedExtIds.clear();
+      initializedSelection = false;
+      initializedExtSelection = false;
+      stashedWizardSiteDomains = null;
+      lastClickedIdx = -1;
+      lastClickedExtIdx = -1;
+      lastClickedWizSiteIdx = -1;
+      lastClickedWizExtIdx = -1;
+      const trkLbl = document.getElementById("trackerCountLabel");
+      if (trkLbl) trkLbl.textContent = "0";
+      renderSitesTable();
+      renderExtensionsTable();
+      return true;
+    }
+
+    step1QuietScan = false;
+    currentOpDeferCatalog = false;
     const srcLabelForLoad = loadedBundleData ? L("会话包「" + loadedBundleName + "」", "Bundle \"" + loadedBundleName + "\"") : currentSourceName;
     if (manualRefreshLoading) {
       catalogLoadingTextVal = L(
@@ -23754,13 +24501,20 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts)
     syncControlsState();
 
     const catRes = await Promise.all([
-      loadSitesCatalog(opSeq, options.clearOnFailure !== false),
-      loadExtensionsCatalog(opSeq, options.clearOnFailure !== false)
+      scanCountsDeferred ? upgradeDeferredScanCounts(opSeq, sig) : Promise.resolve(true),
+      loadSitesCatalog(opSeq, options.clearOnFailure !== false, sig),
+      loadExtensionsCatalog(opSeq, options.clearOnFailure !== false, sig)
     ]);
-    if (opSeq !== catalogOpSeq) return false;
-    return Boolean(catRes[0] !== false && catRes[1] !== false);
+    if (opSeq !== catalogOpSeq) return "superseded";
+    const allOk = Boolean(catRes[0] !== false && catRes[1] !== false && catRes[2] !== false);
+    if (allOk) {
+      scanCountsDeferred = false;
+      catalogDirty = false;
+      loadedCatalogKey = currentCatalogSignature();
+    }
+    return allOk;
   } catch (err) {
-    if (opSeq !== catalogOpSeq) return false;
+    if (opSeq !== catalogOpSeq) return "superseded";
     targetStatusState = "error";
     targetStatusMessage = L("检测失败", "Check failed");
     targetStatusTitle = (err && err.message) || L("检测失败", "Check failed");
@@ -23793,7 +24547,7 @@ async function refreshAll(selectedZenPath, sourceOverride, targetOverride, opts)
   }
 }
 
-async function loadSitesCatalog(expectedOpSeq, clearOnError) {
+async function loadSitesCatalog(expectedOpSeq, clearOnError, signalOpt) {
   const mySitesSeq = (expectedOpSeq !== undefined) ? expectedOpSeq : (++sitesReqSeq);
   sitesReqSeq = mySitesSeq;
   const profs = getCheckedProfiles();
@@ -23811,15 +24565,17 @@ async function loadSitesCatalog(expectedOpSeq, clearOnError) {
       zen_profile: document.getElementById("zenProfile").value,
       arc_profiles: profs,
       bundle_data: loadedBundleData
-    });
+    }, false, signalOpt);
     if (mySitesSeq !== sitesReqSeq || (expectedOpSeq !== undefined && expectedOpSeq !== catalogOpSeq)) return false;
     allSites = res.sites || [];
     lastClickedIdx = -1;
+    lastClickedWizSiteIdx = -1;
     const trackerCnt = allSites.filter(function(s) { return s.is_tracker_domain; }).length;
     document.getElementById("trackerCountLabel").textContent = String(trackerCnt);
 
     if (!initializedSelection) {
       selectedDomains = new Set(allSites.filter(function(s) { return !s.is_tracker_domain && usableCountsForSite(s).total > 0; }).map(function(s) { return s.base_domain; }));
+      stashedWizardSiteDomains = null;
       initializedSelection = true;
     } else {
       const valid = new Set(allSites.filter(function(s) { return usableCountsForSite(s).total > 0; }).map(function(s) { return s.base_domain; }));
@@ -23838,7 +24594,68 @@ async function loadSitesCatalog(expectedOpSeq, clearOnError) {
   }
 }
 
+function compareDomainsAlphaAsc(aDom, bDom) {
+  const da = String(aDom || "").toLowerCase();
+  const db = String(bDom || "").toLowerCase();
+  return da < db ? -1 : (da > db ? 1 : 0);
+}
+
+function compareSiteEntries(a, b, sortMode) {
+  const alphaCmp = compareDomainsAlphaAsc(a.base_domain, b.base_domain);
+  if (sortMode === "alpha") return alphaCmp;
+  if (sortMode === "alpha_desc") return -alphaCmp;
+  const ua = usableCountsForSite(a), ub = usableCountsForSite(b);
+  if (sortMode === "recent") return ((b.last_active_ms || 0) - (a.last_active_ms || 0)) || alphaCmp;
+  if (sortMode === "count") return (ub.cookies - ua.cookies) || (ub.ls - ua.ls) || alphaCmp;
+  if (sortMode === "ls") return (ub.ls - ua.ls) || (ub.cookies - ua.cookies) || alphaCmp;
+  if (a.has_auth_signal !== b.has_auth_signal) return a.has_auth_signal ? -1 : 1;
+  if (a.is_tracker_domain !== b.is_tracker_domain) return a.is_tracker_domain ? 1 : -1;
+  return (ub.total - ua.total) || alphaCmp;
+}
+
+function compareExtNamesAlphaAsc(aName, bName) {
+  const na = String(aName || "").toLowerCase();
+  const nb = String(bName || "").toLowerCase();
+  return na.localeCompare(nb) || (na < nb ? -1 : (na > nb ? 1 : 0));
+}
+
+function compareExtEntries(a, b, sortMode) {
+  const alphaCmp = compareExtNamesAlphaAsc(a.name, b.name);
+  if (sortMode === "alpha") return alphaCmp;
+  if (sortMode === "alpha_desc") return -alphaCmp;
+  const ca = extConfigTotal(a), cb = extConfigTotal(b);
+  if (sortMode === "config") return (cb - ca) || alphaCmp;
+  if (sortMode === "idb") return ((b.idb_item_count || 0) - (a.idb_item_count || 0)) || (cb - ca) || alphaCmp;
+  if (a.can_migrate !== b.can_migrate) return a.can_migrate ? -1 : 1;
+  if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+  if (a.has_config !== b.has_config) return a.has_config ? -1 : 1;
+  return (cb - ca) || alphaCmp;
+}
+
+function syncSitesCollapseBtn() {
+  const hasExp = expandedDomains.size > 0;
+  const btn = document.getElementById("btnCollapseAllSites");
+  const sep = document.getElementById("btnCollapseAllSitesSep");
+  if (btn) {
+    btn.hidden = !hasExp;
+    btn.disabled = Boolean(busy || catalogLoading);
+  }
+  if (sep) sep.hidden = !hasExp;
+}
+
+function syncExtsCollapseBtn() {
+  const hasExp = expandedExtIds.size > 0;
+  const btn = document.getElementById("btnCollapseAllExts");
+  const sep = document.getElementById("btnCollapseAllExtsSep");
+  if (btn) {
+    btn.hidden = !hasExp;
+    btn.disabled = Boolean(busy || catalogLoading);
+  }
+  if (sep) sep.hidden = !hasExp;
+}
+
 function renderSitesTable() {
+  syncSitesCollapseBtn();
   const hideTrackers = document.getElementById("hideTrackers").checked;
   const q = document.getElementById("siteSearch").value.trim().toLowerCase();
   document.getElementById("searchClearBtn").hidden = !q;
@@ -23873,14 +24690,7 @@ function renderSitesTable() {
   });
 
   filtered.sort(function(a, b) {
-    const ua = usableCountsForSite(a), ub = usableCountsForSite(b);
-    if (sortMode === "recent") return ((b.last_active_ms || 0) - (a.last_active_ms || 0)) || a.base_domain.localeCompare(b.base_domain);
-    if (sortMode === "count") return (ub.cookies - ua.cookies) || (ub.ls - ua.ls) || a.base_domain.localeCompare(b.base_domain);
-    if (sortMode === "ls") return (ub.ls - ua.ls) || (ub.cookies - ua.cookies) || a.base_domain.localeCompare(b.base_domain);
-    if (sortMode === "alpha") return a.base_domain.localeCompare(b.base_domain);
-    if (a.has_auth_signal !== b.has_auth_signal) return a.has_auth_signal ? -1 : 1;
-    if (a.is_tracker_domain !== b.is_tracker_domain) return a.is_tracker_domain ? 1 : -1;
-    return (ub.total - ua.total) || a.base_domain.localeCompare(b.base_domain);
+    return compareSiteEntries(a, b, sortMode);
   });
 
   visibleList = filtered;
@@ -23979,7 +24789,7 @@ function renderSitesTable() {
         '<td class="col-check"><input type="checkbox" class="row-cb" data-idx="' + idx + '"' + (isSel ? ' checked' : '') + '></td>' +
         '<td class="col-domain"><div class="domain-cell' + (hasSso ? ' has-sso' : '') + '">' +
           '<button type="button" class="disclose-btn' + (isExp ? ' is-open' : '') + '" data-disclose="' + esc(s.base_domain) + '" title="' + esc(L("展开存储明细", "Inspect storage details")) + '">' +
-            '<svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></svg>' +
+            '<svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>' +
           '</button>' +
           '<span class="domain-name mono" title="' + esc(s.base_domain) + '">' + esc(s.base_domain) + '</span>' +
           (hasSso ? ('<span class="micro-tag is-muted mono sso-tag" title="' + esc(L("SSO 关联主域: ", "SSO linked domains: ") + s.sso_linked_domains.join(", ")) + '"><span class="sso-tag-txt">SSO: ' + esc(s.sso_linked_domains.join(", ")) + '</span></span>') : '') +
@@ -24040,6 +24850,7 @@ function toggleDomainWithSso(bd, nextChecked) {
 }
 
 function applyRangeSelection(idx, nextChecked, shiftKey) {
+  stashedWizardSiteDomains = null;
   if (shiftKey && lastClickedIdx >= 0 && lastClickedIdx < visibleList.length) {
     const lo = Math.min(lastClickedIdx, idx);
     const hi = Math.max(lastClickedIdx, idx);
@@ -24072,7 +24883,7 @@ function extConfigTotal(e) {
   return (e.storage_local_count || 0) + (e.storage_sync_count || 0) + (e.ext_ls_count || 0) + (e.idb_item_count || 0);
 }
 
-async function loadExtensionsCatalog(expectedOpSeq, clearOnError) {
+async function loadExtensionsCatalog(expectedOpSeq, clearOnError, signalOpt) {
   const myExtsSeq = (expectedOpSeq !== undefined) ? expectedOpSeq : (++extsReqSeq);
   extsReqSeq = myExtsSeq;
   const profs = getCheckedProfiles();
@@ -24089,7 +24900,7 @@ async function loadExtensionsCatalog(expectedOpSeq, clearOnError) {
       zen_profile: document.getElementById("zenProfile").value,
       arc_profiles: profs,
       bundle_data: loadedBundleData
-    });
+    }, false, signalOpt);
     if (myExtsSeq !== extsReqSeq || (expectedOpSeq !== undefined && expectedOpSeq !== catalogOpSeq)) return false;
     allExtensions = res.extensions || [];
     lastClickedExtIdx = -1;
@@ -24148,18 +24959,12 @@ function renderExtensionsTable() {
   });
 
   filtered.sort(function(a, b) {
-    const ca = extConfigTotal(a), cb = extConfigTotal(b);
-    if (sortMode === "config") return (cb - ca) || a.name.localeCompare(b.name);
-    if (sortMode === "idb") return ((b.idb_item_count || 0) - (a.idb_item_count || 0)) || (cb - ca) || a.name.localeCompare(b.name);
-    if (sortMode === "alpha") return a.name.localeCompare(b.name);
-    if (a.can_migrate !== b.can_migrate) return a.can_migrate ? -1 : 1;
-    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
-    if (a.has_config !== b.has_config) return a.has_config ? -1 : 1;
-    return (cb - ca) || a.name.localeCompare(b.name);
+    return compareExtEntries(a, b, sortMode);
   });
 
   visibleExtList = filtered;
   if (lastClickedExtIdx >= filtered.length) lastClickedExtIdx = -1;
+  syncExtsCollapseBtn();
 
   const tbody = document.getElementById("extsBody");
   const master = document.getElementById("extMasterCheck");
@@ -24251,7 +25056,7 @@ function renderExtensionsTable() {
         '<td class="col-check"><input type="checkbox" class="ext-row-cb" data-ext-idx="' + idx + '"' + (isSel ? ' checked' : '') + (!e.can_migrate ? ' disabled' : '') + '></td>' +
         '<td class="col-domain"><div class="domain-cell has-sso">' +
           '<button type="button" class="disclose-btn' + (isExp ? ' is-open' : '') + '" data-ext-disclose="' + esc(e.ext_key) + '" title="' + esc(L("展开拓展与配置详情", "Inspect extension & storage details")) + '">' +
-            '<svg class="svg-icon svg-xs" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></svg>' +
+            '<svg class="svg-icon svg-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>' +
           '</button>' +
           '<span class="domain-name" title="' + esc(e.name + (e.description ? (" — " + e.description) : "")) + '">' + esc(e.name) + '</span>' +
           extraBadges.join("") +
@@ -24425,6 +25230,9 @@ function updateSummaryBar() {
   document.getElementById("btnImport").disabled = lockActions || !hasWork;
   document.getElementById("btnExport").disabled = lockActions || !hasWork;
   document.getElementById("btnRollback").disabled = lockActions;
+  syncSitesCollapseBtn();
+  syncExtsCollapseBtn();
+  syncProfileQuickActions();
   syncWizardUi();
 }
 
@@ -24471,12 +25279,14 @@ function syncControlsState() {
     const onlyDisabledPlaceholder = (el.options && el.options.length === 1 && el.options[0].disabled);
     el.disabled = Boolean(busy || onlyDisabledPlaceholder);
   });
-  ["swapBrowsersBtn", "loadBundleBtn", "clearBundleBtn", "openTargetBtn"].forEach(function(id) {
+  ["swapBrowsersBtn", "loadBundleBtn", "clearBundleBtn"].forEach(function(id) {
     const el = document.getElementById(id);
-    if (el) el.disabled = Boolean(busy || catalogLoading);
+    if (el) el.disabled = Boolean(busy);
   });
+  const openTgtCtrl = document.getElementById("openTargetBtn");
+  if (openTgtCtrl) openTgtCtrl.disabled = Boolean(busy || catalogLoading);
   document.querySelectorAll(".profCheck").forEach(function(cb) {
-    cb.disabled = Boolean(busy || (catalogLoading && catalogLoadingLocksProfiles));
+    cb.disabled = Boolean(busy);
   });
   const stripEl = document.getElementById("profilesStrip");
   if (stripEl) {
@@ -24595,7 +25405,7 @@ async function pollLiveSelfJobUntilExitOrDone(jobId, fallbackSiteCount) {
       );
       const tName = st.target_name || currentTargetName;
       const rbNote = st.target_relaunched ? ("（已自动重启 " + tName + "）") : "";
-      lastWizardOutcome = { kind: "rollback", restoredFrom: st.restored_from || "", targetRelaunched: Boolean(st.target_relaunched), targetName: tName };
+      lastWizardOutcome = Object.assign({ kind: "rollback", restoredFrom: st.restored_from || "", targetRelaunched: Boolean(st.target_relaunched) }, currentOutcomeRouteSnapshot(tName));
       wizardStep = 4;
       showNotice("ok", "已无损恢复至最近备份: " + (st.restored_from || "") + rbNote);
       syncWizardUi();
@@ -24682,7 +25492,8 @@ async function executeMigration(dryRun) {
       await refreshAll(document.getElementById("zenProfile").value, currentSourceId, currentTargetId, {
         reason: "写入完成，正在校验并刷新 " + tgtLabel + " 最新收录状态…",
         badgeText: "正在刷新状态…",
-        keepNotice: true
+        keepNotice: true,
+        forceFullCatalog: true
       });
     }
     showNotice("ok", dryRun
@@ -24758,9 +25569,10 @@ async function handleRollbackClick() {
       reason: "回滚完成，正在重新扫描 " + tgtLabel + " 最新状态…",
       badgeText: "正在校验回滚…",
       keepNotice: true,
-      dismissReport: true
+      dismissReport: true,
+      forceFullCatalog: true
     });
-    lastWizardOutcome = { kind: "rollback", restoredFrom: res.restored_from || "", targetRelaunched: Boolean(res.target_relaunched), targetName: tgtLabel };
+    lastWizardOutcome = Object.assign({ kind: "rollback", restoredFrom: res.restored_from || "", targetRelaunched: Boolean(res.target_relaunched) }, currentOutcomeRouteSnapshot(tgtLabel));
     wizardStep = 4;
     showNotice("ok", "已无损恢复至最近备份: " + res.restored_from + rbNote);
     syncWizardUi();
@@ -24835,13 +25647,12 @@ function renderReportPanel(rep, siteCount, extCount) {
     (rep.backup_dir ? ('<div class="cell-sub mono" style="margin-left:0;overflow-wrap:anywhere;word-break:break-all;">' + esc(L("备份位置: ", "Backup: ")) + esc(rep.backup_dir) + '</div>') : '');
   const wizTechBody = document.getElementById("wizTechReportBody");
   if (wizTechBody) wizTechBody.innerHTML = body.innerHTML;
-  lastWizardOutcome = {
+  lastWizardOutcome = Object.assign({
     kind: rep.dry_run ? "dry" : "import",
     report: rep,
     siteCount: siteCount || 0,
-    extCount: effExtCnt || 0,
-    targetName: currentTargetName
-  };
+    extCount: effExtCnt || 0
+  }, currentOutcomeRouteSnapshot(currentTargetName));
   wizardStep = 4;
   syncWizardUi();
   if (activeUiMode === "geek" && (window.innerWidth <= 768 || window.innerHeight < 640)) {
@@ -24873,7 +25684,7 @@ document.getElementById("refreshBtn").addEventListener("click", async function()
       clearOnFailure: false
     }
   );
-  if (ok && !catalogLoading) {
+  if (ok === true && !catalogLoading) {
     refreshJustDone = true;
     syncControlsState();
     refreshFeedbackTimer = setTimeout(function() {
@@ -25071,6 +25882,7 @@ document.getElementById("searchClearBtn").addEventListener("click", function() {
 });
 document.getElementById("siteSort").addEventListener("change", function() {
   lastClickedIdx = -1;
+  saveWorkbenchSortToPrefs();
   renderSitesTable();
 });
 
@@ -25085,44 +25897,10 @@ document.getElementById("filterTabs").addEventListener("click", function(e) {
   renderSitesTable();
 });
 
-document.querySelectorAll("[data-preset]").forEach(function(btn) {
-  btn.addEventListener("click", function() {
-    if (busy || catalogLoading) return;
-    const mode = btn.dataset.preset;
-    selectedDomains.clear();
-    if (mode === "auth") {
-      allSites.forEach(function(s) {
-        if (s.has_auth_signal && !s.is_tracker_domain && usableCountsForSite(s).total > 0) {
-          toggleDomainWithSso(s.base_domain, true);
-        }
-      });
-    } else if (mode === "ls") {
-      allSites.forEach(function(s) {
-        if (usableCountsForSite(s).ls > 0 && !s.is_tracker_domain && usableCountsForSite(s).total > 0) {
-          toggleDomainWithSso(s.base_domain, true);
-        }
-      });
-    } else if (mode === "missing") {
-      allSites.forEach(function(s) {
-        if (isSiteMissingOnTarget(s) && !s.is_tracker_domain && usableCountsForSite(s).total > 0) {
-          toggleDomainWithSso(s.base_domain, true);
-        }
-      });
-    }
-    renderSitesTable();
-  });
-});
-
-document.getElementById("btnSelectVis").addEventListener("click", function() {
-  if (busy || catalogLoading) return;
-  visibleList.forEach(function(s) { toggleDomainWithSso(s.base_domain, true); });
-  renderSitesTable();
-});
-document.getElementById("btnInvertVis").addEventListener("click", function() {
-  if (busy || catalogLoading) return;
+function invertSiteRowsWithSso(rows) {
   const toEnable = [];
   const toDisable = [];
-  visibleList.forEach(function(s) {
+  (rows || []).forEach(function(s) {
     if (selectedDomains.has(s.base_domain)) toDisable.push(s.base_domain);
     else toEnable.push(s.base_domain);
   });
@@ -25146,10 +25924,59 @@ document.getElementById("btnInvertVis").addEventListener("click", function() {
       }
     }
   });
+}
+
+document.querySelectorAll("[data-preset]").forEach(function(btn) {
+  btn.addEventListener("click", function() {
+    if (busy || catalogLoading) return;
+    const mode = btn.dataset.preset;
+    const hideTrk = document.getElementById("hideTrackers").checked;
+    stashedWizardSiteDomains = null;
+    selectedDomains.clear();
+    if (mode === "auth") {
+      allSites.forEach(function(s) {
+        if (s.has_auth_signal && !(hideTrk && s.is_tracker_domain) && usableCountsForSite(s).total > 0) {
+          toggleDomainWithSso(s.base_domain, true);
+        }
+      });
+    } else if (mode === "ls") {
+      allSites.forEach(function(s) {
+        if (usableCountsForSite(s).ls > 0 && !(hideTrk && s.is_tracker_domain) && usableCountsForSite(s).total > 0) {
+          toggleDomainWithSso(s.base_domain, true);
+        }
+      });
+    } else if (mode === "missing") {
+      allSites.forEach(function(s) {
+        if (isSiteMissingOnTarget(s) && !(hideTrk && s.is_tracker_domain) && usableCountsForSite(s).total > 0) {
+          toggleDomainWithSso(s.base_domain, true);
+        }
+      });
+    }
+    renderSitesTable();
+  });
+});
+
+document.getElementById("btnSelectVis").addEventListener("click", function() {
+  if (busy || catalogLoading) return;
+  stashedWizardSiteDomains = null;
+  visibleList.forEach(function(s) { toggleDomainWithSso(s.base_domain, true); });
+  renderSitesTable();
+});
+document.getElementById("btnInvertVis").addEventListener("click", function() {
+  if (busy || catalogLoading) return;
+  stashedWizardSiteDomains = null;
+  invertSiteRowsWithSso(visibleList);
+  renderSitesTable();
+});
+document.getElementById("btnCollapseAllSites").addEventListener("click", function() {
+  if (busy || catalogLoading) return;
+  if (!expandedDomains.size) return;
+  expandedDomains.clear();
   renderSitesTable();
 });
 document.getElementById("masterCheck").addEventListener("change", function(e) {
   if (busy || catalogLoading) return;
+  stashedWizardSiteDomains = null;
   visibleList.forEach(function(s) {
     toggleDomainWithSso(s.base_domain, Boolean(e.target.checked));
   });
@@ -25191,6 +26018,7 @@ document.getElementById("extSearchClearBtn").addEventListener("click", function(
 });
 document.getElementById("extSort").addEventListener("change", function() {
   lastClickedExtIdx = -1;
+  saveWorkbenchSortToPrefs();
   renderExtensionsTable();
 });
 document.getElementById("extFilterTabs").addEventListener("click", function(e) {
@@ -25231,16 +26059,32 @@ document.getElementById("btnExtSelectVis").addEventListener("click", function() 
 });
 document.getElementById("btnExtInvertVis").addEventListener("click", function() {
   if (busy || catalogLoading) return;
-  if (!document.getElementById("includeExtensions").checked) {
-    document.getElementById("includeExtensions").checked = true;
-    saveWorkbenchControlsToPrefs();
-  }
   visibleExtList.forEach(function(e) {
     if (!e.can_migrate) return;
     if (selectedExtIds.has(e.ext_key)) selectedExtIds.delete(e.ext_key);
     else selectedExtIds.add(e.ext_key);
   });
+  const incEl = document.getElementById("includeExtensions");
+  if (incEl && !incEl.checked && selectedExtIds.size > 0) {
+    incEl.checked = true;
+    saveWorkbenchControlsToPrefs();
+  }
   renderExtensionsTable();
+});
+document.getElementById("btnCollapseAllExts").addEventListener("click", function() {
+  if (busy || catalogLoading) return;
+  if (!expandedExtIds.size) return;
+  expandedExtIds.clear();
+  renderExtensionsTable();
+});
+document.getElementById("geekProfSelectAllBtn").addEventListener("click", function() {
+  applySourceProfilesBatchAction("all");
+});
+document.getElementById("geekProfInvertBtn").addEventListener("click", function() {
+  applySourceProfilesBatchAction("invert");
+});
+document.getElementById("geekProfClearBtn").addEventListener("click", function() {
+  applySourceProfilesBatchAction("none");
 });
 document.getElementById("extMasterCheck").addEventListener("change", function(e) {
   if (busy || catalogLoading) return;
@@ -25307,6 +26151,15 @@ document.addEventListener("keydown", function(e) {
     document.getElementById("extSearch").blur();
     lastClickedExtIdx = -1;
     renderExtensionsTable();
+  } else if (e.key === "Escape" && activeUiMode === "geek" && tag !== "INPUT" && tag !== "SELECT" && tag !== "TEXTAREA") {
+    const rp = document.getElementById("reportPanel");
+    const dr = document.getElementById("mappingDrawer");
+    if (rp && !rp.hidden) {
+      rp.hidden = true;
+    } else if (dr && !dr.hidden) {
+      dr.hidden = true;
+      syncMappingDrawerToggle();
+    }
   }
 });
 
@@ -25315,7 +26168,7 @@ document.getElementById("btnImport").addEventListener("click", function() { exec
 document.getElementById("btnRollback").addEventListener("click", handleRollbackClick);
 
 document.getElementById("swapBrowsersBtn").addEventListener("click", async function() {
-  if (busy || catalogLoading) return;
+  if (busy) return;
   const baseSrcId = desiredSourceId || currentSourceId;
   const prevSrc = (loadedBundleData || baseSrcId === "__bundle__") ? lastLocalSourceId : baseSrcId;
   const prevTgt = desiredTargetId || currentTargetId;
@@ -25358,6 +26211,7 @@ document.getElementById("swapBrowsersBtn").addEventListener("click", async funct
     resetTargetProfiles: true,
     clearOnFailure: true
   });
+  if (ok === "superseded") return;
   if (ok) {
     if (isPersistableBrowserId(prevTgt)) {
       lastLocalSourceId = prevTgt;
@@ -25380,11 +26234,11 @@ document.getElementById("swapBrowsersBtn").addEventListener("click", async funct
   }
 });
 document.getElementById("loadBundleBtn").addEventListener("click", function() {
-  if (busy || catalogLoading) return;
+  if (busy) return;
   document.getElementById("bundleFileInput").click();
 });
 document.getElementById("clearBundleBtn").addEventListener("click", async function() {
-  if (busy || catalogLoading) return;
+  if (busy) return;
   const prevSnap = [loadedBundleData, loadedBundleName, currentSourceId, currentSourceName, desiredSourceId, initializedSelection, initializedExtSelection, (document.getElementById("sourceBrowser") || {}).value || "", (document.getElementById("clearBundleBtn") || {}).hidden];
   loadedBundleData = null;
   loadedBundleName = "";
@@ -25409,6 +26263,7 @@ document.getElementById("clearBundleBtn").addEventListener("click", async functi
     profilesPlaceholder: L("正在读取本地浏览器配置…", "Reading local browser profiles…"),
     clearOnFailure: true
   });
+  if (ok === "superseded") return;
   if (ok) {
     if ((restoredSrc && isPersistableBrowserId(restoredSrc)) || (keepTgt && isPersistableBrowserId(keepTgt))) {
       writeSavedBrowserRoute(restoredSrc || "", keepTgt || "", restoredSrc ? restoredLabel : "", currentTargetName);
@@ -25499,6 +26354,7 @@ document.getElementById("bundleFileInput").addEventListener("change", function(e
         resetProfilesStrip: false,
         clearOnFailure: false
       });
+      if (ok === "superseded") return;
       if (ok) {
         showNotice("ok", L("已加载会话文件: " + f.name, "Loaded session bundle: " + f.name));
       } else {
@@ -25738,7 +26594,8 @@ async function bootWorkbench() {
       await refreshAll(st.target_profile || null, st.source_browser || undefined, st.target_browser || undefined, {
         reason: L("后台任务已完成，正在读取最新目录状态…", "Task finished — reading updated catalog status…"),
         badgeText: L("正在同步结果…", "Syncing result…"),
-        keepNotice: true
+        keepNotice: true,
+        forceFullCatalog: true
       });
       if (st.kind === "import" && st.report) {
         const tName = st.target_name || currentTargetName;
@@ -25756,7 +26613,7 @@ async function bootWorkbench() {
       } else if (st.kind === "rollback") {
         const tName = st.target_name || currentTargetName;
         const rbNote = st.target_relaunched ? L("（已自动重启 " + tName + "）", " (" + tName + " relaunched)") : "";
-        lastWizardOutcome = { kind: "rollback", restoredFrom: st.restored_from || "", targetRelaunched: Boolean(st.target_relaunched), targetName: tName };
+        lastWizardOutcome = Object.assign({ kind: "rollback", restoredFrom: st.restored_from || "", targetRelaunched: Boolean(st.target_relaunched) }, currentOutcomeRouteSnapshot(tName));
         wizardStep = 4;
         showNotice("ok", L("已无损恢复至最近备份: ", "Restored from backup: ") + (st.restored_from || "") + rbNote);
         syncWizardUi();
@@ -25799,6 +26656,9 @@ function setUiMode(nextMode, skipSave) {
   }
   if (!skipSave) saveWorkbenchUiModeToPrefs(activeUiMode);
   syncWizardUi();
+  if (!isWiz && !busy && (currentSourceBrowsers.length > 0 || loadedBundleData || catalogLoading)) {
+    ensureCatalogLoadedOnDemand();
+  }
 }
 
 function getWizardSelectionStats() {
@@ -25856,21 +26716,45 @@ function getWizardSelectionStats() {
 function setWizardStep(targetStep) {
   const n = Math.max(1, Math.min(4, Number(targetStep) || 1));
   if (busy) return;
+  if (n === 1) {
+    if (catalogLoading && wizardStep >= 2 && !currentOpDeferCatalog) {
+      abortActiveCatalogFetch();
+      const cancelSeq = ++catalogOpSeq;
+      endCatalogLoading(cancelSeq);
+    }
+    if (wizardStep === 4 && lastNoticeKind === "ok") showNotice("", "");
+    wizardStep = 1;
+    syncWizardUi();
+    return;
+  }
   const st = getWizardSelectionStats();
-  if (n >= 2 && !catalogLoading && currentScanRows.length > 0 && st.checkedProfs.length === 0) {
+  if (!catalogLoading && currentScanRows.length > 0 && st.checkedProfs.length === 0) {
     showNotice("warn", L("请先在第 1 步勾选至少一个要搬出的账号分身。", "Please select at least one source profile in Step 1 first."));
     wizardStep = 1;
     syncWizardUi();
     return;
   }
-  if (n >= 3 && n !== 4 && !catalogLoading && !st.hasWork) {
+  if (n === 2 || (n === 3 && !isCatalogUpToDate())) {
+    if (wizardStep === 4 && lastNoticeKind === "ok") showNotice("", "");
+    wizardStep = 2;
+    syncWizardUi();
+    if (!isCatalogUpToDate()) {
+      ensureCatalogLoadedOnDemand();
+    }
+    return;
+  }
+  if (n === 3 && !catalogLoading && !st.hasWork) {
     showNotice("warn", L("请至少选择一项要搬家的内容（如网站免登录账号、浏览器插件或未关闭网页）。", "Please select at least one item to migrate (website logins, extensions, or open tabs)."));
     wizardStep = 2;
     syncWizardUi();
     return;
   }
+  if (wizardStep === 4 && n < 4 && lastNoticeKind === "ok") showNotice("", "");
   wizardStep = n;
   syncWizardUi();
+  if (n === 4 && !lastWizardOutcome && !isCatalogUpToDate()) {
+    ensureCatalogLoadedOnDemand();
+  }
 }
 function renderWizardStep1(st) {
   const srcListEl = document.getElementById("wizSourceBrowserList");
@@ -25891,8 +26775,10 @@ function renderWizardStep1(st) {
   const swapBtn = document.getElementById("wizSwapBtn");
   if (!srcListEl || !tgtListEl) return;
 
-  const isLocked = Boolean(busy || catalogLoading);
-  if (swapBtn) swapBtn.disabled = isLocked || (!currentTargetId);
+  const isMutating = Boolean(busy);
+  const activeSrcId = loadedBundleData ? "__bundle__" : (desiredSourceId || currentSourceId || "");
+  const activeTgtId = desiredTargetId || currentTargetId || "";
+  if (swapBtn) swapBtn.disabled = isMutating || (!activeTgtId);
   if (bdlBar) bdlBar.classList.toggle("is-active", Boolean(loadedBundleData));
   if (bdlTxt) {
     bdlTxt.textContent = loadedBundleData
@@ -25901,15 +26787,13 @@ function renderWizardStep1(st) {
   }
   if (bdlLoadBtn) {
     bdlLoadBtn.hidden = Boolean(loadedBundleData);
-    bdlLoadBtn.disabled = isLocked;
+    bdlLoadBtn.disabled = isMutating;
   }
   if (bdlClearBtn) {
     bdlClearBtn.hidden = !loadedBundleData;
-    bdlClearBtn.disabled = isLocked;
+    bdlClearBtn.disabled = isMutating;
   }
 
-  const activeSrcId = loadedBundleData ? "__bundle__" : (desiredSourceId || currentSourceId || "");
-  const activeTgtId = desiredTargetId || currentTargetId || "";
   if (srcMetaEl) {
     srcMetaEl.textContent = loadedBundleData
       ? L("已选本地备份文件", "Local backup selected")
@@ -25918,7 +26802,8 @@ function renderWizardStep1(st) {
           : L("正在检测…", "Detecting…"));
   }
   if (tgtMetaEl) {
-    if (catalogLoading) tgtMetaEl.textContent = L("正在检测状态…", "Checking status…");
+    const tgtMatchesCurrent = (!activeTgtId || activeTgtId === currentTargetId);
+    if (catalogLoading && (!tgtMatchesCurrent || !step1QuietScan)) tgtMetaEl.textContent = L("正在检测状态…", "Checking status…");
     else if (currentTargetRunning) tgtMetaEl.textContent = currentTargetName + L(" 正在运行", " Running");
     else if (currentTargetName) tgtMetaEl.textContent = currentTargetName + L(" 当前未运行", " Closed");
     else tgtMetaEl.textContent = L("正在检测…", "Detecting…");
@@ -25930,7 +26815,7 @@ function renderWizardStep1(st) {
     const srcHtml = [];
     if (loadedBundleData) {
       srcHtml.push(
-        '<button type="button" class="wiz-browser-btn is-selected" data-wiz-src="__bundle__"' + (isLocked ? " disabled" : "") + '>' +
+        '<button type="button" class="wiz-browser-btn is-selected" data-wiz-src="__bundle__"' + (isMutating ? " disabled" : "") + '>' +
           '<span class="wiz-browser-left"><span class="wiz-radio-dot"></span>' +
           '<img class="wiz-app-icon" src="' + esc(browserIconUrl("__bundle__")) + '" alt="" aria-hidden="true">' +
           '<span class="wiz-bname-wrap"><span class="wiz-bname">' + L("备份文件：", "Backup: ") + esc(loadedBundleName || L("会话包", "Bundle")) + '</span>' +
@@ -25940,13 +26825,13 @@ function renderWizardStep1(st) {
     }
     currentSourceBrowsers.forEach(function(item) {
       const isSel = (!loadedBundleData && item.id === activeSrcId);
-      const fam = item.engine === "gecko" ? L("Gecko 内核", "Gecko Engine") : L("Chromium 内核", "Chromium Engine");
+      const fam = item.engine === "gecko" ? L("Gecko 内核", "Gecko") : L("Chromium 内核", "Chromium");
       const isViewer = Boolean(currentViewerId && item.id === currentViewerId);
       const rightTag = isSel
         ? '<span class="wiz-pill is-accent">' + L("已选搬出", "Selected") + '</span>'
         : (isViewer ? '<span class="wiz-pill is-muted">' + L("当前浏览本页", "This Window") + '</span>' : '');
       srcHtml.push(
-        '<button type="button" class="wiz-browser-btn' + (isSel ? " is-selected" : "") + '" data-wiz-src="' + esc(item.id) + '"' + (isLocked ? " disabled" : "") + '>' +
+        '<button type="button" class="wiz-browser-btn' + (isSel ? " is-selected" : "") + '" data-wiz-src="' + esc(item.id) + '"' + (isMutating ? " disabled" : "") + '>' +
           '<span class="wiz-browser-left"><span class="wiz-radio-dot"></span>' +
           '<img class="wiz-app-icon" src="' + esc(browserIconUrl(item.id)) + '" alt="" aria-hidden="true">' +
           '<span class="wiz-bname-wrap"><span class="wiz-bname">' + esc(item.name) + '</span>' +
@@ -25963,18 +26848,22 @@ function renderWizardStep1(st) {
     const tgtHtml = [];
     currentTargetBrowsers.forEach(function(item) {
       const isSel = (item.id === activeTgtId);
-      const fam = item.engine === "gecko" ? L("Gecko 内核", "Gecko Engine") : L("Chromium 内核", "Chromium Engine");
+      const fam = item.engine === "gecko" ? L("Gecko 内核", "Gecko") : L("Chromium 内核", "Chromium");
       const isViewer = Boolean(currentViewerId && item.id === currentViewerId);
       let pillHtml = "";
       if (isSel) {
-        pillHtml = currentTargetRunning
-          ? '<span class="wiz-pill is-warn">' + L("运行中（自动重启）", "Running (Auto-Relaunch)") + '</span>'
-          : '<span class="wiz-pill is-ok">' + L("未运行，可直接搬入", "Closed · Ready") + '</span>';
+        if (catalogLoading && item.id !== currentTargetId) {
+          pillHtml = '<span class="wiz-pill is-muted">' + L("已选搬入", "Selected") + '</span>';
+        } else {
+          pillHtml = currentTargetRunning
+            ? '<span class="wiz-pill is-warn">' + L("运行中（自动重启）", "Running (Auto-Relaunch)") + '</span>'
+            : '<span class="wiz-pill is-ok">' + L("未运行，可直接搬入", "Closed · Ready") + '</span>';
+        }
       } else if (isViewer) {
         pillHtml = '<span class="wiz-pill is-muted">' + L("当前浏览本页", "This Window") + '</span>';
       }
       tgtHtml.push(
-        '<button type="button" class="wiz-browser-btn' + (isSel ? " is-selected" : "") + '" data-wiz-tgt="' + esc(item.id) + '"' + (isLocked ? " disabled" : "") + '>' +
+        '<button type="button" class="wiz-browser-btn' + (isSel ? " is-selected" : "") + '" data-wiz-tgt="' + esc(item.id) + '"' + (isMutating ? " disabled" : "") + '>' +
           '<span class="wiz-browser-left"><span class="wiz-radio-dot"></span>' +
           '<img class="wiz-app-icon" src="' + esc(browserIconUrl(item.id)) + '" alt="" aria-hidden="true">' +
           '<span class="wiz-bname-wrap"><span class="wiz-bname">' + esc(item.name) + '</span>' +
@@ -25986,8 +26875,9 @@ function renderWizardStep1(st) {
   }
 
   if (srcProfBox && srcProfHint && srcProfList) {
-    if (catalogLoading && catalogLoadingLocksProfiles) {
-      srcProfHint.textContent = L("正在扫描账号资料…", "Scanning profiles…");
+    const switchingSrcPending = Boolean(catalogLoading && !loadedBundleData && activeSrcId && activeSrcId !== currentSourceId);
+    if (switchingSrcPending || (catalogLoading && !currentScanRows.length)) {
+      srcProfHint.textContent = L("正在匹配账号资料…", "Matching profiles…");
       srcProfList.hidden = true;
     } else if (!currentScanRows.length) {
       srcProfHint.textContent = L("当前来源下未检测到可用账号资料", "No source profiles found");
@@ -25995,10 +26885,15 @@ function renderWizardStep1(st) {
     } else if (currentScanRows.length === 1) {
       const onlyRow = currentScanRows[0];
       const oName = onlyRow.display_name || onlyRow.dir_name;
-      srcProfHint.textContent = L(
-        "已自动关联默认资料「" + oName + "」（含 " + (onlyRow.total_rows || 0) + " 条登录记录）",
-        "Auto-selected default profile \"" + oName + "\" (" + (onlyRow.total_rows || 0) + " records)"
-      );
+      srcProfHint.textContent = onlyRow.counts_deferred
+        ? L(
+            "已自动关联默认资料「" + oName + "」（点击下一步按需读取内容）",
+            "Auto-selected default profile \"" + oName + "\" (content read on Next)"
+          )
+        : L(
+            "已自动关联默认资料「" + oName + "」（含 " + (onlyRow.total_rows || 0) + " 条登录记录）",
+            "Auto-selected default profile \"" + oName + "\" (" + (onlyRow.total_rows || 0) + " records)"
+          );
       srcProfList.hidden = true;
     } else {
       const checkedSet = new Set(st.checkedProfs);
@@ -26009,18 +26904,22 @@ function renderWizardStep1(st) {
       srcProfList.hidden = false;
       srcProfList.innerHTML = currentScanRows.map(function(r) {
         const ck = checkedSet.has(r.dir_name);
+        const mSpan = r.counts_deferred
+          ? ""
+          : ('<span class="prof-metrics">' + (r.total_rows || 0) + L(" 记录", " items") + '</span>');
         return '<label class="prof-chip' + (ck ? " is-checked" : "") + '">' +
-          '<input type="checkbox" data-wiz-prof="' + esc(r.dir_name) + '"' + (ck ? " checked" : "") + (isLocked ? " disabled" : "") + '>' +
+          '<input type="checkbox" data-wiz-prof="' + esc(r.dir_name) + '"' + (ck ? " checked" : "") + (isMutating ? " disabled" : "") + '>' +
           '<span class="prof-name">' + esc(r.display_name || r.dir_name) + '</span>' +
-          '<span class="prof-metrics">' + (r.total_rows || 0) + L(" 记录", " items") + '</span></label>';
+          mSpan + '</label>';
       }).join("");
     }
   }
 
   if (tgtProfBox && tgtProfHint && tgtProfField && tgtProfSel) {
     const zVal = (document.getElementById("zenProfile") || {}).value || currentSelectedZenPath || "";
-    if (!currentZenProfiles.length) {
-      tgtProfHint.textContent = catalogLoading ? L("正在读取新浏览器资料…", "Loading target profiles…") : L("未检测到新浏览器资料", "No target profiles found");
+    const switchingTgtPending = Boolean(catalogLoading && activeTgtId && activeTgtId !== currentTargetId);
+    if (switchingTgtPending || !currentZenProfiles.length) {
+      tgtProfHint.textContent = (catalogLoading || switchingTgtPending) ? L("正在匹配新浏览器资料…", "Matching target profiles…") : L("未检测到新浏览器资料", "No target profiles found");
       tgtProfField.hidden = true;
     } else if (currentZenProfiles.length === 1) {
       tgtProfHint.textContent = L("将自动搬入默认资料「" + currentZenProfiles[0].name + "」", "Auto-targeting default profile \"" + currentZenProfiles[0].name + "\"");
@@ -26028,7 +26927,7 @@ function renderWizardStep1(st) {
     } else {
       tgtProfHint.textContent = L("检测到新浏览器有多个账号分身，请选择要搬入哪一个：", "Multiple target profiles found — choose destination:");
       tgtProfField.hidden = false;
-      tgtProfSel.disabled = isLocked;
+      tgtProfSel.disabled = isMutating;
       tgtProfSel.innerHTML = currentZenProfiles.map(function(zp) {
         const isSel = (zp.path === zVal);
         return '<option value="' + esc(zp.path) + '"' + (isSel ? " selected" : "") + '>' +
@@ -26036,6 +26935,7 @@ function renderWizardStep1(st) {
       }).join("");
     }
   }
+  syncProfileQuickActions();
 }
 function renderWizardStep2(st) {
   const sitesCard = document.getElementById("wizCatSitesCard");
@@ -26056,7 +26956,9 @@ function renderWizardStep2(st) {
   const tabExts = document.getElementById("wizPickerTabExts");
   const searchIn = document.getElementById("wizPickerSearch");
   const searchClr = document.getElementById("wizPickerSearchClearBtn");
+  const sortSel = document.getElementById("wizPickerSort");
   const selAllBtn = document.getElementById("wizPickerSelectAllBtn");
+  const invBtn = document.getElementById("wizPickerInvertBtn");
   const clrAllBtn = document.getElementById("wizPickerClearBtn");
   const listEl = document.getElementById("wizPickerList");
   if (!listEl || !sitesCheck) return;
@@ -26071,7 +26973,7 @@ function renderWizardStep2(st) {
     sitesBadge.className = "wiz-pill" + (sitesActive ? " is-ok" : "");
     sitesBadge.textContent = st.usableSites > 0
       ? L("已选 " + st.selSites + " / " + st.usableSites + " 个网站", st.selSites + " / " + st.usableSites + " sites selected")
-      : L("未检测到可搬网站", "No sites detected");
+      : (catalogLoading ? L("正在按需读取…", "Reading…") : L("未检测到可搬网站", "No sites detected"));
   }
   const isAllSites = (st.usableSites > 0 && st.selSites === st.usableSites);
   const isAuthOnly = (!isAllSites && st.authSites > 0 && st.selSites === st.selAuthSites && st.selAuthSites === st.authSites);
@@ -26093,7 +26995,7 @@ function renderWizardStep2(st) {
       ? (st.incExt
           ? L("已选 " + st.selExts + " / " + st.migExtsTotal + " 个插件", st.selExts + " / " + st.migExtsTotal + " extensions")
           : L("不搬迁插件", "Skipped"))
-      : L("当前无可搬插件", "No extensions");
+      : (catalogLoading ? L("正在按需读取…", "Reading…") : L("当前无可搬插件", "No extensions"));
   }
 
   const tabsActive = Boolean(st.incTabs && st.openTabs > 0);
@@ -26111,6 +27013,8 @@ function renderWizardStep2(st) {
             "Will move " + st.openTabs + " tabs" + (st.pinnedTabs > 0 ? (" (" + st.pinnedTabs + " pinned)") : "")
           )
         : L("共 " + st.openTabs + " 个网页（未勾选）", st.openTabs + " open tabs (off)");
+    } else if (catalogLoading && scanCountsDeferred) {
+      tabsBadge.textContent = L("正在按需读取…", "Reading…");
     } else {
       tabsBadge.textContent = st.incTabs ? L("已开启（当前 0 个网页）", "Enabled (0 open tabs)") : L("默认不替换", "Not selected");
     }
@@ -26127,15 +27031,40 @@ function renderWizardStep2(st) {
   }
   if (inspSitesBtn) inspSitesBtn.classList.toggle("is-active", !isExtPicker);
   if (inspExtsBtn) inspExtsBtn.classList.toggle("is-active", isExtPicker);
-  if (selAllBtn) selAllBtn.disabled = isLocked;
-  if (clrAllBtn) clrAllBtn.disabled = isLocked;
   const q = String((searchIn && searchIn.value) || "").trim().toLowerCase();
   if (searchIn) {
     searchIn.placeholder = isExtPicker
-      ? L("输入插件名称查找（如 uBlock、Violentmonkey）…", "Search extension name (e.g. uBlock, Violentmonkey)…")
-      : L("输入网站名称快速查找（如 github、bilibili）…", "Search website domain (e.g. github, google)…");
+      ? L("搜索插件名称（如 uBlock）…", "Filter extensions (e.g. uBlock)…")
+      : L("搜索网站域名（如 github、bilibili）…", "Filter domains (e.g. github)…");
   }
   if (searchClr) searchClr.hidden = (q.length === 0);
+  const activeSiteSort = ((document.getElementById("siteSort") || {}).value) || "recommended";
+  const activeExtSort = ((document.getElementById("extSort") || {}).value) || "recommended";
+  if (sortSel) {
+    sortSel.disabled = Boolean(busy);
+    const curModeSort = isExtPicker ? activeExtSort : activeSiteSort;
+    const sortDefs = isExtPicker
+      ? [
+          ["recommended", L("排序: 含配置优先", "Sort: Recommended")],
+          ["alpha", L("排序: 名称 A → Z", "Sort: Name A → Z")],
+          ["alpha_desc", L("排序: 名称 Z → A", "Sort: Name Z → A")],
+          ["config", L("排序: 配置项数量", "Sort: Config Keys")],
+          ["idb", L("排序: 脚本 / 样式", "Sort: Scripts / Styles")]
+        ]
+      : [
+          ["recommended", L("排序: 已登录优先", "Sort: Signed-in First")],
+          ["alpha", L("排序: 域名 A → Z", "Sort: Domain A → Z")],
+          ["alpha_desc", L("排序: 域名 Z → A", "Sort: Domain Z → A")],
+          ["recent", L("排序: 最近活跃", "Sort: Recently Active")],
+          ["count", L("排序: Cookie 数量", "Sort: Cookie Count")],
+          ["ls", L("排序: 本地存储键数", "Sort: Local Storage Keys")]
+        ];
+    sortSel.innerHTML = sortDefs.map(function(pair) {
+      return '<option value="' + esc(pair[0]) + '"' + (pair[0] === curModeSort ? " selected" : "") + '>' + esc(pair[1]) + '</option>';
+    }).join("");
+    sortSel.value = curModeSort;
+    syncSelectTitle(sortSel);
+  }
 
   if (!isExtPicker) {
     const hideTrk = document.getElementById("hideTrackers").checked;
@@ -26147,14 +27076,20 @@ function renderWizardStep2(st) {
              (s.hosts || []).some(function(h) { return h.toLowerCase().indexOf(q) !== -1; });
     });
     rows.sort(function(a, b) {
-      if (a.has_auth_signal !== b.has_auth_signal) return a.has_auth_signal ? -1 : 1;
-      return (usableCountsForSite(b).total - usableCountsForSite(a).total) || a.base_domain.localeCompare(b.base_domain);
+      return compareSiteEntries(a, b, activeSiteSort);
     });
+    wizVisibleSiteRows = rows;
+    if (lastClickedWizSiteIdx >= rows.length) lastClickedWizSiteIdx = -1;
+    const visTotal = rows.length;
+    const visSel = rows.filter(function(s) { return selectedDomains.has(s.base_domain); }).length;
+    if (selAllBtn) selAllBtn.disabled = isLocked || visTotal === 0 || visSel === visTotal;
+    if (invBtn) invBtn.disabled = isLocked || visTotal === 0;
+    if (clrAllBtn) clrAllBtn.disabled = isLocked || visSel === 0;
     if (!rows.length) {
       listEl.innerHTML = '<div class="empty-state" style="padding:20px 10px;">' +
         (q ? L("没有找到匹配的网站", "No matching websites found") : (catalogLoading ? L("正在扫描已登录网站…", "Scanning saved websites…") : L("当前来源没有可搬迁的网站记录", "No migratable website sessions found"))) + '</div>';
     } else {
-      listEl.innerHTML = rows.map(function(s) {
+      listEl.innerHTML = rows.map(function(s, idx) {
         const ck = selectedDomains.has(s.base_domain);
         const subCnt = (s.hosts || []).length;
         const authTag = s.has_auth_signal ? ('<span class="wiz-pill is-ok">' + L("已登录", "Logged in") + '</span>') : '';
@@ -26162,7 +27097,7 @@ function renderWizardStep2(st) {
           ? ('<span class="wiz-pill">' + L("新浏览器未登录", "New on target") + '</span>')
           : ('<span class="wiz-pill is-muted">' + L("已有旧记录", "Exists on target") + '</span>');
         return '<label class="wiz-item-row' + (ck ? " is-checked" : "") + '">' +
-          '<span class="wiz-item-left"><input type="checkbox" data-wiz-domain="' + esc(s.base_domain) + '"' + (ck ? " checked" : "") + (isLocked ? " disabled" : "") + '>' +
+          '<span class="wiz-item-left"><input type="checkbox" data-wiz-idx="' + idx + '" data-wiz-domain="' + esc(s.base_domain) + '"' + (ck ? " checked" : "") + (isLocked ? " disabled" : "") + '>' +
           '<span class="wiz-item-name mono">' + esc(s.base_domain) + '</span>' +
           (subCnt > 1 ? ('<span class="wiz-item-sub">' + subCnt + L(" 子站", " hosts") + '</span>') : '') + '</span>' +
           '<span class="wiz-item-tags">' + authTag + tgtTag + '</span></label>';
@@ -26173,11 +27108,22 @@ function renderWizardStep2(st) {
       if (!q) return true;
       return (e.name || "").toLowerCase().indexOf(q) !== -1 || (e.source_id || "").toLowerCase().indexOf(q) !== -1;
     });
+    extRows.sort(function(a, b) {
+      return compareExtEntries(a, b, activeExtSort);
+    });
+    wizVisibleExtRows = extRows;
+    if (lastClickedWizExtIdx >= extRows.length) lastClickedWizExtIdx = -1;
+    const migRows = extRows.filter(function(e) { return e.can_migrate; });
+    const visTotal = migRows.length;
+    const visSel = st.incExt ? migRows.filter(function(e) { return selectedExtIds.has(e.ext_key); }).length : 0;
+    if (selAllBtn) selAllBtn.disabled = isLocked || visTotal === 0 || visSel === visTotal;
+    if (invBtn) invBtn.disabled = isLocked || visTotal === 0;
+    if (clrAllBtn) clrAllBtn.disabled = isLocked || visSel === 0;
     if (!extRows.length) {
       listEl.innerHTML = '<div class="empty-state" style="padding:20px 10px;">' +
         (q ? L("没有找到匹配的插件", "No matching extensions found") : (catalogLoading ? L("正在扫描浏览器插件…", "Scanning extensions…") : L("当前来源未安装可识别插件", "No installed extensions detected"))) + '</div>';
     } else {
-      listEl.innerHTML = extRows.map(function(e) {
+      listEl.innerHTML = extRows.map(function(e, idx) {
         const ck = Boolean(st.incExt && e.can_migrate && selectedExtIds.has(e.ext_key));
         let tags = "";
         if (!e.can_migrate) {
@@ -26188,7 +27134,7 @@ function renderWizardStep2(st) {
           tags += e.target_installed ? ('<span class="wiz-pill">' + L("同步设置", "Sync config") + '</span>') : ('<span class="wiz-pill">' + L("自动补装", "Auto-install") + '</span>');
         }
         return '<label class="wiz-item-row' + (ck ? " is-checked" : "") + (!e.can_migrate ? " is-disabled" : "") + '">' +
-          '<span class="wiz-item-left"><input type="checkbox" data-wiz-ext="' + esc(e.ext_key) + '"' + (ck ? " checked" : "") + ((isLocked || !e.can_migrate) ? " disabled" : "") + '>' +
+          '<span class="wiz-item-left"><input type="checkbox" data-wiz-idx="' + idx + '" data-wiz-ext="' + esc(e.ext_key) + '"' + (ck ? " checked" : "") + ((isLocked || !e.can_migrate) ? " disabled" : "") + '>' +
           '<span class="wiz-item-name">' + esc(e.name) + '</span>' +
           (e.version ? ('<span class="wiz-item-sub mono">v' + esc(e.version) + '</span>') : '') + '</span>' +
           '<span class="wiz-item-tags">' + tags + '</span></label>';
@@ -26275,6 +27221,29 @@ function renderWizardStep3(st) {
   }
 }
 
+function wizMetricCardHtml(label, tagText, isActive, dotKind, valText, subText) {
+  const dotCls = dotKind === "ok" ? " is-ok" : (dotKind === "warn" ? " is-warn" : "");
+  const dotHtml = dotKind ? ('<span class="status-dot' + dotCls + '"></span>') : '';
+  return '<div class="wiz-done-stat">' +
+    '<div class="wiz-done-stat-head">' +
+      '<span class="wiz-done-stat-lbl">' + esc(label) + '</span>' +
+      '<span class="wiz-done-stat-tag' + (isActive ? " is-active" : "") + '">' + dotHtml + esc(tagText) + '</span>' +
+    '</div>' +
+    '<div class="wiz-done-stat-val">' + esc(valText) + '</div>' +
+    '<div class="wiz-done-stat-sub">' + esc(subText) + '</div>' +
+  '</div>';
+}
+
+function wizVerifyNoteHtml(svgInner, titleText, descText) {
+  return '<div class="wiz-verify-card">' +
+    '<span class="wiz-verify-icon" aria-hidden="true"><svg class="svg-icon svg-xs" viewBox="0 0 16 16">' + svgInner + '</svg></span>' +
+    '<div class="wiz-verify-body">' +
+      '<div class="wiz-verify-title">' + esc(titleText) + '</div>' +
+      '<div class="wiz-verify-desc">' + esc(descText) + '</div>' +
+    '</div>' +
+  '</div>';
+}
+
 function renderWizardStep4(st) {
   const runBox = document.getElementById("wizStateRunning");
   const runTitle = document.getElementById("wizRunningTitle");
@@ -26286,13 +27255,21 @@ function renderWizardStep4(st) {
   const readyUndo = document.getElementById("wizReadyUndoBtn");
   const doneBox = document.getElementById("wizStateDone");
   const banner = document.getElementById("wizDoneBanner");
+  const srcIcon = document.getElementById("wizDoneSourceIcon");
   const doneIcon = document.getElementById("wizDoneTargetIcon");
+  const badgeDot = document.getElementById("wizDoneBadgeDot");
+  const statusPill = document.getElementById("wizDoneStatusPill");
+  const statusDot = document.getElementById("wizDoneStatusDot");
+  const statusTxt = document.getElementById("wizDoneStatusText");
+  const routeMeta = document.getElementById("wizDoneRouteMeta");
   const doneTitle = document.getElementById("wizDoneTitle");
   const doneSub = document.getElementById("wizDoneSubtitle");
+  const assureTxt = document.getElementById("wizDoneAssuranceText");
   const metricsEl = document.getElementById("wizDoneMetrics");
   const guideBox = document.getElementById("wizExtGuideBox");
   const guideDesc = document.getElementById("wizExtGuideDesc");
   const guideBtn = document.getElementById("wizOpenExtGuideBtn");
+  const verifyNotes = document.getElementById("wizDoneVerifyNotes");
   const dryToReal = document.getElementById("wizDryToRealBtn");
   const openBtn = document.getElementById("wizOpenTargetBtn");
   const openSpin = document.getElementById("wizSpinOpenTgt");
@@ -26308,7 +27285,10 @@ function renderWizardStep4(st) {
   if (openSpin) openSpin.hidden = (spinMode !== "open_target");
   if (undoSpin) undoSpin.hidden = (spinMode !== "rollback");
 
-  if (doneIcon) doneIcon.setAttribute("src", browserIconUrl(desiredTargetId || currentTargetId || "custom"));
+  const defSrcId = loadedBundleData ? "__bundle__" : (desiredSourceId || currentSourceId || "custom");
+  const defTgtId = desiredTargetId || currentTargetId || "custom";
+  if (srcIcon) srcIcon.setAttribute("src", browserIconUrl((lastWizardOutcome && lastWizardOutcome.sourceId) || defSrcId));
+  if (doneIcon) doneIcon.setAttribute("src", browserIconUrl((lastWizardOutcome && lastWizardOutcome.targetId) || defTgtId));
   if (busy && (spinMode === "import" || spinMode === "dry" || spinMode === "rollback" || spinMode === "none")) {
     runBox.hidden = false;
     readyBox.hidden = true;
@@ -26347,20 +27327,44 @@ function renderWizardStep4(st) {
   readyBox.hidden = true;
   doneBox.hidden = false;
   const out = lastWizardOutcome;
+  const sName = out.isBundleSource
+    ? L("会话包：" + (out.sourceName || "本地备份"), "Bundle: " + (out.sourceName || "Backup"))
+    : (out.sourceName || currentSourceName || L("旧浏览器", "Source Browser"));
   const tName = out.targetName || currentTargetName || L("新浏览器", "Target Browser");
+  const pName = out.targetProfileName || "";
+  if (routeMeta) {
+    routeMeta.textContent = sName + " → " + tName + (pName ? L(" · 账号：" + pName, " · Profile: " + pName) : "");
+  }
+  if (statusPill) statusPill.hidden = false;
+
   if (out.kind === "rollback") {
     if (banner) banner.className = "wiz-done-banner";
-    if (doneTitle) doneTitle.textContent = L("已无损恢复原状！「" + tName + "」已回到搬家前的状态", "Rollback Restored! \"" + tName + "\" reverted to its pre-migration state");
+    if (badgeDot) {
+      badgeDot.className = "wiz-done-badge-dot";
+      badgeDot.innerHTML = '<svg class="svg-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>';
+    }
+    if (statusDot) statusDot.className = "status-dot is-ok";
+    if (statusTxt) statusTxt.textContent = L("已回滚恢复", "Backup Restored");
+    if (doneTitle) doneTitle.textContent = L("已无损恢复原状！「" + tName + "」已回到搬家前的状态", "Backup Restored · \"" + tName + "\" reverted to its pre-migration state");
     if (doneSub) {
       doneSub.textContent = L(
-        "还原点数据已全部恢复完成" + (out.targetRelaunched ? ("，并已为你自动重新打开 " + tName + "。") : "。"),
-        "All pre-migration snapshot files have been restored" + (out.targetRelaunched ? (" and " + tName + " was automatically relaunched.") : ".")
+        "本地还原点快照已完整回写并通过校验" + (out.targetRelaunched ? ("，并已自动重新打开 " + tName + "。") : "。"),
+        "All pre-migration snapshot files have been restored and verified" + (out.targetRelaunched ? (" (" + tName + " relaunched).") : ".")
       );
     }
+    if (assureTxt) assureTxt.textContent = L("已精确恢复至搬家前快照 · 旧浏览器毫发无损", "Restored to exact pre-migration snapshot · Source untouched");
     if (metricsEl) {
       metricsEl.innerHTML =
-        '<div class="wiz-done-stat"><div class="wiz-done-stat-lbl">' + L("恢复目标浏览器", "Restored Browser") + '</div><div class="wiz-done-stat-val">' + esc(tName) + '</div></div>' +
-        '<div class="wiz-done-stat"><div class="wiz-done-stat-lbl">' + L("旧浏览器状态", "Source Browser") + '</div><div class="wiz-done-stat-val">' + L("毫发无损（未做任何改动）", "Untouched (Read-only)") + '</div></div>';
+        wizMetricCardHtml(L("目标浏览器状态", "Target Browser"), L("已还原", "Restored"), true, "ok", tName, out.targetRelaunched ? L("已完成重启并加载还原后数据", "Relaunched with restored profile") : L("搬家前快照文件已完整覆盖还原", "Pre-migration profile files restored")) +
+        wizMetricCardHtml(L("旧浏览器状态", "Source Browser"), L("只读保护", "Read-only"), true, "ok", L("原封不动", "Untouched"), L("全程零写入，未登出任何账号", "Zero writes or sign-outs performed")) +
+        wizMetricCardHtml(L("快照完整性", "Snapshot Integrity"), L("已校验", "Verified"), true, "ok", L("SHA-256 校验通过", "SHA-256 Verified"), L("Cookie、存储与拓展配置均已对齐", "Cookies, storage & extensions restored")) +
+        wizMetricCardHtml(L("后续操作", "Next Action"), L("就绪", "Ready"), false, "", L("可随时重新搬家", "Ready to retry"), L("返回第 1 步可重新调整搬迁范围", "Adjust selection anytime in Step 1"));
+    }
+    if (verifyNotes) {
+      verifyNotes.innerHTML =
+        wizVerifyNoteHtml('<path d="M3 8a5 5 0 1 0 1.5-3.5M3 2.8v2.5h2.5"/>', L("目标环境已干净回退", "Clean Rollback Complete"), L("「" + tName + "」已精确回到本次搬家前的本地状态，无残留临时文件。", "\"" + tName + "\" is back to its exact state prior to this migration with zero leftover files.")) +
+        wizVerifyNoteHtml('<path d="M8 1.8l5.2 2v4.1c0 3.3-2.2 5.5-5.2 6.4-3-0.9-5.2-3.1-5.2-6.4V3.8L8 1.8Z"/>', L("旧浏览器数据零影响", "Source Data Intact"), L("「" + sName + "」中的所有登录账号、密码与浏览状态始终保持完好。", "All signed-in accounts and data in \"" + sName + "\" remain completely untouched.")) +
+        wizVerifyNoteHtml('<path d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"/>', L("可微调范围重新执行", "Re-run With Custom Scope"), L("如需只搬迁部分常用网站或改用仅补齐策略，可点击上方按钮重新开始。", "Click \"Back to Step 1\" above if you want to re-run with a smaller selection or different policy."));
     }
     if (guideBox) guideBox.hidden = true;
     if (dryToReal) dryToReal.hidden = true;
@@ -26369,7 +27373,10 @@ function renderWizardStep4(st) {
       openBtn.disabled = isLocked;
       if (openLbl) openLbl.textContent = (spinMode === "open_target") ? L("正在打开…", "Launching…") : L("打开 " + tName, "Launch " + tName);
     }
-    if (undoBtn) undoBtn.disabled = isLocked;
+    if (undoBtn) {
+      undoBtn.hidden = true;
+      undoBtn.disabled = isLocked;
+    }
     if (restartBtn) restartBtn.disabled = isLocked;
     if (techDetails) techDetails.hidden = true;
     return;
@@ -26379,38 +27386,104 @@ function renderWizardStep4(st) {
   const tot = rep.totals || {};
   const isDry = (out.kind === "dry" || Boolean(rep.dry_run));
   if (banner) banner.className = "wiz-done-banner" + (isDry ? " is-warn" : "");
+  if (badgeDot) {
+    badgeDot.className = "wiz-done-badge-dot" + (isDry ? " is-warn" : "");
+    badgeDot.innerHTML = isDry
+      ? '<svg class="svg-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 5.6v2.6l1.9 1.3"/></svg>'
+      : '<svg class="svg-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>';
+  }
+  if (statusDot) statusDot.className = "status-dot " + (isDry ? "is-warn" : "is-ok");
+  if (statusTxt) {
+    statusTxt.textContent = isDry
+      ? L("模拟检查通过", "Dry-Run Passed")
+      : L("已完成并校验", "Verified & Complete");
+  }
   if (doneTitle) {
     doneTitle.textContent = isDry
-      ? L("模拟试运行检查通过！未发现任何兼容问题", "Dry-Run Passed! Everything is compatible")
-      : L("搬家完成！所选数据已安全导入到「" + tName + "」", "Migration Complete! Data safely imported to \"" + tName + "\"");
+      ? L("模拟试运行检查通过 · 未发现任何兼容问题", "Dry-Run Passed · Everything is compatible")
+      : L("搬家完成 · 所选数据已安全写入「" + tName + "」", "Migration Complete · Data safely imported to \"" + tName + "\"");
   }
   if (doneSub) {
     doneSub.textContent = isDry
-      ? L("刚才仅做模拟检查，还没有改动新浏览器的任何文件。确认无误后点击下方「检查无误，立即正式开始搬家」即可完成导入。", "No target files were modified during this dry run. Click \"Start Real Migration Now\" below to write changes.")
+      ? L("刚才仅做只读模拟检查，尚未改动「" + tName + "」的任何本地文件。确认无误后点击下方按钮即可正式导入。", "No target files were modified during this dry run. Click \"Looks Good — Start Real Migration\" below to write changes.")
       : L(
-          "旧浏览器数据完好无损；新浏览器原有数据已自动保存在本地安全还原点中" + (rep.target_relaunched ? ("，并已自动为你重启 " + tName + "。") : "。"),
+          "旧浏览器数据完好无损；新浏览器写入前已自动保存在本地安全还原点中" + (rep.target_relaunched ? ("，并已自动为你重启 " + tName + "。") : "。"),
           "Source browser remains untouched, and a rollback snapshot was saved for \"" + tName + "\"" + (rep.target_relaunched ? " (automatically relaunched)." : ".")
         );
+  }
+  if (assureTxt) {
+    assureTxt.textContent = isDry
+      ? L("预演零写入 · 正式执行时自动创建还原点", "Zero files modified · Snapshot auto-created on real run")
+      : L("旧浏览器只读零改动 · 本地安全还原点已就绪", "Source read-only · Local safety snapshot verified");
   }
   if (metricsEl) {
     const ckAdded = (tot.added || 0) + (tot.updated || 0);
     const lsWritten = tot.ls_origins_written || 0;
+    const idbRecs = tot.idb_records_written || 0;
     const extDone = (tot.extensions_installed || 0) + (tot.extensions_updated || 0);
+    const extTotal = Math.max(out.extCount || 0, extDone);
+    const extKeys = (tot.ext_storage_keys_written || 0) + (tot.ext_idb_items_written || 0);
     const tabsDone = tot.tabs_written || 0;
+    const tabsPinned = tot.tabs_pinned_written || 0;
     metricsEl.innerHTML =
-      '<div class="wiz-done-stat"><div class="wiz-done-stat-lbl">' + L("网站免登录凭证", "Website Logins") + '</div><div class="wiz-done-stat-val">' +
-        (out.siteCount > 0
-          ? L(
-              out.siteCount + " 个网站（" + ckAdded + " 条登录记录" + (lsWritten > 0 ? (" · " + lsWritten + " 项本地存储") : "") + "）",
-              out.siteCount + " sites (" + ckAdded + " cookies" + (lsWritten > 0 ? (" · " + lsWritten + " storage") : "") + ")"
+      (out.siteCount > 0
+        ? wizMetricCardHtml(
+            L("网站免登录凭证", "Website Logins"),
+            isDry ? L("已核验", "Checked") : L("已写入", "Synced"),
+            true,
+            isDry ? "warn" : "ok",
+            L(out.siteCount + " 个网站", out.siteCount + " sites"),
+            L(
+              ckAdded + " 条 Cookie" + (lsWritten > 0 ? (" · " + lsWritten + " 项本地存储") : "") + (idbRecs > 0 ? (" · " + idbRecs + " 项 IDB") : ""),
+              ckAdded + " cookies" + (lsWritten > 0 ? (" · " + lsWritten + " storage") : "") + (idbRecs > 0 ? (" · " + idbRecs + " IDB") : "")
             )
-          : L("未变更", "Unchanged")) + '</div></div>' +
-      '<div class="wiz-done-stat"><div class="wiz-done-stat-lbl">' + L("浏览器插件与设置", "Extensions & Settings") + '</div><div class="wiz-done-stat-val">' +
-        ((out.extCount > 0 || extDone > 0) ? L("已同步 " + Math.max(out.extCount || 0, extDone) + " 个插件", Math.max(out.extCount || 0, extDone) + " extensions synced") : L("未搬迁插件", "Skipped")) + '</div></div>' +
-      '<div class="wiz-done-stat"><div class="wiz-done-stat-lbl">' + L("打开的网页标签", "Open Tabs") + '</div><div class="wiz-done-stat-val">' +
-        (tabsDone > 0 ? L("已恢复 " + tabsDone + " 个网页", tabsDone + " tabs restored") : L("保持原有网页不变", "Kept existing tabs")) + '</div></div>' +
-      '<div class="wiz-done-stat"><div class="wiz-done-stat-lbl">' + L("安全还原点", "Safety Snapshot") + '</div><div class="wiz-done-stat-val">' +
-        (isDry ? L("正式搬家时自动创建", "Created on real run") : L("已备份（随时可一键撤销）", "Saved (1-click undo ready)")) + '</div></div>';
+          )
+        : wizMetricCardHtml(L("网站免登录凭证", "Website Logins"), L("未变更", "Unchanged"), false, "", L("0 个网站", "0 sites"), L("本次未勾选网站登录态", "Website logins not selected"))) +
+      (extTotal > 0
+        ? wizMetricCardHtml(
+            L("浏览器插件与设置", "Extensions & Settings"),
+            isDry ? L("可迁移", "Ready") : L("已同步", "Synced"),
+            true,
+            isDry ? "warn" : "ok",
+            L(extTotal + " 个插件", extTotal + " extensions"),
+            extKeys > 0 ? L("已对齐 " + extKeys + " 项个人配置", extKeys + " personal config items synced") : L("插件包与启用状态已对齐", "Packages & enabled state aligned")
+          )
+        : wizMetricCardHtml(L("浏览器插件与设置", "Extensions & Settings"), L("已跳过", "Skipped"), false, "", L("未搬迁插件", "Skipped"), L("新浏览器原有插件保持不变", "Existing target extensions preserved"))) +
+      (tabsDone > 0
+        ? wizMetricCardHtml(
+            L("打开的网页标签", "Open Tabs"),
+            isDry ? L("待恢复", "Queued") : L("已恢复", "Restored"),
+            true,
+            isDry ? "warn" : "ok",
+            L(tabsDone + " 个网页", tabsDone + " tabs"),
+            tabsPinned > 0 ? L("含 " + tabsPinned + " 个固定标签页", "Includes " + tabsPinned + " pinned tabs") : L("窗口会话已写入目标配置", "Window session written to target")
+          )
+        : wizMetricCardHtml(L("打开的网页标签", "Open Tabs"), L("保持不变", "Preserved"), false, "", L("保留现有标签", "Kept existing tabs"), L("不覆盖新浏览器当前打开页面", "Current target tabs left untouched"))) +
+      (isDry
+        ? wizMetricCardHtml(L("安全还原点", "Safety Snapshot"), L("只读预演", "Read-only"), true, "warn", L("零文件改动", "0 files modified"), L("正式搬家前自动生成本地快照", "Snapshot auto-created on real run"))
+        : wizMetricCardHtml(
+            L("安全还原点", "Safety Snapshot"),
+            L("已保护", "Protected"),
+            true,
+            "ok",
+            L("随时可一键撤销", "1-click undo ready"),
+            rep.verified_target_total != null
+              ? L("目标库已校验（" + rep.verified_target_total + " 条有效记录）", "Target DB verified (" + rep.verified_target_total + " active cookies)")
+              : L("本地完整备份快照已落盘校验", "Local backup snapshot verified")
+          ));
+  }
+  if (verifyNotes) {
+    verifyNotes.innerHTML = isDry
+      ? (
+          wizVerifyNoteHtml('<circle cx="8" cy="8" r="5.5"/><path d="M5.6 8.1l1.7 1.7 3.3-3.5"/>', L("零文件改动模拟", "Zero Local Changes"), L("本次预演未触碰「" + tName + "」任何磁盘文件，确认指标无误后即可正式写入。", "No disk files in \"" + tName + "\" were touched — start real migration whenever you are ready.")) +
+          wizVerifyNoteHtml('<rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>', L("钥匙串与编码已核验", "Encryption & Schema Checked"), L("来源凭证解密、关联单点登录域名与目标数据库结构均已通过兼容性自检。", "Source decryption, SSO companion domains, and target database schema passed verification.")) +
+          wizVerifyNoteHtml('<path d="M8 1.8l5.2 2v4.1c0 3.3-2.2 5.5-5.2 6.4-3-0.9-5.2-3.1-5.2-6.4V3.8L8 1.8Z"/>', L("正式执行自动建还原点", "Automatic Rollback Snapshot"), L("点击正式开始搬家时，系统会先为目标配置生成完整本地备份，支持随时一键回滚。", "A full local backup snapshot will be created before writing so you can undo in 1 click."))
+        )
+      : (
+          wizVerifyNoteHtml('<circle cx="8" cy="8" r="5.5"/><path d="M5.6 8.1l1.7 1.7 3.3-3.5"/>', L("免登录即刻生效", "Ready Without Re-signing In"), L("在「" + tName + "」中直接访问常用网站即可保持登录态，关联单点登录域名已自动补齐。", "Visit your sites in \"" + tName + "\" directly — linked SSO companion domains were synced automatically.")) +
+          wizVerifyNoteHtml('<path d="M8 1.8l5.2 2v4.1c0 3.3-2.2 5.5-5.2 6.4-3-0.9-5.2-3.1-5.2-6.4V3.8L8 1.8Z"/>', L("旧浏览器只读零影响", "Source Browser Untouched"), L("「" + sName + "」全程仅做只读提取，不会退出原有登录态，也不改动任何本地数据。", "\"" + sName + "\" was accessed strictly read-only — zero sign-outs or modifications to source files.")) +
+          wizVerifyNoteHtml('<path d="M3 8a5 5 0 1 0 1.5-3.5M3 2.8v2.5h2.5"/>', L("设备风控与一键回滚", "Device Checks & Instant Undo"), L("极少数银行或强绑定硬件站点首次在新浏览器打开可能触发二次验证；随时可一键撤销。", "Strict banking or device-bound sites may prompt 2FA once; click Undo anytime to restore your prior state."))
+        );
   }
   const hasGuide = Boolean(!isDry && rep.has_extension_guide);
   if (guideBox) guideBox.hidden = !hasGuide;
@@ -26449,7 +27522,7 @@ function syncWizardUi() {
 
   const wBar = document.getElementById("wizLoadingBar");
   const wTxt = document.getElementById("wizLoadingText");
-  if (wBar) wBar.hidden = !catalogLoading || manualRefreshLoading;
+  if (wBar) wBar.hidden = !catalogLoading || manualRefreshLoading || step1QuietScan;
   if (wTxt && catalogLoadingTextVal) wTxt.textContent = catalogLoadingTextVal;
 
   const s1 = document.getElementById("wizStepBtn1");
@@ -26505,10 +27578,32 @@ function syncWizardUi() {
   const srcNameDisp = loadedBundleData ? L("备份文件「" + (loadedBundleName || "会话包") + "」", "Backup \"" + (loadedBundleName || "Bundle") + "\"") : (currentSourceName || L("旧浏览器", "Source"));
   const tgtNameDisp = currentTargetName || L("新浏览器", "Target");
   if (hintEl) {
-    if (catalogLoading) {
+    if (catalogLoading && !step1QuietScan) {
       hintEl.textContent = catalogLoadingTextVal || L("正在扫描浏览器数据…", "Scanning browser data…");
     } else if (wizardStep === 1) {
-      hintEl.textContent = L("当前路线：", "Direction: ") + srcNameDisp + " → " + tgtNameDisp;
+      const routeSrcDisp = loadedBundleData ? srcNameDisp : lookupBrowserLabelById(desiredSourceId || currentSourceId, srcNameDisp);
+      const routeTgtDisp = lookupBrowserLabelById(desiredTargetId || currentTargetId, tgtNameDisp);
+      hintEl.textContent = L("当前路线：", "Direction: ") + routeSrcDisp + " → " + routeTgtDisp;
+    } else if (wizardStep === 4 && !busy && lastWizardOutcome) {
+      const out = lastWizardOutcome;
+      const outTgt = out.targetName || tgtNameDisp;
+      const outSrc = out.isBundleSource
+        ? L("备份文件「" + (out.sourceName || "会话包") + "」", "Backup \"" + (out.sourceName || "Bundle") + "\"")
+        : (out.sourceName || srcNameDisp);
+      if (out.kind === "rollback") {
+        hintEl.textContent = L("已无损还原至搬家前快照（" + outTgt + "）", "Restored to pre-migration snapshot (" + outTgt + ")");
+      } else if (out.kind === "dry" || Boolean((out.report || {}).dry_run)) {
+        hintEl.textContent = L("兼容性预演通过（" + outSrc + " → " + outTgt + "）· 零文件改动", "Dry-run passed (" + outSrc + " → " + outTgt + ") · 0 local files modified");
+      } else {
+        const repTot = ((out.report || {}).totals) || {};
+        const doneParts = [];
+        if (out.siteCount > 0) doneParts.push(out.siteCount + L(" 个网站", " sites"));
+        const doneExts = Math.max(out.extCount || 0, (repTot.extensions_installed || 0) + (repTot.extensions_updated || 0));
+        if (doneExts > 0) doneParts.push(doneExts + L(" 个插件", " extensions"));
+        if ((repTot.tabs_written || 0) > 0) doneParts.push(repTot.tabs_written + L(" 个网页", " tabs"));
+        const doneDesc = doneParts.length ? doneParts.join(" · ") : L("所选数据", "selected items");
+        hintEl.textContent = L("已完成校验：" + doneDesc + "（" + outSrc + " → " + outTgt + "）", "Verified: " + doneDesc + " (" + outSrc + " → " + outTgt + ")");
+      }
     } else {
       const parts = [];
       if (st.selSites > 0) parts.push(st.selSites + L(" 个网站", " sites"));
@@ -26524,9 +27619,10 @@ function syncWizardUi() {
     if (dryBtn) dryBtn.hidden = true;
     if (impBtn) impBtn.hidden = true;
     if (nextBtn) {
+      const hasTgt = Boolean(desiredTargetId || currentTargetId);
       nextBtn.hidden = false;
       nextBtn.textContent = L("下一步：挑选搬家内容", "Next: Choose Content");
-      nextBtn.disabled = isLocked || (!currentTargetId) || (currentScanRows.length > 0 && st.checkedProfs.length === 0);
+      nextBtn.disabled = Boolean(busy) || (!hasTgt) || (!catalogLoading && currentScanRows.length > 0 && st.checkedProfs.length === 0);
     }
   } else if (wizardStep === 2) {
     if (dryBtn) dryBtn.hidden = true;
@@ -26550,11 +27646,12 @@ function syncWizardUi() {
     if (dryBtn) dryBtn.hidden = true;
     if (impBtn) impBtn.hidden = true;
     if (nextBtn) {
-      nextBtn.hidden = Boolean(busy);
+      nextBtn.hidden = Boolean(busy || lastWizardOutcome);
       nextBtn.textContent = L("返回第 1 步", "Back to Step 1");
       nextBtn.disabled = Boolean(busy);
     }
   }
+  syncNoticeHostVisibility();
 }
 document.getElementById("uiModeTabs").addEventListener("click", function(e) {
   const btn = e.target && e.target.closest ? e.target.closest("[data-ui-mode]") : null;
@@ -26597,7 +27694,7 @@ function emitDomChange(el) {
 }
 
 document.getElementById("wizSourceBrowserList").addEventListener("click", function(e) {
-  if (busy || catalogLoading) return;
+  if (busy) return;
   const btn = e.target && e.target.closest ? e.target.closest("[data-wiz-src]") : null;
   if (!btn) return;
   const nextId = btn.getAttribute("data-wiz-src");
@@ -26611,7 +27708,7 @@ document.getElementById("wizSourceBrowserList").addEventListener("click", functi
 });
 
 document.getElementById("wizTargetBrowserList").addEventListener("click", function(e) {
-  if (busy || catalogLoading) return;
+  if (busy) return;
   const btn = e.target && e.target.closest ? e.target.closest("[data-wiz-tgt]") : null;
   if (!btn) return;
   const nextId = btn.getAttribute("data-wiz-tgt");
@@ -26624,7 +27721,7 @@ document.getElementById("wizTargetBrowserList").addEventListener("click", functi
 });
 
 document.getElementById("wizSourceProfileList").addEventListener("change", function(e) {
-  if (busy || catalogLoading) return;
+  if (busy) return;
   const inp = e.target;
   const dirName = inp && inp.getAttribute ? inp.getAttribute("data-wiz-prof") : "";
   if (!dirName) return;
@@ -26639,11 +27736,28 @@ document.getElementById("wizSourceProfileList").addEventListener("change", funct
   if (!loadedBundleData && isPersistableBrowserId(currentSourceId)) {
     saveUncheckedSourceProfilesFromDom(currentSourceId);
   }
-  reloadProfileCatalogs();
+  stashedWizardSiteDomains = null;
+  if (activeUiMode === "wizard" && wizardStep === 1) {
+    initializedSelection = false;
+    initializedExtSelection = false;
+    markCatalogDirty();
+    updateSummaryBar();
+  } else {
+    reloadProfileCatalogs();
+  }
+});
+document.getElementById("wizProfSelectAllBtn").addEventListener("click", function() {
+  applySourceProfilesBatchAction("all");
+});
+document.getElementById("wizProfInvertBtn").addEventListener("click", function() {
+  applySourceProfilesBatchAction("invert");
+});
+document.getElementById("wizProfClearBtn").addEventListener("click", function() {
+  applySourceProfilesBatchAction("none");
 });
 
 document.getElementById("wizTargetProfileSelect").addEventListener("change", function(e) {
-  if (busy || catalogLoading) return;
+  if (busy) return;
   const zSel = document.getElementById("zenProfile");
   if (zSel) {
     zSel.value = e.target.value;
@@ -26651,8 +27765,9 @@ document.getElementById("wizTargetProfileSelect").addEventListener("change", fun
   }
 });
 
-function applyWizardSitesPreset(mode) {
+function applyWizardSitesPreset(mode, preserveStash) {
   if (busy || catalogLoading) return;
+  if (!preserveStash) stashedWizardSiteDomains = null;
   const hideTrk = document.getElementById("hideTrackers").checked;
   selectedDomains.clear();
   allSites.forEach(function(s) {
@@ -26666,8 +27781,31 @@ function applyWizardSitesPreset(mode) {
 }
 
 document.getElementById("wizCatSitesCheck").addEventListener("change", function(e) {
-  if (e.target.checked) applyWizardSitesPreset("all");
-  else applyWizardSitesPreset("none");
+  if (busy || catalogLoading) return;
+  if (e.target.checked) {
+    if (stashedWizardSiteDomains && stashedWizardSiteDomains.size > 0) {
+      const hideTrk = document.getElementById("hideTrackers").checked;
+      const validSet = new Set(
+        allSites
+          .filter(function(s) { return !(hideTrk && s.is_tracker_domain) && usableCountsForSite(s).total > 0; })
+          .map(function(s) { return s.base_domain; })
+      );
+      const restored = Array.from(stashedWizardSiteDomains).filter(function(d) { return validSet.has(d); });
+      if (restored.length > 0) {
+        selectedDomains.clear();
+        restored.forEach(function(d) { selectedDomains.add(d); });
+        stashedWizardSiteDomains = null;
+        renderSitesTable();
+        return;
+      }
+    }
+    applyWizardSitesPreset("all");
+  } else {
+    if (selectedDomains.size > 0) {
+      stashedWizardSiteDomains = new Set(selectedDomains);
+    }
+    applyWizardSitesPreset("none", true);
+  }
 });
 document.getElementById("wizPresetAllBtn").addEventListener("click", function() { applyWizardSitesPreset("all"); });
 document.getElementById("wizPresetAuthBtn").addEventListener("click", function() { applyWizardSitesPreset("auth"); });
@@ -26704,43 +27842,84 @@ document.getElementById("wizCatTabsCheck").addEventListener("change", function(e
 });
 document.getElementById("wizPickerTabSites").addEventListener("click", function() {
   wizPickerMode = "sites";
+  lastClickedWizSiteIdx = -1;
   syncWizardUi();
 });
 document.getElementById("wizPickerTabExts").addEventListener("click", function() {
   wizPickerMode = "extensions";
+  lastClickedWizExtIdx = -1;
   syncWizardUi();
 });
 document.getElementById("wizPickerSearch").addEventListener("input", function() {
+  lastClickedWizSiteIdx = -1;
+  lastClickedWizExtIdx = -1;
   syncWizardUi();
 });
 document.getElementById("wizPickerSearchClearBtn").addEventListener("click", function() {
   document.getElementById("wizPickerSearch").value = "";
+  lastClickedWizSiteIdx = -1;
+  lastClickedWizExtIdx = -1;
   syncWizardUi();
+});
+document.getElementById("wizPickerSort").addEventListener("change", function(e) {
+  const nextSort = String((e.target && e.target.value) || "recommended");
+  lastClickedWizSiteIdx = -1;
+  lastClickedWizExtIdx = -1;
+  if (wizPickerMode === "extensions") {
+    const esEl = document.getElementById("extSort");
+    if (esEl) { setSelectValueIfPresent("extSort", nextSort); esEl.value = nextSort; }
+    lastClickedExtIdx = -1;
+    saveWorkbenchSortToPrefs();
+    renderExtensionsTable();
+  } else {
+    const ssEl = document.getElementById("siteSort");
+    if (ssEl) { setSelectValueIfPresent("siteSort", nextSort); ssEl.value = nextSort; }
+    lastClickedIdx = -1;
+    saveWorkbenchSortToPrefs();
+    renderSitesTable();
+  }
 });
 document.getElementById("wizPickerSelectAllBtn").addEventListener("click", function() {
   if (busy || catalogLoading) return;
-  const q = String((document.getElementById("wizPickerSearch") || {}).value || "").trim().toLowerCase();
   if (wizPickerMode !== "extensions") {
-    const hideTrk = document.getElementById("hideTrackers").checked;
-    allSites.forEach(function(s) {
-      if (hideTrk && s.is_tracker_domain) return;
-      if (usableCountsForSite(s).total <= 0) return;
-      const hit = !q || s.base_domain.toLowerCase().indexOf(q) !== -1 ||
-                  (s.hosts || []).some(function(h) { return h.toLowerCase().indexOf(q) !== -1; });
-      if (hit) toggleDomainWithSso(s.base_domain, true);
+    stashedWizardSiteDomains = null;
+    wizVisibleSiteRows.forEach(function(s) {
+      toggleDomainWithSso(s.base_domain, true);
     });
     renderSitesTable();
   } else {
     const incEl = document.getElementById("includeExtensions");
-    if (incEl && !incEl.checked) {
+    const wasInc = Boolean(incEl && incEl.checked);
+    if (!wasInc) selectedExtIds.clear();
+    wizVisibleExtRows.forEach(function(e) {
+      if (e.can_migrate) selectedExtIds.add(e.ext_key);
+    });
+    if (!wasInc && selectedExtIds.size > 0 && incEl) {
       incEl.checked = true;
       saveWorkbenchControlsToPrefs();
     }
-    allExtensions.forEach(function(e) {
+    renderExtensionsTable();
+  }
+});
+document.getElementById("wizPickerInvertBtn").addEventListener("click", function() {
+  if (busy || catalogLoading) return;
+  if (wizPickerMode !== "extensions") {
+    stashedWizardSiteDomains = null;
+    invertSiteRowsWithSso(wizVisibleSiteRows);
+    renderSitesTable();
+  } else {
+    const incEl = document.getElementById("includeExtensions");
+    const wasInc = Boolean(incEl && incEl.checked);
+    if (!wasInc) selectedExtIds.clear();
+    wizVisibleExtRows.forEach(function(e) {
       if (!e.can_migrate) return;
-      const hit = !q || (e.name || "").toLowerCase().indexOf(q) !== -1 || (e.source_id || "").toLowerCase().indexOf(q) !== -1;
-      if (hit) selectedExtIds.add(e.ext_key);
+      if (wasInc && selectedExtIds.has(e.ext_key)) selectedExtIds.delete(e.ext_key);
+      else selectedExtIds.add(e.ext_key);
     });
+    if (!wasInc && selectedExtIds.size > 0 && incEl) {
+      incEl.checked = true;
+      saveWorkbenchControlsToPrefs();
+    }
     renderExtensionsTable();
   }
 });
@@ -26748,48 +27927,84 @@ document.getElementById("wizPickerClearBtn").addEventListener("click", function(
   if (busy || catalogLoading) return;
   const q = String((document.getElementById("wizPickerSearch") || {}).value || "").trim().toLowerCase();
   if (wizPickerMode !== "extensions") {
+    stashedWizardSiteDomains = null;
     if (!q) selectedDomains.clear();
     else {
-      allSites.forEach(function(s) {
-        const hit = s.base_domain.toLowerCase().indexOf(q) !== -1 ||
-                    (s.hosts || []).some(function(h) { return h.toLowerCase().indexOf(q) !== -1; });
-        if (hit) selectedDomains.delete(s.base_domain);
+      wizVisibleSiteRows.forEach(function(s) {
+        selectedDomains.delete(s.base_domain);
       });
     }
     renderSitesTable();
   } else {
     if (!q) selectedExtIds.clear();
     else {
-      allExtensions.forEach(function(e) {
-        const hit = (e.name || "").toLowerCase().indexOf(q) !== -1 || (e.source_id || "").toLowerCase().indexOf(q) !== -1;
-        if (hit) selectedExtIds.delete(e.ext_key);
+      wizVisibleExtRows.forEach(function(e) {
+        selectedExtIds.delete(e.ext_key);
       });
     }
     renderExtensionsTable();
   }
 });
+document.getElementById("wizPickerList").addEventListener("mousedown", function(e) {
+  wizPendingShift = Boolean(e && e.shiftKey);
+});
+document.getElementById("wizPickerList").addEventListener("click", function(e) {
+  if (e && e.shiftKey) wizPendingShift = true;
+});
 document.getElementById("wizPickerList").addEventListener("change", function(e) {
+  const useShift = Boolean(wizPendingShift || (e && e.shiftKey));
+  wizPendingShift = false;
   if (busy || catalogLoading) return;
   const t = e.target;
   if (!t || !t.getAttribute) return;
+  const rawIdx = t.getAttribute("data-wiz-idx");
+  let idx = (rawIdx !== null && rawIdx !== "") ? Number(rawIdx) : -1;
   const dom = t.getAttribute("data-wiz-domain");
   if (dom) {
-    toggleDomainWithSso(dom, Boolean(t.checked));
+    stashedWizardSiteDomains = null;
+    const nextChecked = Boolean(t.checked);
+    if (idx < 0 || idx >= wizVisibleSiteRows.length || wizVisibleSiteRows[idx].base_domain !== dom) {
+      idx = wizVisibleSiteRows.findIndex(function(s) { return s.base_domain === dom; });
+    }
+    if (useShift && idx >= 0 && lastClickedWizSiteIdx >= 0 && lastClickedWizSiteIdx < wizVisibleSiteRows.length) {
+      const lo = Math.min(lastClickedWizSiteIdx, idx);
+      const hi = Math.max(lastClickedWizSiteIdx, idx);
+      for (let i = lo; i <= hi; i++) {
+        toggleDomainWithSso(wizVisibleSiteRows[i].base_domain, nextChecked);
+      }
+    } else {
+      toggleDomainWithSso(dom, nextChecked);
+    }
+    if (idx >= 0) lastClickedWizSiteIdx = idx;
     renderSitesTable();
     return;
   }
   const ek = t.getAttribute("data-wiz-ext");
   if (ek) {
-    if (t.checked) {
-      const incEl = document.getElementById("includeExtensions");
-      if (incEl && !incEl.checked) {
-        incEl.checked = true;
-        saveWorkbenchControlsToPrefs();
+    const nextChecked = Boolean(t.checked);
+    const incEl = document.getElementById("includeExtensions");
+    if (nextChecked && incEl && !incEl.checked) {
+      selectedExtIds.clear();
+      incEl.checked = true;
+      saveWorkbenchControlsToPrefs();
+    }
+    if (idx < 0 || idx >= wizVisibleExtRows.length || wizVisibleExtRows[idx].ext_key !== ek) {
+      idx = wizVisibleExtRows.findIndex(function(x) { return x.ext_key === ek; });
+    }
+    if (useShift && idx >= 0 && lastClickedWizExtIdx >= 0 && lastClickedWizExtIdx < wizVisibleExtRows.length) {
+      const lo = Math.min(lastClickedWizExtIdx, idx);
+      const hi = Math.max(lastClickedWizExtIdx, idx);
+      for (let i = lo; i <= hi; i++) {
+        if (!wizVisibleExtRows[i].can_migrate) continue;
+        if (nextChecked) selectedExtIds.add(wizVisibleExtRows[i].ext_key);
+        else selectedExtIds.delete(wizVisibleExtRows[i].ext_key);
       }
+    } else if (nextChecked) {
       selectedExtIds.add(ek);
     } else {
       selectedExtIds.delete(ek);
     }
+    if (idx >= 0) lastClickedWizExtIdx = idx;
     renderExtensionsTable();
   }
 });
@@ -26833,6 +28048,7 @@ document.getElementById("wizOpenTargetBtn").addEventListener("click", function()
 document.getElementById("wizUndoBtn").addEventListener("click", handleRollbackClick);
 document.getElementById("wizRestartBtn").addEventListener("click", function() {
   if (busy) return;
+  if (lastNoticeKind === "ok") showNotice("", "");
   setWizardStep(1);
 });
 
@@ -26911,6 +28127,7 @@ const STATIC_ZH_TO_EN = {
   "保留现有网页不变": "Keep current tabs",
   "先试运行检查": "Dry-Run Check",
   "先试运行检查（不改文件）": "Dry-Run Check (No Changes)",
+  "全选": "Select All",
   "全选可迁移": "Select Migratable",
   "全选当前": "Select All",
   "全部": "All",
@@ -26941,6 +28158,9 @@ const STATIC_ZH_TO_EN = {
   "如果新浏览器里已登录过同一网站，听谁的？": "If a site is already signed in on the target browser, which one wins?",
   "完全不动新浏览器里已经登录好的账号。": "Leaves any already signed-in accounts on the target browser untouched.",
   "完成搬家验收": "Finish & Verify",
+  "已完成并校验": "Verified & Complete",
+  "旧浏览器只读零改动 · 本地安全还原点已就绪": "Source read-only · Local safety snapshot verified",
+  "界面语言": "Interface language",
   "导入前系统会自动为新浏览器拍一份完整安全还原点；搬完如果不满意，随时可一键恢复原状。": "A full safety restore snapshot of the target browser is created automatically before writing — 1-click undo anytime.",
   "导出密码加密备份 (.psb)": "Export Encrypted Backup (.psb)",
   "导出所选 (.json)": "Export (.json)",
@@ -26968,8 +28188,10 @@ const STATIC_ZH_TO_EN = {
   "排序: Cookie 数量": "Sort: Cookie Count",
   "排序: Local Storage 键数": "Sort: Local Storage Keys",
   "排序: 名称 A → Z": "Sort: Name A → Z",
+  "排序: 名称 Z → A": "Sort: Name Z → A",
   "排序: 含配置与启用优先": "Sort: Configured & Enabled",
   "排序: 域名 A → Z": "Sort: Domain A → Z",
+  "排序: 域名 Z → A": "Sort: Domain Z → A",
   "排序: 最近活跃": "Sort: Recently Active",
   "排序: 登录凭证优先": "Sort: Auth Signals First",
   "排序: 脚本 / 样式数量": "Sort: Scripts / Styles",
@@ -26983,6 +28205,8 @@ const STATIC_ZH_TO_EN = {
   "搬家时自动关闭并在完成后重新打开新浏览器（推荐）": "Automatically close and relaunch target browser during migration (Recommended)",
   "撤销本次搬家（恢复原状）": "Undo Migration (Restore Backup)",
   "收起": "Hide",
+  "收起展开": "Collapse",
+  "收起全部已展开的明细行": "Collapse all expanded detail rows",
   "改回本机浏览器": "Use Local Browser",
   "整站原子覆盖 (推荐)": "Atomic Site Overwrite (Recommended)",
   "新浏览器": "Target Browser",
@@ -26995,6 +28219,7 @@ const STATIC_ZH_TO_EN = {
   "本次搬家清单核对": "Migration Summary",
   "来源浏览器": "Source",
   "来源配置": "Profiles",
+  "极客版": "Geek",
   "极客版 (Geek)": "Geek",
   "查看底层技术核对明细（可选）": "View low-level technical verification details (optional)",
   "查看结果或一键撤销": "Verify or 1-click undo",
@@ -27058,6 +28283,7 @@ const STATIC_ZH_TO_EN = {
   "向导步骤导航": "Wizard step actions",
   "拓展排序方式": "Sort extensions",
   "排序方式": "Sort sites",
+  "列表排序方式": "Sort list",
   "搬入账号分身": "Target browser profile",
   "明细清单切换": "Switch picker list",
   "来源配置与策略": "Source profiles & options",
@@ -27071,6 +28297,8 @@ const STATIC_ZH_TO_EN = {
   "第 4 步：执行结果与完成验收": "Step 4: Progress and verification",
   "搜索域名、子域、Cookie 或 Local Storage 键名…": "Search domain, subdomain, cookie or Local Storage key…",
   "搜索拓展名称、ID、AMO 标识或配置键名…": "Search extension name, ID, AMO slug or config key…",
+  "搜索插件名称（如 uBlock）…": "Filter extensions (e.g. uBlock)…",
+  "搜索网站域名（如 github、bilibili）…": "Filter domains (e.g. github)…",
   "输入网站名称快速查找（如 github、bilibili）…": "Filter websites (e.g. github, google)…",
   "一键互换来源与目标浏览器": "Swap source and target browsers",
   "一键同步所选浏览器拓展及本地配置 (storage.local / sync / IndexedDB 脚本与样式)": "Sync selected extensions and local settings (storage.local / sync / IndexedDB scripts & styles)",
@@ -27365,6 +28593,7 @@ def create_gui_http_server(
     mutation_lock = threading.Lock()
     completed_jobs: Dict[str, Dict[str, Any]] = {}
     latest_ext_guide_path: List[Optional[str]] = [None]
+    viewer_ua_cache: Dict[Tuple[str, str, str], Tuple[float, Optional[str]]] = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -27388,6 +28617,18 @@ def create_gui_http_server(
             cached_on_conn = getattr(self.connection, "_c2f_viewer_bid", None)
             if isinstance(cached_on_conn, str) and cached_on_conn in installed_ids:
                 return cached_on_conn
+            ua_key = (
+                str(self.headers.get("X-Browser-Hint") or ""),
+                str(self.headers.get("Sec-CH-UA") or ""),
+                str(self.headers.get("User-Agent") or ""),
+            )
+            now_m = time.monotonic()
+            with jobs_lock:
+                ua_hit = viewer_ua_cache.get(ua_key)
+            if ua_hit is not None and (now_m - ua_hit[0]) < 20.0:
+                cached_bid = ua_hit[1]
+                if cached_bid is None or cached_bid in installed_ids:
+                    return cached_bid
             srv_port = int(self.server.server_address[1]) if self.server and self.server.server_address else 0
             det = _detect_http_request_browser_id(
                 self.client_address,
@@ -27395,6 +28636,10 @@ def create_gui_http_server(
                 installed_ids,
                 server_port=srv_port,
             )
+            with jobs_lock:
+                if len(viewer_ua_cache) >= 32:
+                    viewer_ua_cache.clear()
+                viewer_ua_cache[ua_key] = (now_m, det)
             if det:
                 try:
                     setattr(self.connection, "_c2f_viewer_bid", det)
@@ -27659,6 +28904,9 @@ def create_gui_http_server(
                     if not norm_src or norm_src != viewer_bid or len(all_choices_cached) <= 1:
                         eff_target = viewer_bid
 
+                is_lightweight_scan = bool(req_path == "/api/scan" and req.get("lightweight"))
+                need_src_counts = bool(req_path == "/api/scan" and not is_lightweight_scan)
+
                 def _resolve_gui_endpoints(*, allow_uninitialized: bool = False) -> Tuple[Optional[ResolvedEndpoint], ResolvedEndpoint]:
                     multi = len(all_choices_cached) > 1
                     if bundle_in:
@@ -27666,10 +28914,10 @@ def create_gui_http_server(
                         return None, t_only
                     if eff_target and not eff_source:
                         t_res = resolve_any_endpoint(eff_target, include_storage_counts=False, allow_uninitialized=allow_uninitialized)
-                        s_res = resolve_any_endpoint(None, exclude_id=(t_res.browser_id if multi else None), for_source=True, allow_uninitialized=allow_uninitialized)
+                        s_res = resolve_any_endpoint(None, exclude_id=(t_res.browser_id if multi else None), for_source=True, include_storage_counts=need_src_counts, allow_uninitialized=allow_uninitialized)
                         return s_res, t_res
                     if eff_source and not eff_target:
-                        s_res = resolve_any_endpoint(eff_source, for_source=True, allow_uninitialized=allow_uninitialized)
+                        s_res = resolve_any_endpoint(eff_source, for_source=True, include_storage_counts=need_src_counts, allow_uninitialized=allow_uninitialized)
                         t_res = resolve_any_endpoint(
                             None,
                             prefer_engine=("gecko" if s_res.engine == "chromium" else None),
@@ -27679,15 +28927,15 @@ def create_gui_http_server(
                         )
                         return s_res, t_res
                     if eff_source and eff_target:
-                        s_res = resolve_any_endpoint(eff_source, for_source=True, allow_uninitialized=allow_uninitialized)
+                        s_res = resolve_any_endpoint(eff_source, for_source=True, include_storage_counts=need_src_counts, allow_uninitialized=allow_uninitialized)
                         t_res = resolve_any_endpoint(eff_target, include_storage_counts=False, allow_uninitialized=allow_uninitialized)
                         if s_res.browser_id == t_res.browser_id and not arc_path and not zen_path and multi:
                             if raw_req_tgt or (not raw_req_src and eff_target == viewer_bid):
-                                s_res = resolve_any_endpoint(None, exclude_id=t_res.browser_id, for_source=True, allow_uninitialized=allow_uninitialized)
+                                s_res = resolve_any_endpoint(None, exclude_id=t_res.browser_id, for_source=True, include_storage_counts=need_src_counts, allow_uninitialized=allow_uninitialized)
                             else:
                                 t_res = resolve_any_endpoint(None, exclude_id=s_res.browser_id, include_storage_counts=False, allow_uninitialized=allow_uninitialized)
                         return s_res, t_res
-                    s_res = resolve_any_endpoint(None, for_source=True, allow_uninitialized=allow_uninitialized)
+                    s_res = resolve_any_endpoint(None, for_source=True, include_storage_counts=need_src_counts, allow_uninitialized=allow_uninitialized)
                     t_res = resolve_any_endpoint(
                         None,
                         prefer_engine=("gecko" if s_res.engine == "chromium" else None),
@@ -27838,45 +29086,66 @@ def create_gui_http_server(
                             m_by = {}
                         for ap in src_ep.chromium_profiles:
                             m = m_by.get(ap.dir_name)
-                            ctabs_scan = read_chromium_profile_open_tabs(ap.profile_dir, arc_root=src_ep.root_path)
-                            rows.append({
+                            if is_lightweight_scan:
+                                ctabs_cnt = 0
+                                cpin_cnt = 0
+                            else:
+                                ctabs_scan = read_chromium_profile_open_tabs(ap.profile_dir, arc_root=src_ep.root_path)
+                                ctabs_cnt = len(ctabs_scan)
+                                cpin_cnt = sum(1 for t in ctabs_scan if t.pinned)
+                            row_obj: Dict[str, Any] = {
                                 "dir_name": ap.dir_name, "display_name": ap.display_name, "spaces": ap.space_names,
                                 "total_rows": ap.total_rows, "encrypted_rows": ap.encrypted_rows,
                                 "ls_origins_count": ap.ls_origins_count, "ls_keys_count": ap.ls_keys_count,
-                                "open_tabs_count": len(ctabs_scan),
-                                "pinned_tabs_count": sum(1 for t in ctabs_scan if t.pinned),
+                                "open_tabs_count": ctabs_cnt,
+                                "pinned_tabs_count": cpin_cnt,
                                 "user_context_id": m.user_context_id if m else 0,
                                 "container_name": m.container_name if m else Path(sel_tgt_path).name,
                                 "match_reason": m.match_reason if m else f"同内核重编码写入 {tgt_ep.display_name}",
                                 "needs_creation": m.needs_container_creation if m else False,
-                            })
+                            }
+                            if is_lightweight_scan:
+                                row_obj["counts_deferred"] = True
+                            rows.append(row_obj)
                     elif src_ep and src_ep.engine == "gecko":
                         scan_now_us = int(time.time() * 1_000_000)
                         for gp in src_ep.gecko_profiles:
-                            ls_c, _ = read_gecko_profile_local_storage(gp.path)
-                            ls_orig_cnt = sum(len(om) for om in ls_c.values())
-                            ls_key_cnt = sum(len(kv) for om in ls_c.values() for kv in om.values())
-                            if gp.cookies_db_path.is_file():
-                                g_cks_scan, _ = read_and_convert_gecko_profile_cookies(
-                                    gp,
-                                    now_us=scan_now_us,
-                                    include_session=True,
-                                    strip_waf_cookies=False,
-                                )
-                                ck_cnt = len(g_cks_scan)
-                            else:
+                            if is_lightweight_scan:
                                 ck_cnt = 0
-                            gtabs_scan = read_gecko_profile_open_tabs(gp.path)
-                            rows.append({
+                                ls_orig_cnt = 0
+                                ls_key_cnt = 0
+                                gtabs_cnt = 0
+                                gpin_cnt = 0
+                            else:
+                                ls_c, _ = read_gecko_profile_local_storage(gp.path)
+                                ls_orig_cnt = sum(len(om) for om in ls_c.values())
+                                ls_key_cnt = sum(len(kv) for om in ls_c.values() for kv in om.values())
+                                if gp.cookies_db_path.is_file():
+                                    g_cks_scan, _ = read_and_convert_gecko_profile_cookies(
+                                        gp,
+                                        now_us=scan_now_us,
+                                        include_session=True,
+                                        strip_waf_cookies=False,
+                                    )
+                                    ck_cnt = len(g_cks_scan)
+                                else:
+                                    ck_cnt = 0
+                                gtabs_scan = read_gecko_profile_open_tabs(gp.path)
+                                gtabs_cnt = len(gtabs_scan)
+                                gpin_cnt = sum(1 for t in gtabs_scan if t.pinned)
+                            row_obj = {
                                 "dir_name": gp.name, "display_name": gp.name,
                                 "spaces": [w.name for w in gp.workspaces if w.name],
                                 "total_rows": ck_cnt, "encrypted_rows": 0,
                                 "ls_origins_count": ls_orig_cnt, "ls_keys_count": ls_key_cnt,
-                                "open_tabs_count": len(gtabs_scan),
-                                "pinned_tabs_count": sum(1 for t in gtabs_scan if t.pinned),
+                                "open_tabs_count": gtabs_cnt,
+                                "pinned_tabs_count": gpin_cnt,
                                 "user_context_id": 0, "container_name": Path(sel_tgt_path).name,
                                 "match_reason": f"迁移至 {tgt_ep.display_name}", "needs_creation": False,
-                            })
+                            }
+                            if is_lightweight_scan:
+                                row_obj["counts_deferred"] = True
+                            rows.append(row_obj)
 
                     warn_out = (src_ep.access_warning if (src_ep and src_ep.access_warning) else "") or tgt_ep.access_warning
                     self._send_json(
@@ -27896,6 +29165,7 @@ def create_gui_http_server(
                             "selected_zen_path": sel_tgt_path,
                             "zen_running": tgt_running,
                             "zen_profiles": tgt_prof_list,
+                            "counts_deferred": bool(is_lightweight_scan and not bundle_in),
                             "rows": rows,
                         },
                     )
