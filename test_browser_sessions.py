@@ -664,8 +664,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         import re
         import arc2zen_cookies as shim_mod
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.19")
-        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.19")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.20")
+        self.assertEqual(shim_mod.TOOL_VERSION, "0.2.20")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["chrome"].keychain_services, (("Chrome Safe Storage", "Chrome"),))
         self.assertEqual(mod.GECKO_SPECS_BY_ID["firefox"].display_name, "Mozilla Firefox")
 
@@ -715,7 +715,7 @@ class Arc2ZenCookiesTests(unittest.TestCase):
             self.assertNotIn("max-height: 520px", html)
             self.assertIn("max-height: none", html)
             self.assertIn("browser-sessions", html)
-            self.assertIn("v0.2.19", html)
+            self.assertIn("v0.2.20", html)
             self.assertIn('href="/favicon.svg"', html)
             self.assertIn('href="/favicon.ico"', html)
             self.assertIn('href="/apple-touch-icon.png"', html)
@@ -772,8 +772,8 @@ class Arc2ZenCookiesTests(unittest.TestCase):
     def test_06_v010_four_way_helium_to_egolite_gecko_to_gecko_and_bundle(self) -> None:
         import chromium2firefox_sessions as c2f_shim
 
-        self.assertEqual(mod.TOOL_VERSION, "0.2.19")
-        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.19")
+        self.assertEqual(mod.TOOL_VERSION, "0.2.20")
+        self.assertEqual(c2f_shim.TOOL_VERSION, "0.2.20")
         self.assertEqual(mod._normalize_browser_id_alias("ego(lite)"), "ego-lite")
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["helium"].keychain_services[0], ("Helium Storage Key", "Helium"))
         self.assertEqual(mod.CHROMIUM_SPECS_BY_ID["ego-lite"].keychain_services[0], ("ego safe storage", "ego"))
@@ -1133,6 +1133,12 @@ class Arc2ZenCookiesTests(unittest.TestCase):
         self.assertEqual(
             mod._identify_browser_id_from_exec_or_app(
                 "/Applications/Firefox Nightly.app/Contents/MacOS/plugin-container.app/Contents/MacOS/plugin-container"
+            ),
+            "firefox-nightly",
+        )
+        self.assertEqual(
+            mod._identify_browser_id_from_exec_or_app(
+                "/Applications/Firefox.app/Contents/MacOS/plugin-container.app/Contents/MacOS/plugin-container"
             ),
             "firefox",
         )
@@ -3204,8 +3210,10 @@ function drainReq(expectedPath) {{
   assert(!document.getElementById("zenStatusSpinner").hidden, "boot status spinner visible");
   assert(document.getElementById("zenStatusDot").hidden, "boot status dot hidden");
   assert(document.getElementById("zenStatusBadge").classList.contains("is-updating"), "boot badge is-updating");
-  assert(document.getElementById("refreshBtn").classList.contains("is-loading"), "boot refreshBtn is-loading");
-  assert(document.getElementById("refreshBtnLabel").textContent === "刷新中…", "boot refreshBtnLabel");
+  assert(!document.getElementById("wizLoadingBar").hidden, "boot wizLoadingBar visible during passive read");
+  assert(!document.getElementById("refreshBtn").classList.contains("is-loading"), "boot passive read must NOT spin refreshBtn");
+  assert(document.getElementById("refreshBtn").disabled, "boot passive read disables refreshBtn");
+  assert(document.getElementById("refreshBtnLabel").textContent === "刷新", "boot passive read keeps refreshBtnLabel as 刷新");
   assert(document.getElementById("btnImport").disabled, "boot btnImport locked");
 
   const browsersList = [
@@ -3354,8 +3362,11 @@ function drainReq(expectedPath) {{
   assert(document.getElementById("cnt-all").textContent === "0", "swap error reset cnt-all to 0");
   assert(document.getElementById("zenStatusText").textContent === "检测失败", "swap error set status badge");
 
-  // 4. Refresh button sends force_refresh=true and recovers state
+  // 4. Refresh button sends force_refresh=true, owns the single Refreshing spinner, and recovers state
   document.getElementById("refreshBtn").click();
+  assert(document.getElementById("refreshBtn").classList.contains("is-loading"), "manual refreshBtn spins is-loading");
+  assert(document.getElementById("refreshBtnLabel").textContent === "刷新中…", "manual refreshBtn shows 刷新中…");
+  assert(document.getElementById("wizLoadingBar").hidden, "manual refresh hides wizLoadingBar to prevent dual spinner collision");
   const refScan = drainReq("/api/scan");
   assert(refScan.body.force_refresh === true, "refreshBtn sent force_refresh=true");
   refScan.resolveJson({{
@@ -3372,6 +3383,8 @@ function drainReq(expectedPath) {{
     rows: [{{ dir_name: "Default", display_name: "HeliumMain", spaces: [], total_rows: 8, encrypted_rows: 8, ls_origins_count: 1, ls_keys_count: 2, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }}]
   }});
   await tick();
+  assert(document.getElementById("catalogLoadingText").textContent.indexOf("正在刷新") !== -1 && document.getElementById("catalogLoadingText").textContent.indexOf("正在读取") === -1, "manual refresh phase 2 keeps unified 正在刷新 verb");
+  assert(document.getElementById("wizLoadingBar").hidden, "manual refresh phase 2 keeps wizLoadingBar hidden");
   drainReq("/api/sites").resolveJson({{
     sites: [{{ base_domain: "discord.com", has_auth_signal: true, is_tracker_domain: false, non_waf_unpart_persistent_count: 2, ls_key_count: 3, zen_existing_count: 0, zen_ls_key_count: 0 }}]
   }});
@@ -3379,6 +3392,7 @@ function drainReq(expectedPath) {{
   await tick();
   await tick();
   await tick();
+  assert(!document.getElementById("refreshBtn").classList.contains("is-loading"), "manual refreshBtn stops spinning");
   assert(document.getElementById("refreshBtnLabel").textContent === "已刷新", "manual refreshBtn shows 已刷新 confirmation");
   selectedDomains.add("discord.com");
   renderSitesTable();
@@ -7152,6 +7166,659 @@ const hk = fn({{ innerWidth:1440, innerHeight:900, location:{{search:"",pathname
         fresh_lum_snap = mod.read_chromium_extension_config(fresh_chr / "Default", lumno_id)["storage_local"][mod._LUMNO_PINNED_SNAPSHOT_KEY]
         self.assertEqual(fresh_lum_snap["urls"], [t.url for t in src_tabs_seed if t.pinned])
 
+    def test_28_dual_mode_step_by_step_wizard_and_geek_workbench_parity(self) -> None:
+        """Verify Dual-Mode Step-by-Step Beginner Wizard + Geek Workbench 1:1 sync, persistence, and zero-jargon UX."""
+        import html.parser
+        import re
+        import subprocess
+
+        rendered = mod.GUI_TEMPLATE.replace("__CSRF_TOKEN__", json.dumps("tok-v0220")).replace("__TOOL_VERSION__", mod.TOOL_VERSION)
+        self.assertNotIn("linear-gradient", rendered)
+        self.assertNotIn("radial-gradient", rendered)
+        self.assertNotIn("conic-gradient", rendered)
+        self.assertEqual(re.findall(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", rendered), [])
+
+        class _StrictIdAudit(html.parser.HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ids: list[str] = []
+
+            def handle_starttag(self, tag: str, attrs) -> None:
+                for k, v in attrs:
+                    if k == "id" and v:
+                        self.ids.append(v)
+
+        aud = _StrictIdAudit()
+        aud.feed(rendered)
+        dup_ids = sorted({x for x in aud.ids if aud.ids.count(x) > 1})
+        self.assertEqual(dup_ids, [], f"Duplicate HTML IDs: {dup_ids}")
+        html_id_set = set(aud.ids)
+        scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", rendered, flags=re.S | re.I)
+        all_js = "\n".join(scripts)
+        js_id_set = set(re.findall(r'getElementById\(\s*["\']([^"\']+)["\']\s*\)', all_js))
+        self.assertEqual(html_id_set, js_id_set, f"1:1 ID mismatch: html-js={sorted(html_id_set - js_id_set)}, js-html={sorted(js_id_set - html_id_set)}")
+
+        jsc_bin = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+        if not jsc_bin.is_file():
+            return
+
+        main_js = scripts[-1]
+        id_tags = re.findall(r"<([a-zA-Z0-9]+)\b[^>]*\bid=\"([^\"]+)\"[^>]*>", rendered)
+        harness = f"""
+const __ID_TAGS__ = {json.dumps(id_tags)};
+const __MAIN_JS__ = {json.dumps(main_js)};
+function makeStorage() {{
+  const m = Object.create(null);
+  return {{
+    getItem: function(k) {{ return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; }},
+    setItem: function(k, v) {{ m[String(k)] = String(v); }},
+    removeItem: function(k) {{ delete m[String(k)]; }}
+  }};
+}}
+function bootHarness(localStore, searchQs) {{
+  const byId = Object.create(null);
+  const reqs = [];
+  let promptReply = null;
+  function makeCl() {{
+    const s = new Set();
+    return {{
+      add: function() {{ for (let i = 0; i < arguments.length; i++) s.add(String(arguments[i])); }},
+      remove: function() {{ for (let i = 0; i < arguments.length; i++) s.delete(String(arguments[i])); }},
+      toggle: function(c, f) {{ const n = f === undefined ? !s.has(c) : Boolean(f); if (n) s.add(c); else s.delete(c); return n; }},
+      contains: function(c) {{ return s.has(c); }},
+      _reset: function(v) {{ s.clear(); String(v || "").split(/\\s+/).filter(Boolean).forEach(function(x) {{ s.add(x); }}); }}
+    }};
+  }}
+  function makeEl(tag, id) {{
+    const ls = Object.create(null), at = Object.create(null), cl = makeCl();
+    const el = {{
+      tagName: String(tag || "DIV").toUpperCase(), id: id || "", hidden: false, disabled: false,
+      checked: id !== "includeTabs" && id !== "wizCatTabsCheck", indeterminate: false, textContent: "", title: "",
+      dataset: Object.create(null), style: Object.create(null), children: [], classList: cl, _html: "", _val: "",
+      set className(v) {{ cl._reset(v); }}, get className() {{ return ""; }},
+      set innerHTML(v) {{
+        this._html = String(v == null ? "" : v); this.children = [];
+        const cbM = /class="profCheck"\\s+value="([^"]*)"/.exec(this._html);
+        if (cbM) {{ const c = makeEl("INPUT", ""); c._val = cbM[1]; c.checked = /\\bchecked\\b/.test(this._html); this._profCb = c; this.children.push(c); }}
+      }},
+      get innerHTML() {{ return this._html; }},
+      appendChild: function(c) {{ this.children.push(c); return c; }}, remove: function() {{}},
+      focus: function() {{}}, blur: function() {{}}, scrollIntoView: function() {{}},
+      setAttribute: function(k, v) {{ at[k] = String(v); }}, getAttribute: function(k) {{ return at[k] || null; }},
+      addEventListener: function(t, f) {{ (ls[t] = ls[t] || []).push(f); }},
+      dispatchEvent: function(ev) {{ const e = ev || {{}}; if (!e.target) e.target = this; e.preventDefault = function(){{}}; e.stopPropagation = function(){{}}; (ls[e.type] || []).forEach(function(fn) {{ fn.call(el, e); }}); }},
+      click: function() {{ this.dispatchEvent({{ type: "click", target: this }}); }},
+      querySelector: function() {{ return this._profCb || null; }}, closest: function() {{ return null; }},
+      get options() {{ return this.tagName === "SELECT" ? this.children : undefined; }},
+      get selectedIndex() {{ return 0; }},
+      get value() {{ return (this.tagName === "SELECT" && this.children.length) ? (this._val || this.children[0].value) : this._val; }},
+      set value(v) {{ this._val = String(v == null ? "" : v); }}
+    }};
+    if (id) byId[id] = el;
+    return el;
+  }}
+  __ID_TAGS__.forEach(function(p) {{
+    const e = makeEl(p[0], p[1]);
+    if (p[1] === "conflictPolicy") e._val = "overwrite";
+    if (p[1] === "siteSort" || p[1] === "extSort") e._val = "recommended";
+  }});
+  const docEl = makeEl("HTML", "");
+  const document = {{
+    documentElement: docEl, body: makeEl("BODY", ""), activeElement: makeEl("BODY", ""),
+    createElement: function(t) {{ return makeEl(t, ""); }},
+    getElementById: function(id) {{ if (!byId[id]) throw new Error("Missing #" + id); return byId[id]; }},
+    querySelectorAll: function(sel) {{
+      if (sel.indexOf(".profCheck") >= 0) return (byId["profilesStrip"].children || []).map(function(c) {{ return c._profCb; }}).filter(function(c) {{ return c && (sel === ".profCheck" || c.checked); }});
+      return [];
+    }},
+    addEventListener: function() {{}}
+  }};
+  function fetch(url, opts) {{
+    const body = (opts && opts.body) ? JSON.parse(opts.body) : {{}};
+    return new Promise(function(res) {{ reqs.push({{ url: url, body: body, resolve: function(obj) {{ res({{ ok: true, status: 200, text: function() {{ return Promise.resolve(JSON.stringify(obj)); }} }}); }} }}); }});
+  }}
+  const win = {{
+    innerWidth: 1440, innerHeight: 900, location: {{ search: searchQs || "", pathname: "/", hash: "" }},
+    history: {{ replaceState: function() {{}} }}, confirm: function() {{ return true; }},
+    prompt: function() {{ return promptReply; }}, open: function() {{}}
+  }};
+  const fn = new Function("window","document","localStorage","sessionStorage","navigator","fetch","setTimeout","clearTimeout","URL","Blob","FileReader","TextDecoder",
+    __MAIN_JS__ + "\\nreturn {{ getStep: function(){{ return wizardStep; }}, getMode: function(){{ return activeUiMode; }} }};");
+  const api = fn(win, document, localStore, makeStorage(), {{}}, fetch, function(){{ return 1; }}, function(){{}}, {{ createObjectURL: function(){{ return "blob:1"; }}, revokeObjectURL: function(){{}} }}, function(){{}}, function(){{}}, function(){{}});
+  return {{ byId: byId, docEl: docEl, reqs: reqs, api: api, setPrompt: function(v) {{ promptReply = v; }} }};
+}}
+function assert(c, m) {{ if (!c) throw new Error("WIZ28_FAIL: " + m); }}
+async function tick() {{ for (let i = 0; i < 8; i++) await Promise.resolve(); }}
+(async function() {{
+  const store = makeStorage();
+  const h = bootHarness(store, "");
+  assert(h.api.getMode() === "wizard", "default mode must be wizard for non-geeks");
+  assert(h.byId["wizardShell"].hidden === false && h.byId["geekShell"].hidden === true, "wizardShell visible, geekShell hidden");
+  assert(h.api.getStep() === 1, "initial step is 1");
+
+  const scanReq = h.reqs.shift();
+  const bList = [{{ id: "arc", name: "Arc", engine: "chromium" }}, {{ id: "zen", name: "Zen Browser", engine: "gecko" }}];
+  scanReq.resolve({{
+    viewer_browser_id: "zen", source_browsers: bList, target_browsers: bList,
+    selected_source_id: "arc", selected_source_name: "Arc", selected_target_id: "zen", selected_target_name: "Zen Browser",
+    selected_zen_path: "/z/def", zen_running: false,
+    zen_profiles: [{{ name: "Default", path: "/z/def", schema_version: 16, running: false }}],
+    rows: [{{ dir_name: "Default", display_name: "Personal", spaces: [], total_rows: 10, encrypted_rows: 10, ls_origins_count: 2, ls_keys_count: 4, open_tabs_count: 5, pinned_tabs_count: 2, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }}]
+  }});
+  await tick();
+  h.reqs.shift().resolve({{
+    sites: [
+      {{ base_domain: "github.com", has_auth_signal: true, is_tracker_domain: false, non_waf_unpart_persistent_count: 3, ls_key_count: 2, zen_existing_count: 0, zen_ls_key_count: 0, hosts: ["github.com", "gist.github.com"] }},
+      {{ base_domain: "docs.example", has_auth_signal: false, is_tracker_domain: false, non_waf_unpart_persistent_count: 1, ls_key_count: 0, zen_existing_count: 2, zen_ls_key_count: 0, hosts: ["docs.example"] }}
+    ]
+  }});
+  h.reqs.shift().resolve({{
+    extensions: [
+      {{ ext_key: "vm", name: "Violentmonkey", version: "2.28.0", source_engine: "chromium", source_id: "jinjaccalgkegednnccohejagnlnfdag", target_engine: "gecko", target_id: "{{aecec67f-0d10-4fa7-b7c7-609a2db280cf}}", can_migrate: true, enabled: true, has_config: true, storage_local_count: 4, storage_sync_count: 0, idb_item_count: 2, target_installed: false, source_profiles: ["Default"] }}
+    ]
+  }});
+  await tick();
+
+  assert(h.byId["wizSourceBrowserList"].innerHTML.indexOf("Arc") !== -1, "Step 1 lists Arc");
+  assert(h.byId["wizTargetBrowserList"].innerHTML.indexOf("Zen Browser") !== -1, "Step 1 lists Zen Browser");
+  assert(!h.byId["wizNextBtn"].disabled, "Step 1 Next button enabled after scan");
+
+  // Step 1 -> Step 2
+  h.byId["wizNextBtn"].click();
+  assert(h.api.getStep() === 2, "advanced to Step 2");
+  assert(h.byId["wizPane2"].hidden === false && h.byId["wizPane1"].hidden === true, "Step 2 pane visible");
+  assert(h.byId["wizCatSitesBadge"].textContent.indexOf("已选 2 / 2") !== -1, "Step 2 shows 2/2 sites selected");
+  assert(h.byId["wizCatExtsBadge"].textContent.indexOf("已选 1 / 1") !== -1, "Step 2 shows 1/1 ext selected");
+  assert(h.byId["wizCatTabsCheck"].checked === false, "tabs opt-in unchecked by default");
+
+  // Preset auth-only -> 1 site; clear all + disable exts -> Step 2 -> 3 blocked with guard
+  h.byId["wizPresetAuthBtn"].click();
+  assert(h.byId["wizCatSitesBadge"].textContent.indexOf("已选 1 / 2") !== -1, "auth preset selected 1 auth site");
+  h.byId["wizCatSitesCheck"].checked = false;
+  h.byId["wizCatSitesCheck"].dispatchEvent({{ type: "change", target: h.byId["wizCatSitesCheck"] }});
+  h.byId["wizCatExtsCheck"].checked = false;
+  h.byId["wizCatExtsCheck"].dispatchEvent({{ type: "change", target: h.byId["wizCatExtsCheck"] }});
+  assert(h.byId["wizNextBtn"].disabled === true, "Step 2 Next locked when 0 items chosen");
+  h.byId["wizStepBtn3"].click();
+  assert(h.api.getStep() === 2, "guard kept user on Step 2 when nothing chosen");
+
+  // Re-enable sites & tabs, switch to Geek mode and back -> 100% live state sync + persistence
+  h.byId["wizPresetAllBtn"].click();
+  h.byId["wizCatExtsCheck"].checked = true;
+  h.byId["wizCatExtsCheck"].dispatchEvent({{ type: "change", target: h.byId["wizCatExtsCheck"] }});
+  h.byId["wizCatTabsCheck"].checked = true;
+  h.byId["wizCatTabsCheck"].dispatchEvent({{ type: "change", target: h.byId["wizCatTabsCheck"] }});
+  assert(h.byId["includeTabs"].checked === true, "Wizard tab toggle synced Geek #includeTabs");
+  h.byId["uiModeGeekBtn"].click();
+  assert(h.api.getMode() === "geek" && h.byId["geekShell"].hidden === false && h.byId["wizardShell"].hidden === true, "switched to Geek mode");
+  const hGeekReload = bootHarness(store, "");
+  assert(hGeekReload.api.getMode() === "geek", "localStorage persisted Geek mode across reload");
+  h.byId["uiModeWizardBtn"].click();
+  assert(h.api.getMode() === "wizard", "switched back to Wizard mode");
+
+  // Step 2 -> Step 3: policy & encrypted export empty-password guard
+  h.byId["wizNextBtn"].click();
+  assert(h.api.getStep() === 3, "advanced to Step 3");
+  h.byId["wizPolNewerBtn"].click();
+  assert(h.byId["conflictPolicy"].value === "newer", "Wizard policy card synced #conflictPolicy");
+  h.setPrompt("   ");
+  h.byId["wizExportPsbBtn"].click();
+  assert(h.reqs.length === 0, "empty password blocked on explicit .psb wizard export");
+
+  // Step 3 Dry-Run -> transitions to Step 4 -> Dry-to-Real Formal Import -> Two-Click Undo Rollback
+  h.byId["wizDryRunBtn"].click();
+  assert(h.api.getStep() === 4, "Dry-Run transitioned to Step 4");
+  assert(h.byId["wizStateRunning"].hidden === false, "Step 4 running indicator visible");
+  const dryReq = h.reqs.shift();
+  assert(dryReq.url === "/api/import" && dryReq.body.dry_run === true && dryReq.body.conflict_policy === "newer" && dryReq.body.include_tabs === true, "dry-run payload synced");
+  dryReq.resolve({{ dry_run: true, totals: {{ added: 3, updated: 0, ls_origins_written: 1, extensions_installed: 1, tabs_written: 5 }}, extension_results: [] }});
+  await tick();
+  assert(h.byId["wizStateDone"].hidden === false && h.byId["wizDryToRealBtn"].hidden === false, "Step 4 shows dry-run pass & promote CTA");
+
+  h.byId["wizDryToRealBtn"].click();
+  const impReq = h.reqs.shift();
+  assert(impReq.url === "/api/import" && impReq.body.dry_run === false, "promote CTA sent formal import");
+  impReq.resolve({{ dry_run: false, target_relaunched: false, has_extension_guide: true, manual_store_extensions: [{{ name: "ExtA" }}], backup_dir: "/tmp/bk1", totals: {{ added: 3, updated: 1, ls_origins_written: 1, extensions_installed: 1, tabs_written: 5 }}, extension_results: [] }});
+  await tick();
+  h.reqs.shift().resolve({{ viewer_browser_id: "zen", source_browsers: bList, target_browsers: bList, selected_source_id: "arc", selected_source_name: "Arc", selected_target_id: "zen", selected_target_name: "Zen Browser", selected_zen_path: "/z/def", zen_running: false, zen_profiles: [{{ name: "Default", path: "/z/def", schema_version: 16, running: false }}], rows: [{{ dir_name: "Default", display_name: "Personal", spaces: [], total_rows: 10, encrypted_rows: 10, ls_origins_count: 2, ls_keys_count: 4, open_tabs_count: 5, pinned_tabs_count: 2, user_context_id: 0, container_name: "Default", match_reason: "m", needs_creation: false }}] }});
+  await tick();
+  h.reqs.shift().resolve({{ sites: [] }});
+  h.reqs.shift().resolve({{ extensions: [] }});
+  await tick();
+  assert(h.byId["wizExtGuideBox"].hidden === false, "Step 4 surfaced pending extension guide callout");
+  assert(h.byId["wizOpenTargetBtn"].hidden === false, "Step 4 surfaced launch target button");
+
+  h.byId["wizUndoBtn"].click();
+  assert(h.byId["wizUndoBtnLabel"].textContent.indexOf("再次点击确认撤销还原") !== -1, "Wizard undo armed on first click");
+  h.byId["wizUndoBtn"].click();
+  const rbReq = h.reqs.shift();
+  assert(rbReq.url === "/api/rollback", "second undo click invoked /api/rollback");
+  rbReq.resolve({{ restored_from: "/tmp/bk1", target_relaunched: false }});
+  await tick();
+  h.reqs.shift().resolve({{ viewer_browser_id: "zen", source_browsers: bList, target_browsers: bList, selected_source_id: "arc", selected_source_name: "Arc", selected_target_id: "zen", selected_target_name: "Zen Browser", selected_zen_path: "/z/def", zen_running: false, zen_profiles: [], rows: [] }});
+  await tick();
+  assert(h.byId["wizDoneTitle"].textContent.indexOf("恢复原状") !== -1, "Step 4 confirmed rollback restore");
+  print("JSC_V0220_DUAL_MODE_WIZARD_OK");
+}})().catch(function(e) {{ print("ERR: " + (e && e.stack ? e.stack : e)); throw e; }});
+"""
+        cp = subprocess.run([str(jsc_bin), "-e", harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(cp.returncode, 0, f"JSC v0.2.20 wizard harness failed: {cp.stdout}\n{cp.stderr}")
+        self.assertIn("JSC_V0220_DUAL_MODE_WIZARD_OK", cp.stdout)
+
+    def test_29_official_browser_app_icons_engine_labels_and_bilingual_i18n(self) -> None:
+        """Verify /api/browser_icon/<id>, Chromium/Gecko engine labels, zh/non-zh auto language, and manual toggle."""
+        import re
+        import xml.etree.ElementTree as ET
+
+        png_64 = b"\x89PNG\r\n\x1a\n" + b"64x64_PAYLOAD_END\x00"
+        png_128 = b"\x89PNG\r\n\x1a\n" + b"128x128_RETINA_PAYLOAD_END\x00"
+        c1 = b"ic12" + struct.pack(">I", 8 + len(png_64)) + png_64
+        c2 = b"ic07" + struct.pack(">I", 8 + len(png_128)) + png_128
+        icns_blob = b"icns" + struct.pack(">I", 8 + len(c1) + len(c2)) + c1 + c2
+        self.assertEqual(mod._extract_png_from_icns_bytes(icns_blob), png_128)
+
+        self.assertGreaterEqual(len(mod.FALLBACK_BROWSER_ICON_SVGS), 22)
+        for bid, svg_txt in mod.FALLBACK_BROWSER_ICON_SVGS.items():
+            root = ET.fromstring(svg_txt)
+            self.assertEqual(root.attrib.get("viewBox"), "0 0 64 64", f"Bad viewBox on {bid}")
+            self.assertNotIn("gradient", svg_txt.lower(), f"Forbidden gradient in {bid}")
+
+        httpd, _csrf_tok = mod.create_gui_http_server(
+            arc_path=str(self.arc_root), zen_path=str(self.zen_root), port=0
+        )
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            for bid in ("arc", "zen", "helium", "ego-lite", "firefox", "__bundle__", "custom-test-xyz"):
+                with urllib.request.urlopen(f"{base}/api/browser_icon/{bid}?v=2", timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    ctype = resp.headers.get("Content-Type", "")
+                    etag_hdr = resp.headers.get("ETag", "")
+                    raw_icon = resp.read()
+                    self.assertIn("no-cache", resp.headers.get("Cache-Control", ""))
+                    self.assertTrue(etag_hdr.startswith('"') and etag_hdr.endswith('"'))
+                    if "image/png" in ctype:
+                        self.assertTrue(raw_icon.startswith(b"\x89PNG\r\n\x1a\n"))
+                        if bid == "zen" and sys.platform == "darwin" and Path("/Applications/Zen.app").is_dir():
+                            self.assertGreater(len(raw_icon), 18000, "Zen.app must render real Assets.car/NSWorkspace icon, not legacy 11KB firefox.icns")
+                    else:
+                        self.assertIn("image/svg+xml", ctype)
+                        self.assertIn(b"<svg", raw_icon)
+                inm_req = urllib.request.Request(f"{base}/api/browser_icon/{bid}?v=2", headers={"If-None-Match": etag_hdr})
+                with self.assertRaises(urllib.error.HTTPError) as ctx304:
+                    urllib.request.urlopen(inm_req, timeout=5)
+                self.assertEqual(ctx304.exception.code, 304)
+            head_req = urllib.request.Request(f"{base}/api/browser_icon/helium", method="HEAD")
+            with urllib.request.urlopen(head_req, timeout=5) as hresp:
+                self.assertEqual(hresp.status, 200)
+                self.assertEqual(hresp.read(), b"")
+                self.assertGreater(int(hresp.headers.get("Content-Length", "0")), 100)
+            with self.assertRaises(urllib.error.HTTPError) as ctx404:
+                urllib.request.urlopen(f"{base}/api/browser_icon/", timeout=5)
+            self.assertEqual(ctx404.exception.code, 404)
+            with urllib.request.urlopen(f"{base}/", timeout=5) as idx_resp:
+                rendered = idx_resp.read().decode("utf-8")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        self.assertNotIn("Firefox 系列", rendered)
+        self.assertNotIn("Chromium 系列", rendered)
+        self.assertIn("Chromium 内核", rendered)
+        self.assertIn("Gecko 内核", rendered)
+        self.assertIn("Chromium Engine", rendered)
+        self.assertIn("Gecko Engine", rendered)
+        self.assertIn(".wiz-select-row select:not(:disabled)", rendered)
+        self.assertIn(".wiz-chip-wrap .prof-chip.is-checked", rendered)
+        self.assertIn(".wiz-pill.is-accent { background: var(--tag-auth-bg); border-color: var(--tag-auth-border); color: var(--ink);", rendered)
+        self.assertNotIn(".wiz-pill.is-accent { background: var(--ink);", rendered)
+        self.assertNotIn(".wiz-chip-btn.is-active { background: var(--ink);", rendered)
+        self.assertIn('[data-theme="dark"] select {', rendered)
+
+        jsc_bin = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+        if not jsc_bin.is_file():
+            return
+        scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", rendered, flags=re.S | re.I)
+        main_js = scripts[-1]
+        id_tags = re.findall(r"<([a-zA-Z0-9]+)\b[^>]*\bid=\"([^\"]+)\"[^>]*>", rendered)
+        harness = f"""
+const __ID_TAGS__ = {json.dumps(id_tags)};
+const __MAIN_JS__ = {json.dumps(main_js)};
+function makeStorage() {{
+  const m = Object.create(null);
+  return {{
+    getItem: function(k) {{ return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; }},
+    setItem: function(k, v) {{ m[String(k)] = String(v); }},
+    removeItem: function(k) {{ delete m[String(k)]; }}
+  }};
+}}
+function bootLangHarness(localStore, navObj, searchQs) {{
+  const byId = Object.create(null), reqs = [];
+  function makeCl() {{
+    const s = new Set();
+    return {{
+      add: function() {{ for (let i = 0; i < arguments.length; i++) s.add(String(arguments[i])); }},
+      remove: function() {{ for (let i = 0; i < arguments.length; i++) s.delete(String(arguments[i])); }},
+      toggle: function(c, f) {{ const n = f === undefined ? !s.has(c) : Boolean(f); if (n) s.add(c); else s.delete(c); return n; }},
+      contains: function(c) {{ return s.has(c); }},
+      _reset: function(v) {{ s.clear(); String(v || "").split(/\\s+/).filter(Boolean).forEach(function(x) {{ s.add(x); }}); }}
+    }};
+  }}
+  function makeEl(tag, id) {{
+    const ls = Object.create(null), at = Object.create(null), cl = makeCl();
+    const el = {{
+      tagName: String(tag || "DIV").toUpperCase(), id: id || "", hidden: false, disabled: false,
+      checked: id !== "includeTabs" && id !== "wizCatTabsCheck", indeterminate: false, textContent: "", title: "", src: "", label: "",
+      dataset: Object.create(null), style: Object.create(null), children: [], classList: cl, _html: "", _val: "",
+      set className(v) {{ cl._reset(v); }}, get className() {{ return ""; }},
+      set innerHTML(v) {{
+        this._html = String(v == null ? "" : v); this.children = [];
+        const cbM = /class="profCheck"\\s+value="([^"]*)"/.exec(this._html);
+        if (cbM) {{ const c = makeEl("INPUT", ""); c._val = cbM[1]; c.checked = /\\bchecked\\b/.test(this._html); this._profCb = c; this.children.push(c); }}
+      }},
+      get innerHTML() {{ return this._html; }},
+      appendChild: function(c) {{ this.children.push(c); return c; }}, remove: function() {{}},
+      focus: function() {{}}, blur: function() {{}}, scrollIntoView: function() {{}},
+      setAttribute: function(k, v) {{ at[k] = String(v); }}, getAttribute: function(k) {{ return at[k] || null; }},
+      addEventListener: function(t, f) {{ (ls[t] = ls[t] || []).push(f); }},
+      dispatchEvent: function(ev) {{ const e = ev || {{}}; if (!e.target) e.target = this; e.preventDefault = function(){{}}; e.stopPropagation = function(){{}}; (ls[e.type] || []).forEach(function(fn) {{ fn.call(el, e); }}); }},
+      click: function() {{ this.dispatchEvent({{ type: "click", target: this }}); }},
+      querySelector: function() {{ return this._profCb || null; }}, closest: function() {{ return null; }},
+      get options() {{
+        if (this.tagName !== "SELECT") return undefined;
+        const out = [];
+        this.children.forEach(function(c) {{ if (c.tagName === "OPTGROUP") (c.children || []).forEach(function(o) {{ out.push(o); }}); else out.push(c); }});
+        return out;
+      }},
+      get selectedIndex() {{ return 0; }},
+      get value() {{ const opts = this.options; return (opts && opts.length) ? (this._val || opts[0].value) : this._val; }},
+      set value(v) {{ this._val = String(v == null ? "" : v); }}
+    }};
+    if (id) byId[id] = el;
+    return el;
+  }}
+  __ID_TAGS__.forEach(function(p) {{
+    const e = makeEl(p[0], p[1]);
+    if (p[1] === "conflictPolicy") e._val = "overwrite";
+    if (p[1] === "siteSort" || p[1] === "extSort") e._val = "recommended";
+  }});
+  const docEl = makeEl("HTML", "");
+  const document = {{
+    title: "", documentElement: docEl, body: makeEl("BODY", ""), activeElement: makeEl("BODY", ""),
+    createElement: function(t) {{ return makeEl(t, ""); }},
+    getElementById: function(id) {{ if (!byId[id]) throw new Error("Missing #" + id); return byId[id]; }},
+    querySelectorAll: function(sel) {{
+      if (sel.indexOf(".profCheck") >= 0) return (byId["profilesStrip"].children || []).map(function(c) {{ return c._profCb; }}).filter(function(c) {{ return c && (sel === ".profCheck" || c.checked); }});
+      return [];
+    }}, addEventListener: function() {{}}
+  }};
+  function fetch(url, opts) {{
+    return new Promise(function(res) {{ reqs.push({{ url: url, resolve: function(obj) {{ res({{ ok: true, status: 200, text: function() {{ return Promise.resolve(JSON.stringify(obj)); }} }}); }} }}); }});
+  }}
+  const win = {{
+    innerWidth: 1440, innerHeight: 900, location: {{ search: searchQs || "", pathname: "/", hash: "" }},
+    history: {{ replaceState: function() {{}} }}, confirm: function() {{ return true; }}, prompt: function() {{ return null; }}, open: function() {{}}
+  }};
+  const fn = new Function("window","document","localStorage","sessionStorage","navigator","fetch","setTimeout","clearTimeout","URL","Blob","FileReader","TextDecoder",
+    __MAIN_JS__ + "\\nreturn {{ getLang: function(){{ return activeUiLang; }} }};");
+  const api = fn(win, document, localStore, makeStorage(), navObj, fetch, function(){{ return 1; }}, function(){{}}, {{ createObjectURL: function(){{ return "blob:1"; }}, revokeObjectURL: function(){{}} }}, function(){{}}, function(){{}}, function(){{}});
+  return {{ byId: byId, docEl: docEl, reqs: reqs, api: api }};
+}}
+function assert(c, m) {{ if (!c) throw new Error("I18N29_FAIL: " + m); }}
+async function tick() {{ for (let i = 0; i < 8; i++) await Promise.resolve(); }}
+(async function() {{
+  const bList = [{{ id: "arc", name: "Arc", engine: "chromium" }}, {{ id: "zen", name: "Zen Browser", engine: "gecko" }}];
+  const scanPayload = {{ viewer_browser_id: "zen", source_browsers: bList, target_browsers: bList, selected_source_id: "arc", selected_source_name: "Arc", selected_target_id: "zen", selected_target_name: "Zen Browser", selected_zen_path: "/z/d", zen_running: false, zen_profiles: [{{ name: "Default", path: "/z/d", schema_version: 16, running: true }}], rows: [{{ dir_name: "Default", display_name: "Personal", spaces: [], total_rows: 10, encrypted_rows: 10, ls_origins_count: 1, ls_keys_count: 2, open_tabs_count: 3, pinned_tabs_count: 1, user_context_id: 0, container_name: "Default", match_reason: "主配置默认映射 (与 Zen 1.24b+ ArcProfileMigrator 一致)", needs_creation: true }}] }};
+
+  // 1. Chinese locale (zh-TW) -> zh (closed selector shows active language "简体中文", menu hidden)
+  const hZh = bootLangHarness(makeStorage(), {{ language: "zh-TW", languages: ["zh-TW", "en-US"] }}, "");
+  assert(hZh.api.getLang() === "zh" && hZh.byId["langToggleLabel"].textContent === "简体中文", "zh-TW auto-selected zh with 简体中文 current label");
+  assert(hZh.byId["langDropdownMenu"].hidden === true && hZh.byId["langOptZh"].getAttribute("aria-checked") === "true", "zh menu closed & zh option checked");
+
+  // 2. Non-Chinese locale (ja-JP) -> en automatically (closed selector shows "English", zero Chinese characters on trigger!)
+  const store = makeStorage();
+  const hEn = bootLangHarness(store, {{ language: "ja-JP", languages: ["ja-JP"] }}, "");
+  assert(hEn.api.getLang() === "en" && hEn.byId["langToggleLabel"].textContent === "English", "non-Chinese locale ja-JP auto-selected en with English current label");
+  assert(hEn.byId["langToggleBtn"].getAttribute("title") === "Language: English" && hEn.byId["langDropdownMenu"].hidden === true, "English tooltip & closed dropdown");
+  assert(!hEn.byId["refreshBtn"].classList.contains("is-loading") && hEn.byId["refreshBtnLabel"].textContent === "Refresh" && !hEn.byId["wizLoadingBar"].hidden, "English boot passive read shows Refresh button idle while wizLoadingBar reads");
+  assert(hEn.docEl.getAttribute("lang") === "en" && hEn.docEl.getAttribute("data-lang") === "en", "html lang=en set");
+  hEn.reqs.shift().resolve(scanPayload);
+  await tick();
+  hEn.reqs.shift().resolve({{ sites: [] }});
+  hEn.reqs.shift().resolve({{ extensions: [] }});
+  await tick();
+  assert(hEn.byId["geekSourceIcon"].getAttribute("src") === "/api/browser_icon/arc?v=2" && hEn.byId["geekTargetIcon"].getAttribute("src") === "/api/browser_icon/zen?v=2", "Geek route icons synced");
+  assert(hEn.byId["wizSourceBrowserList"].innerHTML.indexOf('/api/browser_icon/arc?v=2') !== -1 && hEn.byId["wizSourceBrowserList"].innerHTML.indexOf("Chromium Engine") !== -1, "Wizard cards render official app icons & Chromium Engine");
+  assert(hEn.byId["wizTargetBrowserList"].innerHTML.indexOf('/api/browser_icon/zen?v=2') !== -1 && hEn.byId["wizTargetBrowserList"].innerHTML.indexOf("Gecko Engine") !== -1, "Wizard target renders Gecko Engine");
+  const gLabelsEn = hEn.byId["sourceBrowser"].children.map(function(g) {{ return g.label; }});
+  assert(gLabelsEn[0] === "Chromium Engine" && gLabelsEn[1] === "Gecko Engine", "Geek optgroup labels in English");
+
+  // 3. Dropdown menu open & manual switch en -> zh -> en + localStorage persistence + ?lang= override
+  hEn.byId["langToggleBtn"].click();
+  assert(!hEn.byId["langDropdownMenu"].hidden && hEn.byId["langToggleBtn"].getAttribute("aria-expanded") === "true", "clicking langToggleBtn opens dropdown menu");
+  hEn.byId["langOptZh"].click();
+  assert(hEn.byId["langDropdownMenu"].hidden && hEn.api.getLang() === "zh" && store.getItem("bs_ui_lang_v1") === "zh" && hEn.byId["langToggleLabel"].textContent === "简体中文", "dropdown selected 简体中文 and closed menu");
+  const gLabelsZh = hEn.byId["sourceBrowser"].children.map(function(g) {{ return g.label; }});
+  assert(gLabelsZh[0] === "Chromium 内核" && gLabelsZh[1] === "Gecko 内核", "Geek optgroup labels live-switched to Chromium 内核 / Gecko 内核");
+  assert(hEn.byId["wizSourceBrowserList"].innerHTML.indexOf("Chromium 内核") !== -1 && hEn.byId["wizSourceBrowserList"].innerHTML.indexOf("Gecko 内核") !== -1, "Wizard cards live-switched to Chromium 内核 / Gecko 内核");
+  hEn.byId["langToggleBtn"].click();
+  hEn.byId["langOptEn"].click();
+  assert(hEn.byId["langDropdownMenu"].hidden && hEn.api.getLang() === "en" && store.getItem("bs_ui_lang_v1") === "en" && hEn.byId["langToggleLabel"].textContent === "English", "dropdown selected English and closed menu");
+  const hSaved = bootLangHarness(store, {{ language: "zh-CN", languages: ["zh-CN"] }}, "");
+  assert(hSaved.api.getLang() === "en", "saved manual choice persisted across reload");
+  const hUrl = bootLangHarness(store, {{ language: "en-US", languages: ["en-US"] }}, "?lang=zh");
+  assert(hUrl.api.getLang() === "zh", "?lang=zh URL override honored");
+  print("JSC_V0220_ICONS_ENGINES_I18N_OK");
+}})().catch(function(e) {{ print("ERR: " + (e && e.message ? e.message : e) + "\\n" + (e && e.stack ? e.stack : "")); throw e; }});
+"""
+        cp29 = subprocess.run([str(jsc_bin), "-e", harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(cp29.returncode, 0, f"JSC v0.2.20 icons/i18n harness failed: {cp29.stdout}\n{cp29.stderr}")
+        self.assertIn("JSC_V0220_ICONS_ENGINES_I18N_OK", cp29.stdout)
+
+    def test_30_multichannel_firefox_beta_dev_nightly_and_installed_app_discovery(self) -> None:
+        """Verify Firefox Stable/Beta/Dev/Nightly & multi-channel Chromium app discovery + compatibility.ini profile attribution."""
+        import os
+        import unittest.mock
+
+        self.assertEqual(mod._identify_browser_id_from_exec_or_app("/Applications/Firefox.app/Contents/MacOS/firefox"), "firefox")
+        self.assertEqual(mod._identify_browser_id_from_exec_or_app("/Applications/Firefox Beta.app/Contents/MacOS/firefox"), "firefox-beta")
+        self.assertEqual(mod._identify_browser_id_from_exec_or_app("/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox"), "firefox-dev")
+        self.assertEqual(mod._identify_browser_id_from_exec_or_app("/Applications/Firefox Nightly.app/Contents/MacOS/firefox"), "firefox-nightly")
+        self.assertEqual(mod._identify_browser_id_from_exec_or_app("/Applications/Microsoft Edge Beta.app/Contents/MacOS/Microsoft Edge Beta"), "edge-beta")
+
+        if sys.platform != "darwin":
+            return
+
+        fake_home = self.root / "fake_home_multichannel"
+        apps_dir = fake_home / "Applications"
+        for app_n in ("Firefox.app", "Firefox Beta.app", "Firefox Developer Edition.app", "Firefox Nightly.app", "Microsoft Edge Beta.app"):
+            (apps_dir / app_n / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+
+        ff_base = fake_home / "Library" / "Application Support" / "Firefox"
+        prof_specs = [
+            ("Profile0", "default-release", "Profiles/r1.default-release", "Firefox.app"),
+            ("Profile1", "default-beta", "Profiles/b1.default-beta", "Firefox Beta.app"),
+            ("Profile2", "dev-edition-default", "Profiles/d1.dev-edition-default", "Firefox Developer Edition.app"),
+            ("Profile3", "default-nightly", "Profiles/n1.default-nightly", "Firefox Nightly.app"),
+        ]
+        ini_lines = []
+        for sec, pname, rel_p, app_n in prof_specs:
+            pdir = ff_base / rel_p
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / "prefs.js").write_text("", encoding="utf-8")
+            (pdir / "compatibility.ini").write_text(
+                f"[Compatibility]\nLastPlatformDir={apps_dir / app_n}/Contents/Resources\n",
+                encoding="utf-8",
+            )
+            ini_lines.append(f"[{sec}]\nName={pname}\nIsRelative=1\nPath={rel_p}\nDefault={'1' if sec == 'Profile0' else '0'}\n")
+        (ff_base / "profiles.ini").write_text("\n".join(ini_lines), encoding="utf-8")
+
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(fake_home)}), \
+             unittest.mock.patch.object(mod, "_snapshot_running_browser_ids", return_value=set()), \
+             unittest.mock.patch.object(mod, "_detect_system_default_browser_id", return_value="firefox"):
+            mod.clear_runtime_caches(running_only=False)
+            eps = mod.discover_all_browser_endpoints()
+            ep_ids = {e["id"] for e in eps}
+            self.assertEqual(ep_ids, {"firefox", "firefox-beta", "firefox-dev", "firefox-nightly", "edge-beta"})
+
+            for bid, expected_dir in (
+                ("firefox", "r1.default-release"),
+                ("firefox-beta", "b1.default-beta"),
+                ("firefox-dev", "d1.dev-edition-default"),
+                ("firefox-nightly", "n1.default-nightly"),
+            ):
+                ep = mod.resolve_any_endpoint(bid, include_storage_counts=False)
+                sel = mod.select_zen_profile(ep.gecko_profiles, None)
+                self.assertEqual(sel.path.name, expected_dir, f"{bid} did not auto-select {expected_dir}")
+
+            srv, tok = mod.create_gui_http_server(port=0)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                u = f"http://127.0.0.1:{srv.server_address[1]}"
+                req = urllib.request.Request(
+                    u + "/api/scan",
+                    data=json.dumps({"source_browser": "firefox-nightly", "target_browser": "edge-beta"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-C2F-Token": tok},
+                    method="POST",
+                )
+                sc = json.loads(urllib.request.urlopen(req, timeout=5).read().decode("utf-8"))
+                self.assertEqual(sc["selected_source_id"], "firefox-nightly")
+                self.assertEqual(sc["selected_target_id"], "edge-beta")
+                self.assertEqual(sc["zen_profiles"], [])
+                self.assertIn("Microsoft Edge Beta", sc["access_warning"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_31_multikeychain_stale_entry_fallback_h3yun_auth_and_ui_symmetry(self) -> None:
+        """Verify multi-Keychain stale-entry fallback (source + empty-target sibling calibration), H3Yun auth signals, v24 xsite=1, and From/To pill symmetry."""
+        import sqlite3
+        import tempfile
+        import time
+        import unittest.mock
+        import browser_sessions as mod
+
+        # 1. H3Yun & DingTalk enterprise SaaS auth-signal recognition
+        self.assertTrue(mod.is_likely_auth_cookie_name("h3_token"))
+        self.assertTrue(mod.is_likely_auth_cookie_name("h3_EngineCode"))
+        self.assertTrue(mod.is_likely_auth_cookie_name("ASP.NET_SessionId", is_httponly=1))
+        self.assertTrue(mod.is_likely_auth_local_storage_key("h3_loginInfo"))
+        self.assertTrue(mod.is_likely_auth_local_storage_key("dingdoc-portal-biz:USER_INFO"))
+
+        # 2. Tabbit spec orders ("Tabbit Safe Storage", "Tabbit") first and keeps legacy fallback
+        tabbit_spec = mod.CHROMIUM_SPECS_BY_ID["tabbit"]
+        self.assertEqual(tabbit_spec.keychain_services[0], ("Tabbit Safe Storage", "Tabbit"))
+        self.assertIn(("Tabbit Browser Safe Storage", "Tabbit Browser"), tabbit_spec.keychain_services)
+
+        # 3. UI Route Banner From / To symmetric .wiz-pill text color & clean · Profile breadcrumb
+        tpl = mod.GUI_TEMPLATE
+        self.assertIn('<span class="wiz-pill">搬出</span>', tpl)
+        self.assertIn('<span class="wiz-pill">搬入</span>', tpl)
+        self.assertNotIn('<span class="wiz-pill is-accent">搬入</span>', tpl)
+        self.assertIn('.field-label { color: var(--ink-muted); font-size: 11.5px; font-weight: 500;', tpl)
+        self.assertIn('· Profile: ', tpl)
+
+        # 4. Multi-Keychain orphaned/stale entry fallback on BOTH Source decryption and empty-Profile Target encryption
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            src_root = td / "SrcTabbit"
+            src_def = src_root / "Default"
+            src_def.mkdir(parents=True)
+            (src_def / "Preferences").write_text('{"profile":{"name":"Main"}}', encoding="utf-8")
+
+            tgt_root = td / "TgtEgo"
+            tgt_def = tgt_root / "Default"
+            tgt_p2 = tgt_root / "Profile 2"
+            tgt_def.mkdir(parents=True)
+            tgt_p2.mkdir(parents=True)
+            (tgt_def / "Preferences").write_text('{"profile":{"name":"Personal"}}', encoding="utf-8")
+            (tgt_p2 / "Preferences").write_text('{"profile":{"name":"Work"}}', encoding="utf-8")
+
+            # Source cookies encrypted with active second candidate ("active-tabbit-pw"), NOT stale first ("stale-old-tabbit-pw")
+            active_src_vault = mod.EphemeralArcKeyVault(src_root, explicit_passphrase="active-tabbit-pw")
+            s_conn = sqlite3.connect(str(src_def / "Cookies"))
+            mod._ensure_chromium_cookies_initialized(s_conn)
+            now_chr = int((time.time() + 11644473600) * 1_000_000)
+            exp_chr = now_chr + 36 * 3600 * 1_000_000
+            for nm, val, is_pers, exp_v, ss_v in (
+                ("h3_token", "jwt_bearer_payload_2kb", 1, exp_chr, -1),
+                ("h3_EngineCode", "cf92isrpcu8a9a993ee5hdzn1", 1, exp_chr, -1),
+                ("ASP.NET_SessionId", "aspnet_live_sid_24chars0", 0, 0, 1),
+            ):
+                ev = mod.encrypt_chromium_cookie_value(active_src_vault, "www.h3yun.com", val, db_version=24)
+                s_conn.execute(
+                    "INSERT INTO cookies (creation_utc, host_key, top_frame_site_key, name, value, encrypted_value, path, expires_utc, "
+                    "is_secure, is_httponly, last_access_utc, has_expires, is_persistent, priority, samesite, source_scheme, source_port, "
+                    "last_update_utc, source_type, has_cross_site_ancestor) VALUES (?, 'www.h3yun.com', '', ?, '', ?, '/', ?, 0, 1, ?, ?, ?, 1, ?, 2, 443, ?, 1, 1)",
+                    (now_chr - 999999999 + len(nm), nm, ev, exp_v, now_chr, is_pers, is_pers, ss_v, now_chr),
+                )
+            s_conn.commit()
+            s_conn.close()
+            active_src_vault.forget()
+
+            # Target Profile 2 Cookies is EMPTY (brand-new profile), while sibling Default/Cookies has 1 row encrypted with "active-ego-pw"
+            active_tgt_vault = mod.EphemeralArcKeyVault(tgt_root, explicit_passphrase="active-ego-pw")
+            td_conn = sqlite3.connect(str(tgt_def / "Cookies"))
+            mod._ensure_chromium_cookies_initialized(td_conn)
+            td_ev = mod.encrypt_chromium_cookie_value(active_tgt_vault, ".aliyun.com", "cna_seed", db_version=24)
+            td_conn.execute(
+                "INSERT INTO cookies (creation_utc, host_key, top_frame_site_key, name, value, encrypted_value, path, expires_utc, "
+                "is_secure, is_httponly, last_access_utc, has_expires, is_persistent, priority, samesite, source_scheme, source_port, "
+                "last_update_utc, source_type, has_cross_site_ancestor) VALUES (?, '.aliyun.com', '', 'cna', '', ?, '/', ?, 1, 0, ?, 1, 1, 1, 0, 2, 443, ?, 2, 1)",
+                (now_chr, td_ev, exp_chr, now_chr, now_chr),
+            )
+            td_conn.commit()
+            td_conn.close()
+
+            # Simulate multi-secret macOS Keychain returning [STALE_FIRST, ACTIVE_SECOND] on both source & target vaults!
+            def _make_multi_vault(ud_path, stale_pw, real_pw):
+                v = mod.EphemeralArcKeyVault(ud_path)
+                k_stale = mod.hashlib.pbkdf2_hmac("sha1", stale_pw.encode("utf-8"), mod.CHROME_PBKDF2_SALT, mod.CHROME_PBKDF2_ITERATIONS_MACOS, dklen=mod.CHROME_AES128_KEY_LEN)
+                k_real = mod.hashlib.pbkdf2_hmac("sha1", real_pw.encode("utf-8"), mod.CHROME_PBKDF2_SALT, mod.CHROME_PBKDF2_ITERATIONS_MACOS, dklen=mod.CHROME_AES128_KEY_LEN)
+                v._mac_cbc_keys = [bytearray(k_stale), bytearray(k_real)]
+                v._mac_cbc_key = v._mac_cbc_keys[0]
+                v._unlocked = True
+                return v
+
+            src_profs = mod.resolve_any_endpoint(str(src_root), include_storage_counts=False).chromium_profiles
+            tgt_profs = mod.resolve_any_endpoint(str(tgt_root), include_storage_counts=False).chromium_profiles
+            tgt_p2_info = next(p for p in tgt_profs if p.dir_name == "Profile 2")
+            dmap = mod.ProfileMapping("Default", "Main", [], 0, "Work", "test")
+
+            with _make_multi_vault(src_root, "stale-old-tabbit-pw", "active-tabbit-pw") as sv:
+                cks, st = mod.read_and_convert_arc_profile_cookies(
+                    src_profs[0], dmap, sv, now_us=int(time.time() * 1_000_000), include_session=True
+                )
+            self.assertEqual(st.decrypt_failed, 0)
+            self.assertEqual(len(cks), 3)
+            self.assertEqual({c.name: c.value for c in cks}, {
+                "h3_token": "jwt_bearer_payload_2kb",
+                "h3_EngineCode": "cf92isrpcu8a9a993ee5hdzn1",
+                "ASP.NET_SessionId": "aspnet_live_sid_24chars0",
+            })
+
+            with _make_multi_vault(tgt_root, "stale-old-ego-pw", "active-ego-pw") as tv:
+                mod.apply_cookies_to_chromium(tgt_p2_info, [(cks, st)], tv, conflict_policy="overwrite", dry_run=False)
+
+            # Verify written cookies in Profile 2 decrypt cleanly with active-ego-pw AND have has_cross_site_ancestor == 1!
+            chk_conn = sqlite3.connect(str(tgt_p2_info.cookies_db_path))
+            written_rows = chk_conn.execute(
+                "SELECT host_key, name, value, encrypted_value, has_cross_site_ancestor, source_scheme, samesite FROM cookies ORDER BY name"
+            ).fetchall()
+            chk_conn.close()
+            self.assertEqual(len(written_rows), 3)
+            decrypted_back = {}
+            for hk, nm, pv, ev, xsite, sch, ss in written_rows:
+                self.assertEqual(xsite, 1, f"Unpartitioned cookie {nm} must have has_cross_site_ancestor=1")
+                self.assertEqual(sch, 2, f"HTTPS cookie {nm} with is_secure=0 must preserve source_scheme=2")
+                decrypted_back[nm] = active_tgt_vault.decrypt_cookie(hk, pv, bytes(ev), 24)
+            active_tgt_vault.forget()
+            self.assertEqual(decrypted_back["h3_token"], "jwt_bearer_payload_2kb")
+            self.assertEqual(decrypted_back["h3_EngineCode"], "cf92isrpcu8a9a993ee5hdzn1")
+            self.assertEqual(decrypted_back["ASP.NET_SessionId"], "aspnet_live_sid_24chars0")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
